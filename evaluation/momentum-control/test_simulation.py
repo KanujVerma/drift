@@ -1,9 +1,12 @@
 """Boundaries of the exploratory, no-model accounting."""
 
+import json
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 
-from simulation import _rank, simulate
+import pytest
+from simulation import COHORT, _load_inputs, _rank, simulate
 
 
 def test_capped_control_accounts_for_split_and_unpaid_dividend() -> None:
@@ -57,3 +60,50 @@ def test_rank_does_not_use_a_price_after_the_signal_cutoff() -> None:
     adjusted["MSFT"]["2023-02-01"] = ("1000", "1000")
     assert before == ["AAPL", "MSFT"]
     assert _rank(adjusted, date(2023, 1, 31)) == before
+
+
+def test_one_missing_rank_endpoint_is_reported_when_other_names_can_trade() -> None:
+    bars = {
+        symbol: {
+            "2020-12-31": ("10", "10"),
+            "2021-11-30": ("12", "12"),
+            "2021-12-31": ("13", "13"),
+            "2022-01-03": ("13", "13"),
+        }
+        for symbol in COHORT
+    }
+    adjusted = {symbol: dict(rows) for symbol, rows in bars.items()}
+    del adjusted["CAT"]["2020-12-31"]
+    result = simulate(bars, adjusted, [], 2022, "momentum", 0)
+    assert result["fills"] > 0
+    assert result["indeterminate"]
+    assert any(
+        "CAT" in warning and "2021-12-31" in warning for warning in result["warnings"]
+    )
+
+
+@pytest.mark.parametrize("kind", ["stock_mergers", "cash_mergers"])
+def test_identified_acquirer_merger_for_cohort_is_reported(
+    tmp_path: Path, kind: str
+) -> None:
+    bar = {"t": "2022-01-03T05:00:00Z", "o": 10, "c": 10}
+    for symbol in COHORT:
+        for adjustment in ("raw", "split"):
+            (tmp_path / f"{symbol}-{adjustment}.json").write_text(
+                json.dumps({"next_page_token": None, "bars": [bar]}), encoding="utf-8"
+            )
+    action = {
+        "acquiree_symbol": "CAT",
+        "acquirer_symbol": "XOM",
+        "effective_date": "2022-06-01",
+        "id": "fixture",
+    }
+    (tmp_path / "corporate-actions.json").write_text(
+        json.dumps({"next_page_token": None, "corporate_actions": {kind: [action]}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "corporate-actions-late-payments.json").write_text(
+        json.dumps({"next_page_token": None, "cash_dividends": []}), encoding="utf-8"
+    )
+    _raw, _adjusted, actions, _hashes = _load_inputs(tmp_path)
+    assert {"type": "unresolved", "symbol": "CAT", "ex_date": "2022-06-01"} in actions

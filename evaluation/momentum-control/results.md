@@ -71,12 +71,24 @@ Unrestricted SPY and the low-exposure controls differ materially in exposure.
 The first source query omitted payments processed in early 2025; the source
 query was supplemented with 2024 ex-date records whose payments were processed
 in January–March 2025 before the final artifact was written. The two added
-records affected MDY and SPY. The SHA-256 of the final JSON is
-`4a67246d4a7d16f6b6a89f3b276ef7343f6c0ae11c330ac2a10d44f4f084a008`.
+records affected MDY and SPY. The SHA-256 of the reviewed-and-rerun JSON is
+`e79e0656fa176a7ac032c3add6c30f397e2817edf40373318bd392a6a21b9140`.
 Raw local input hashes and the individual transactions are inside that JSON.
 The connected account returned these observations; subscription cost and
 redistribution rights were not independently established. No model call,
 order, paid subscription, or real-capital transaction was made for this run.
+
+Independent review identified two gaps in the first implementation: partial
+missing ranking inputs and mergers with a named acquirer were not always
+reported. The rerun records missing endpoint symbols and marks a book
+indeterminate when it trades on a partial ranking. It also flags unsupported
+corporate actions when the affected security belongs to the cohort, regardless
+of whether an acquirer is named. The 2021 warm-up had missing endpoints for
+all names and the book stayed in cash; no partial rankings occurred in the
+retained 2022–2024 inputs. The only unsupported action affecting a cohort
+security in the retained response was the already-flagged LIN event, which
+had a blank acquirer symbol. The corrected and earlier outputs have identical
+financial fields and transactions; the updated output adds explicit warnings.
 
 Run from this checkout with the locally retained `momentum-inputs` directory:
 

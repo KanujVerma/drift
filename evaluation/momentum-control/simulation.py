@@ -52,7 +52,11 @@ def _price_at_or_before(rows: dict[str, tuple[str, str]], day: date) -> Decimal 
     return value if value > 0 else None
 
 
-def _rank(adjusted: dict[str, dict[str, tuple[str, str]]], when: date) -> list[str]:
+def _rank(
+    adjusted: dict[str, dict[str, tuple[str, str]]],
+    when: date,
+    missing: list[str] | None = None,
+) -> list[str]:
     start, end = _month_before(when, 12), _month_before(when, 1)
     ranked = []
     for symbol in COHORT:
@@ -61,6 +65,8 @@ def _rank(adjusted: dict[str, dict[str, tuple[str, str]]], when: date) -> list[s
         recent = _price_at_or_before(rows, end)
         if old is not None and recent is not None:
             ranked.append((recent / old - 1, symbol))
+        elif missing is not None:
+            missing.append(symbol)
     return [symbol for _, symbol in sorted(ranked, key=lambda row: (-row[0], row[1]))]
 
 
@@ -100,8 +106,19 @@ def simulate(
     first = True
     pending: list[str] | None = None
     before_days = sorted(day for day in raw.get("SPY", {}) if day < days[0])
+
+    def rank_with_gaps(when: date) -> list[str]:
+        nonlocal indeterminate
+        missing: list[str] = []
+        ranked = _rank(adjusted, when, missing)
+        if missing:
+            warnings.add(f"missing momentum endpoints at {when}: {', '.join(missing)}")
+            if len(ranked) >= 4:
+                indeterminate = True
+        return ranked
+
     if strategy == "momentum" and before_days:
-        ranked = _rank(adjusted, date.fromisoformat(before_days[-1]))
+        ranked = rank_with_gaps(date.fromisoformat(before_days[-1]))
         if len(ranked) >= 4:
             pending = ranked[:4]
         else:
@@ -254,7 +271,7 @@ def simulate(
         if strategy == "momentum" and (
             index + 1 == len(days) or days[index + 1][5:7] != day[5:7]
         ):
-            ranked = _rank(adjusted, date.fromisoformat(day))
+            ranked = rank_with_gaps(date.fromisoformat(day))
             if len(ranked) < 4:
                 warnings.add(f"insufficient momentum history at {day}; no rebalance")
                 pending = None
@@ -355,13 +372,22 @@ def _load_inputs(
                     "ratio": str(D(str(row["new_rate"])) / D(str(row["old_rate"]))),
                 }
             )
-    for row in groups.get("stock_mergers", []):
-        if row.get("acquiree_symbol") in COHORT and not row.get("acquirer_symbol"):
+    handled = {"cash_dividends", "forward_splits", "reverse_splits"}
+    for kind, rows in groups.items():
+        if kind in handled:
+            continue
+        for row in rows:
+            symbol = row.get("acquiree_symbol") or row.get("symbol")
+            if symbol not in COHORT:
+                continue
+            effective = row.get("ex_date") or row.get("effective_date")
+            if not isinstance(effective, str):
+                raise ValueError(f"{kind} has no effective date for {symbol}")
             actions.append(
                 {
                     "type": "unresolved",
-                    "symbol": row["acquiree_symbol"],
-                    "ex_date": row["effective_date"],
+                    "symbol": symbol,
+                    "ex_date": effective,
                 }
             )
     return series["raw"], series["split"], actions, hashes
