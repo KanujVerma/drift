@@ -2388,6 +2388,15 @@ def _with_settlement(view: Json, settlement: dict[str, Json]) -> Json:
     updated["fill"] = settlement.get("fill")
     status = settlement.get("status")
     updated["settlement_status"] = status if isinstance(status, str) else None
+    for key in ("reasons", "limitations"):
+        if key not in settlement:
+            continue
+        value = settlement[key]
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            updated[f"settlement_{key}"] = value
+        else:
+            updated[f"settlement_{key}"] = None
+            updated["settlement_metadata_status"] = "invalid"
     return updated
 
 

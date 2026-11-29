@@ -937,6 +937,11 @@ def test_risk_rejection_is_durable_and_does_not_strand_later_decision(tmp_path):
     rejected_context = PortfolioManager.recover(path).context(RECORDED)
     assert rejected_context["decisions"][0]["settlement_status"] == "rejected"
     assert rejected_context["decisions"][0]["fill"] is None
+    before_settlement = PortfolioManager.recover(path).context(
+        RECORDED - timedelta(microseconds=1)
+    )
+    assert "settlement_reasons" not in before_settlement["decisions"][0]
+    assert "settlement_limitations" not in before_settlement["decisions"][0]
     with pytest.raises(ValueError):
         record_exploratory_fill(
             path,
@@ -949,6 +954,21 @@ def test_risk_rejection_is_durable_and_does_not_strand_later_decision(tmp_path):
     assert ledger.verified_events()[-1].event_hash == rejection.event_hash
     next_id = deterministic_memory_uuid7("after-risk-rejection")
     _submit_next(path, tmp_path, datetime(2026, 1, 6, 22, tzinfo=UTC), next_id)
+    review = next(
+        event
+        for event in ledger.verified_events()
+        if event.event_type == "information.review"
+        and thaw(event.payload).get("proposal_id") == str(next_id)
+    )
+    later_context = thaw(review.payload)["context"]
+    prior = next(
+        item
+        for item in later_context["decisions"]
+        if item["outcome_id"] == f"outcome:{BUY_ID}"
+    )
+    assert prior["settlement_reasons"] == thaw(rejection.payload)["reasons"]
+    assert prior["settlement_limitations"] == thaw(rejection.payload)["limitations"]
+    assert any("unauthenticated" in item for item in prior["settlement_limitations"])
     result = record_exploratory_fill(
         path,
         next_id,
@@ -985,6 +1005,9 @@ def test_expired_unfilled_decision_does_not_strand_later_decision(tmp_path):
     expired = ledger.verified_events()[-1]
     assert outcome["status"] == "expired" and thaw(expired.payload)["fill"] is None
     assert "coverage" in " ".join(outcome["limitations"]).lower()
+    before_expiration = PortfolioManager.recover(path).context(close)
+    assert "settlement_reasons" not in before_expiration["decisions"][0]
+    assert "settlement_limitations" not in before_expiration["decisions"][0]
     with pytest.raises(ValueError, match="pending"):
         expire_exploratory_pending(
             path, BUY_ID, recorded_at=close + timedelta(seconds=2)
@@ -992,6 +1015,23 @@ def test_expired_unfilled_decision_does_not_strand_later_decision(tmp_path):
     assert ledger.verified_events()[-1].event_hash == expired.event_hash
     next_id = deterministic_memory_uuid7("after-expiration")
     _submit_next(path, tmp_path, datetime(2026, 1, 6, 22, tzinfo=UTC), next_id)
+    review = next(
+        event
+        for event in ledger.verified_events()
+        if event.event_type == "information.review"
+        and thaw(event.payload).get("proposal_id") == str(next_id)
+    )
+    later_context = thaw(review.payload)["context"]
+    prior = next(
+        item
+        for item in later_context["decisions"]
+        if item["outcome_id"] == f"outcome:{BUY_ID}"
+    )
+    assert prior["settlement_reasons"] == thaw(expired.payload)["reasons"]
+    assert prior["settlement_limitations"] == thaw(expired.payload)["limitations"]
+    assert any(
+        "coverage is unverified" in item for item in prior["settlement_limitations"]
+    )
     result = record_exploratory_fill(
         path,
         next_id,
@@ -1180,3 +1220,33 @@ def test_later_invalidation_hides_risk_refusal_but_preserves_cash(
     assert context["book"]["cash"] == "10000"
     assert context["decisions"][0]["settlement_status"] == "unavailable"
     assert context["decisions"][0]["fill"] is None
+
+
+def test_malformed_settlement_metadata_is_reported_as_unknown(tmp_path):
+    from drift.manager.book import FILL, append_manager_event, replay
+
+    path, _, _ = _setup(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    settlement = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=FILL,
+        dedup_key=f"fill:{BUY_ID}",
+        timestamp=RECORDED,
+        payload={
+            "proposal_id": str(BUY_ID),
+            "status": "rejected",
+            "fill": None,
+            "reasons": "malformed, not a list",
+            "limitations": ["Synthetic limitation."],
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    context = PortfolioManager.recover(path).context(RECORDED)
+    view = context["decisions"][0]
+    assert view["settlement_reasons"] is None
+    assert view["settlement_metadata_status"] == "invalid"
+    assert view["settlement_limitations"] == ["Synthetic limitation."]
+    assert ledger.verified_events()[-1].event_hash == settlement.event_hash
