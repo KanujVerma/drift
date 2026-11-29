@@ -116,11 +116,15 @@ def collect_statements(
 
 
 def collect_news(
-    symbols: tuple[str, ...], start: str, end: str, state: Path
+    symbols: tuple[str, ...],
+    start: str,
+    end: str,
+    state: Path,
+    decision_cutoffs: tuple[datetime, ...] = (),
 ) -> tuple[tuple[TextInput, ...], tuple[str, ...]]:
     """Alpaca headlines when entitled, and Yahoo RSS for the same symbols."""
     allowed = frozenset(symbols)
-    news, gap = load_alpaca_news(symbols, start, end, allowed)
+    news, gap = load_alpaca_news(symbols, start, end, allowed, decision_cutoffs)
     gaps = [] if gap is None else [gap]
     rows = list(news)
     for symbol in symbols:

@@ -23,6 +23,7 @@ from drift.historical.sources import (
     fetch_json,
     load_alpaca_bars,
     load_alpaca_news,
+    news_cutoff_gap,
     parse_company_facts,
     parse_submission_filings,
     received_filing_excerpt,
@@ -57,8 +58,22 @@ def write_cases(state: Path) -> dict[str, object]:
             _stamp(day - timedelta(days=20)),
             decision_time(day).strftime("%Y-%m-%dT%H:%M:%SZ"),
             frozenset(symbols),
+            (decision_time(day),),
         )
-        news = _latest_news(news, 5)
+        cutoff = decision_time(day)
+        cutoff_gap = news_cutoff_gap(news, cutoff)
+        if cutoff_gap:
+            news_gap = " ".join(part for part in (news_gap, cutoff_gap) if part)
+        news = _latest_news(
+            tuple(
+                item
+                for item in news
+                if item.available_at is not None
+                and item.observed_at <= cutoff
+                and item.available_at <= cutoff
+            ),
+            5,
+        )
         if news_gap is not None:
             gaps = (*gaps, f"{name}: {news_gap}")
         else:

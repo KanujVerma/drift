@@ -26,6 +26,7 @@ from drift.historical.replay import (
     Study,
     apply_native,
     assert_isolated,
+    decision_time,
     missing_dates,
     prepare_review,
     texts_for_window,
@@ -37,6 +38,7 @@ from drift.historical.sources import (
     fetch_json,
     load_alpaca_bars,
     load_alpaca_news,
+    news_cutoff_gap,
     parse_company_facts,
     parse_submission_filings,
     parse_yahoo_chart,
@@ -568,9 +570,14 @@ def _news_for_windows(
             start.strftime("%Y-%m-%dT%H:%M:%SZ"),
             end.strftime("%Y-%m-%dT%H:%M:%SZ"),
             allowed,
+            tuple(decision_time(day) for day in window.decision_days),
         )
         if gap is not None:
             gaps.append(f"{name}: {gap}")
+        for day in window.decision_days:
+            cutoff_gap = news_cutoff_gap(rows, decision_time(day))
+            if cutoff_gap:
+                gaps.append(f"{name} {day.isoformat()}: {cutoff_gap}")
         for item in rows:
             found.setdefault(item.evidence_id, item)
     if gaps:
