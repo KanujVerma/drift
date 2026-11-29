@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -496,21 +496,33 @@ def test_native_second_decision_refuses_intervening_other_book_change(
         )
 
 
-def test_mock_native_price_citation_reaches_provisional_fill(tmp_path: Path) -> None:
+@pytest.mark.parametrize("record_at_close", [False, True])
+@pytest.mark.parametrize("corrupt_mark", [False, True])
+def test_mock_native_price_citation_reaches_provisional_fill(
+    tmp_path: Path,
+    record_at_close: bool,
+    corrupt_mark: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
     from test_information_paired_budget import _custom_paired_reviews
     from test_information_postclose import _study_mandate
     from test_information_study_execution import OBSERVED, RECEIVED, RECORDED, STAMP
-    from test_manager_cycle import _packet
+    from test_manager_cycle import _packet, _session
 
     from drift.information.paired_budget import _paired_request_transaction
     from drift.information.paired_native import (
         _record_native_completion,
         submit_paired_native,
+        validate_native_for_book,
     )
     from drift.information.study_execution import record_exploratory_fill
     from drift.ledger.sqlite import SQLiteLedger
-    from drift.manager.book import thaw
-    from drift.manager.models import EvidenceItem, ExitCondition
+    from drift.manager import service
+    from drift.manager.book import DECISION, MARK, append_manager_event, thaw
+    from drift.manager.models import EvidenceItem, ExitCondition, InvestmentProposal
+    from drift.manager.service import PortfolioManager
     from drift.prospective.trade_identity import canonical_trade_id
 
     identity = canonical_trade_id("iex", "ACME", STAMP, "V", 42)
@@ -526,8 +538,25 @@ def test_mock_native_price_citation_reaches_provisional_fill(tmp_path: Path) -> 
         price="99.9",
         price_role="trade",
     )
+    close = EvidenceItem(
+        evidence_id="synthetic-session-close",
+        kind="observation",
+        symbol="ACME",
+        observed_at=datetime(2026, 1, 6, 21, tzinfo=UTC),
+        available_at=datetime(2026, 1, 6, 21, 1, tzinfo=UTC),
+        limitations=("Synthetic, not authenticated.",),
+        summary="Synthetic close",
+        source_label="fixture",
+        price="110",
+        price_role="close",
+    )
     packet = _packet()
-    packet = packet.model_copy(update={"evidence": packet.evidence + (trade,)})
+    packet = packet.model_copy(
+        update={
+            "evidence": packet.evidence + (trade, close),
+            "sessions": packet.sessions + (_session(date(2026, 1, 7)),),
+        }
+    )
     budget = _custom_paired_reviews(tmp_path, packet, _study_mandate(), "ACME", "ACME")
     for arm in ("price", "research"):
         with _paired_request_transaction(budget, arm, CUTOFF) as (snapshot, db):
@@ -590,16 +619,60 @@ def test_mock_native_price_citation_reaches_provisional_fill(tmp_path: Path) -> 
     ).encode()
     for arm in ("price", "research"):
         book = tmp_path / arm / "book.sqlite"
+        recording_time = (
+            datetime(2026, 1, 6, 21, tzinfo=UTC) if record_at_close else RECORDED
+        )
         fill = record_exploratory_fill(
             book,
             BUY_ID,
             identity,
             body=body,
             received_at=RECEIVED,
-            recorded_at=RECORDED,
+            recorded_at=recording_time,
         )
         assert fill["status"] == "filled_provisional"
         assert fill["total_fee"] == "1.999"
+    for arm in ("price", "research"):
+        book = tmp_path / arm / "book.sqlite"
+
+        def altered_mark(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("event_type") == MARK:
+                payload = json.loads(json.dumps(kwargs["payload"]))
+                payload["mark"][0]["evidence_hash"] = "0" * 64
+                kwargs["payload"] = payload
+            return append_manager_event(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            if arm == "price" and corrupt_mark:
+                patch.setattr(service, "append_manager_event", altered_mark)
+            mark = _mapping(
+                PortfolioManager.recover(book).mark(
+                    datetime(2026, 1, 6, 21, 2, tzinfo=UTC)
+                )
+            )
+        assert mark["status"] == "marked"
+    if corrupt_mark:
+        book = tmp_path / "price" / "book.sqlite"
+        events = SQLiteLedger.open_existing(book).verified_events()
+        decision = next(event for event in events if event.event_type == DECISION)
+        saved = InvestmentProposal.model_validate_json(
+            json.dumps(thaw(decision.payload)["proposal"])
+        )
+        with pytest.raises(ValueError, match="mark evidence"):
+            validate_native_for_book(
+                book, saved, decision.timestamp, allow_settled_history=True
+            )
+        return
+    for arm in ("price", "research"):
+        book = tmp_path / arm / "book.sqlite"
+        events = SQLiteLedger.open_existing(book).verified_events()
+        decision = next(event for event in events if event.event_type == DECISION)
+        saved = InvestmentProposal.model_validate_json(
+            json.dumps(thaw(decision.payload)["proposal"])
+        )
+        assert validate_native_for_book(
+            book, saved, decision.timestamp, allow_settled_history=True
+        )
 
 
 def test_native_submission_refuses_other_book_change_after_validation(
@@ -932,3 +1005,243 @@ def test_native_replay_refuses_unvalidated_later_history(
         validate_native_for_book(
             book, proposal, decision.timestamp, allow_settled_history=True
         )
+
+
+@pytest.mark.parametrize("status", ["filled", "rejected"])
+def test_native_replay_rejects_settlement_after_next_session(
+    tmp_path: Path, status: str
+) -> None:
+    from datetime import UTC, datetime
+
+    from test_manager_cycle import ACME
+
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import (
+        _record_native_completion,
+        submit_paired_native,
+        validate_native_for_book,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import (
+        FILL,
+        Json,
+        append_manager_event,
+        apply_fill_json,
+        replay,
+        take_snapshot,
+        thaw,
+    )
+    from drift.manager.models import ExitCondition, InvestmentProposal
+
+    budget = _budget(tmp_path)
+    for arm in ("price", "research"):
+        with _paired_request_transaction(budget, arm, CUTOFF) as (snapshot, db):
+            if arm == "price":
+                alias = next(
+                    row["evidence_id"]
+                    for row in _mapping(snapshot["context"])["evidence"]
+                    if row["symbol"] == "ACME" and row["price"] == "100"
+                )
+                proposal = _proposal(
+                    as_of=CUTOFF,
+                    inference="native_supervised",
+                    model_identity=MODELS["sol"],
+                    evidence_ids=(alias,),
+                    exit_conditions=(
+                        ExitCondition(kind="price_below", threshold="90"),
+                    ),
+                )
+                result = _result(snapshot, proposal=proposal, response_id="resp-price")
+            else:
+                result = _result(snapshot, response_id="resp-research")
+            _record_native_completion(
+                db,
+                snapshot,
+                result,
+                expected_subject_hash="a" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+    for arm in ("price", "research"):
+        submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    book = tmp_path / "price" / "book.sqlite"
+    ledger = SQLiteLedger(book, create_schema=False)
+    events = ledger.verified_events()
+    decision = events[-1]
+    proposal = InvestmentProposal.model_validate_json(
+        json.dumps(thaw(decision.payload)["proposal"])
+    )
+    packet, _, _, _, book_id, kernel = replay(events)
+    fill: dict[str, Json] | None = None
+    payload: dict[str, Json] = {
+        "proposal_id": str(BUY_ID),
+        "status": status,
+        "price_evidence_id": "fixture-trade",
+        "exploratory_receipt_sha256": "a" * 64,
+    }
+    if status == "filled":
+        fill = {
+            "fill_price": "100",
+            "quantity": proposal.quantity,
+            "security_id": str(ACME),
+            "side": "buy",
+            "transaction_costs": "1",
+            "price_evidence_id": "fixture-trade",
+        }
+        apply_fill_json(kernel, fill)
+        payload.update(
+            {
+                "fill": fill,
+                "mark": None,
+                "advances": [],
+                "snapshot": take_snapshot(kernel, packet),
+            }
+        )
+    else:
+        payload["fill"] = None
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=FILL,
+        dedup_key=f"fill:{BUY_ID}",
+        timestamp=datetime(2026, 1, 6, 21, 0, 1, tzinfo=UTC),
+        payload=payload,
+        expected_previous_hash=decision.event_hash,
+    )
+    with pytest.raises(ValueError, match="next.*session"):
+        validate_native_for_book(
+            book, proposal, decision.timestamp, allow_settled_history=True
+        )
+
+
+def test_native_replay_rejects_ingest_with_wrong_event_time(tmp_path: Path) -> None:
+    from test_information_study_matching import _extra
+
+    from drift.information.paired_native import (
+        submit_paired_native,
+        validate_native_for_book,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import (
+        INGEST,
+        append_manager_event,
+        identity_hash,
+        model_json,
+        thaw,
+    )
+    from drift.manager.models import IngestBatch, InvestmentProposal
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    for arm in ("price", "research"):
+        submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    book = tmp_path / "price" / "book.sqlite"
+    ledger = SQLiteLedger(book, create_schema=False)
+    events = ledger.verified_events()
+    decision = events[-1]
+    proposal = InvestmentProposal.model_validate_json(
+        json.dumps(thaw(decision.payload)["proposal"])
+    )
+    item = _extra(at=CUTOFF + timedelta(seconds=5))
+    batch = IngestBatch(evidence=(item,))
+    append_manager_event(
+        ledger,
+        book_id=events[0].entity_id,
+        event_type=INGEST,
+        dedup_key=f"ingest:{identity_hash(batch)}",
+        timestamp=CUTOFF + timedelta(seconds=6),
+        payload={"evidence": [model_json(item)], "benchmark": []},
+        expected_previous_hash=decision.event_hash,
+    )
+    with pytest.raises(ValueError, match="ingest"):
+        validate_native_for_book(
+            book, proposal, decision.timestamp, allow_settled_history=True
+        )
+
+
+def test_native_replay_rejects_mark_before_a_fill(tmp_path: Path) -> None:
+    from drift.information.paired_native import (
+        submit_paired_native,
+        validate_native_for_book,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import (
+        MARK,
+        append_manager_event,
+        replay,
+        take_snapshot,
+        thaw,
+    )
+    from drift.manager.models import InvestmentProposal
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    for arm in ("price", "research"):
+        submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    book = tmp_path / "price" / "book.sqlite"
+    ledger = SQLiteLedger(book, create_schema=False)
+    events = ledger.verified_events()
+    decision = events[-1]
+    proposal = InvestmentProposal.model_validate_json(
+        json.dumps(thaw(decision.payload)["proposal"])
+    )
+    packet, _, _, _, book_id, kernel = replay(events)
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=MARK,
+        dedup_key="synthetic-empty-mark",
+        timestamp=CUTOFF + timedelta(seconds=5),
+        payload={
+            "advances": [],
+            "fill": None,
+            "mark": None,
+            "snapshot": take_snapshot(kernel, packet),
+        },
+        expected_previous_hash=decision.event_hash,
+    )
+    with pytest.raises(ValueError, match="mark"):
+        validate_native_for_book(
+            book, proposal, decision.timestamp, allow_settled_history=True
+        )
+
+
+def test_native_replay_allows_valid_post_decision_ingest(tmp_path: Path) -> None:
+    from test_information_study_matching import _extra
+
+    from drift.information.paired_native import (
+        submit_paired_native,
+        validate_native_for_book,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import thaw
+    from drift.manager.models import IngestBatch, InvestmentProposal
+    from drift.manager.service import PortfolioManager
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    for arm in ("price", "research"):
+        submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    book = tmp_path / "price" / "book.sqlite"
+    events = SQLiteLedger.open_existing(book).verified_events()
+    decision = events[-1]
+    proposal = InvestmentProposal.model_validate_json(
+        json.dumps(thaw(decision.payload)["proposal"])
+    )
+    outcome = _mapping(
+        PortfolioManager.recover(book).ingest(
+            IngestBatch(evidence=(_extra(at=CUTOFF + timedelta(seconds=5)),))
+        )
+    )
+    assert outcome["status"] == "ingested"
+    assert validate_native_for_book(
+        book, proposal, decision.timestamp, allow_settled_history=True
+    )

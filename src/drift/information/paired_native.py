@@ -238,9 +238,21 @@ def _load_validated_pair(
         INFORMATION_REQUEST_ATTEMPT,
         INGEST,
         MARK,
+        advance_dates,
+        evidence_hash,
+        identity_hash,
+        packet_through,
         replay,
         security_for,
+        symbol_for,
         thaw,
+    )
+    from drift.manager.models import EvidenceItem, IngestBatch
+    from drift.manager.service import (
+        _close_observation,
+        _latest_fill_id,
+        _session_bounds,
+        _study_mark_session,
     )
 
     if cutoff.tzinfo is None or cutoff.utcoffset() is None:
@@ -298,6 +310,7 @@ def _load_validated_pair(
         session_closes: dict[str, datetime] = {}
         security_ids: dict[str, str] = {}
         suffixes: dict[str, tuple[AuditEvent, ...]] = {}
+        prefixes: dict[str, tuple[AuditEvent, ...]] = {}
         mapping: dict[str, str] = {}
         subject_hash = None
         client_id = None
@@ -449,6 +462,7 @@ def _load_validated_pair(
             )
             security_ids[name] = str(security_for(packet, proposal.symbol))
             suffixes[name] = events[index + 1 :]
+            prefixes[name] = prefix
         assert subject_hash is not None and client_id is not None
         _require_matching_completed_account(db, subject_hash, client_id)
         if symbols["price"] != symbols["research"] or not _reviewed_prices_match(
@@ -482,13 +496,64 @@ def _load_validated_pair(
                 raise ValueError("paired completion decision history changed")
             previous = decision.timestamp
             settlement_seen = False
+            settlement_status = None
+            history = [*prefixes[name], decision]
             for later in suffix[1:]:
                 if later.timestamp <= decision.timestamp or later.timestamp < previous:
                     raise ValueError("paired completion decision history time changed")
                 data = thaw(later.payload)
                 if later.event_type == MARK:
-                    if data.get("fill") is not None:
-                        raise ValueError("paired completion decision history changed")
+                    if (
+                        not settlement_seen
+                        or settlement_status != "filled"
+                        or data.get("fill") is not None
+                    ):
+                        raise ValueError("invalid paired completion mark history")
+                    history_tuple = tuple(history)
+                    opening_packet, mark_mandate, _, _, _, kernel = replay(
+                        history_tuple
+                    )
+                    visible = packet_through(history_tuple, until=later.timestamp)
+                    book_path = Path(books[name][0])
+                    target = _study_mark_session(
+                        visible, mark_mandate, later.timestamp, book_path
+                    )
+                    if target is None or target < kernel.state.session_key.local_date:
+                        raise ValueError("invalid paired completion mark time")
+                    session_open, session_close = _session_bounds(visible, target)
+                    expected_marks = []
+                    for holding in kernel.state.holdings:
+                        symbol = symbol_for(visible, holding.security_id)
+                        item = _close_observation(
+                            visible,
+                            mark_mandate,
+                            symbol,
+                            as_of=later.timestamp,
+                            session_open=session_open,
+                            session_close=session_close,
+                            opening_packet=opening_packet,
+                        )
+                        if not isinstance(item, EvidenceItem):
+                            raise ValueError("invalid paired completion mark evidence")
+                        expected_marks.append(
+                            {
+                                "close_price": item.price,
+                                "evidence_hash": evidence_hash(item),
+                                "evidence_id": item.evidence_id,
+                                "security_id": str(holding.security_id),
+                            }
+                        )
+                    if (
+                        not expected_marks
+                        or data.get("mark") != expected_marks
+                        or data.get("advances")
+                        != advance_dates(
+                            visible, kernel.state.session_key.local_date, target
+                        )
+                        or later.deduplication_key
+                        != f"mark:{target.isoformat()}:{_latest_fill_id(history_tuple)}"
+                    ):
+                        raise ValueError("invalid paired completion mark evidence")
                 elif later.event_type == FILL:
                     order = proposals[name][0]
                     status = data.get("status")
@@ -524,6 +589,10 @@ def _load_validated_pair(
                     elif fill is not None:
                         raise ValueError("paired completion decision history changed")
                     if status in ("filled", "rejected"):
+                        if later.timestamp > session_closes[name]:
+                            raise ValueError(
+                                "settlement is outside the next declared session"
+                            )
                         source_hash = data.get("exploratory_receipt_sha256")
                         evidence_id = data.get("price_evidence_id")
                         if (
@@ -541,9 +610,21 @@ def _load_validated_pair(
                     ):
                         raise ValueError("paired completion decision history changed")
                     settlement_seen = True
-                elif later.event_type != INGEST:
+                    settlement_status = status
+                elif later.event_type == INGEST:
+                    try:
+                        batch = IngestBatch.model_validate_json(json.dumps(data))
+                    except TypeError, ValueError:
+                        raise ValueError("invalid paired completion ingest") from None
+                    if (
+                        batch.available_at != later.timestamp
+                        or later.deduplication_key != f"ingest:{identity_hash(batch)}"
+                    ):
+                        raise ValueError("invalid paired completion ingest")
+                else:
                     raise ValueError("paired completion decision history changed")
                 previous = later.timestamp
+                history.append(later)
         return proposals
 
 
