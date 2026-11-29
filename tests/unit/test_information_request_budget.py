@@ -142,3 +142,168 @@ def test_another_review_cannot_bypass_the_same_session_budget(tmp_path):
     with pytest.raises(ValueError, match="already.*attempt"):
         reserve_request(path, CUTOFF + timedelta(seconds=2))
     assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_backdated_review_after_later_ledger_activity_is_not_reserved(tmp_path):
+    from drift.information.study_model import reserve_request
+    from drift.manager.book import (
+        INFORMATION_REVIEW,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    payload = thaw(events[-1].payload)
+    _, _, _, _, book_id, _ = replay(events)
+    late = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key="synthetic-late-review",
+        timestamp=CUTOFF + timedelta(hours=1),
+        payload=payload,
+        expected_previous_hash=events[-1].event_hash,
+    )
+    backdated = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key="synthetic-backdated-review",
+        timestamp=CUTOFF,
+        payload=payload,
+        expected_previous_hash=late.event_hash,
+    )
+    with pytest.raises(ValueError, match="review.*preced"):
+        reserve_request(path, CUTOFF + timedelta(hours=1, minutes=1))
+    assert ledger.verified_events()[-1].event_hash == backdated.event_hash
+
+
+def test_reserved_scripted_decision_is_bound_to_its_saved_review(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.manager.book import thaw
+
+    path, review = _prepared(tmp_path)
+    attempt = reserve_request(path, CUTOFF + timedelta(seconds=1))
+    proposal = _proposal(as_of=CUTOFF)
+    outcome = submit_reserved_scripted_proposal(path, proposal)
+    assert outcome["request_status"] == "scripted_no_model_call"
+    assert outcome["review_hash"] == review["review_hash"]
+    assert outcome["attempt_hash"] == attempt["attempt_hash"]
+    assert outcome["decision"]["status"] == "accepted"
+    assert outcome["decision"]["fill"] is None
+    events = SQLiteLedger.open_existing(path).verified_events()
+    assert events[-2].event_hash == attempt["attempt_hash"]
+    assert events[-1].event_type == "manager.decision"
+    assert thaw(events[-1].payload)["proposal"]["inference"] == "scripted"
+    with pytest.raises(ValueError, match="attempt"):
+        submit_reserved_scripted_proposal(path, proposal)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"execution": "live"},
+        {"inference": "native_supervised", "model_identity": "gpt-6.2-sol"},
+        {"symbol": "BETA"},
+        {"evidence_ids": ("invented",)},
+    ],
+)
+def test_reserved_handoff_rejects_live_native_and_out_of_context(tmp_path, change):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+
+    path, _ = _prepared(tmp_path)
+    attempt = reserve_request(path, CUTOFF + timedelta(seconds=1))
+    proposal = _proposal(as_of=CUTOFF, **change)
+    with pytest.raises(ValueError):
+        submit_reserved_scripted_proposal(path, proposal)
+    assert (
+        SQLiteLedger.open_existing(path).verified_events()[-1].event_hash
+        == attempt["attempt_hash"]
+    )
+
+
+def test_reserved_handoff_rejects_unbound_attempt(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import submit_reserved_scripted_proposal
+    from drift.manager.book import (
+        INFORMATION_REQUEST_ATTEMPT,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    review = events[-1]
+    review_payload = thaw(review.payload)
+    _, _, _, _, book_id, _ = replay(events)
+    attempt = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REQUEST_ATTEMPT,
+        dedup_key="information-request-attempt:2026-01-05",
+        timestamp=CUTOFF + timedelta(seconds=1),
+        payload={
+            "session_day": "2026-01-05",
+            "review_hash": "0" * 64,
+            "proposal_id": str(BUY_ID),
+            "context_sha256": review_payload["context_sha256"],
+            "symbol": "ACME",
+        },
+        expected_previous_hash=review.event_hash,
+    )
+    with pytest.raises(ValueError, match="attempt.*match"):
+        submit_reserved_scripted_proposal(path, _proposal(as_of=CUTOFF))
+    assert ledger.verified_events()[-1].event_hash == attempt.event_hash
+
+
+def test_reserved_handoff_refuses_concurrent_head_change(tmp_path, monkeypatch):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.manager.book import INFORMATION_REVIEW, append_manager_event, replay
+
+    path, _ = _prepared(tmp_path)
+    reserve_request(path, CUTOFF + timedelta(seconds=1))
+    original = PortfolioManager.propose
+
+    def concurrent(self, proposal, **kwargs):
+        ledger = SQLiteLedger(path, create_schema=False)
+        events = ledger.verified_events()
+        _, _, _, _, book_id, _ = replay(events)
+        append_manager_event(
+            ledger,
+            book_id=book_id,
+            event_type=INFORMATION_REVIEW,
+            dedup_key="synthetic-concurrent-change",
+            timestamp=CUTOFF + timedelta(seconds=2),
+            payload={},
+            expected_previous_hash=events[-1].event_hash,
+        )
+        return original(self, proposal, **kwargs)
+
+    monkeypatch.setattr(PortfolioManager, "propose", concurrent)
+    with pytest.raises(ValueError, match="review head changed"):
+        submit_reserved_scripted_proposal(path, _proposal(as_of=CUTOFF))
+    assert not any(
+        event.event_type == "manager.decision"
+        for event in SQLiteLedger.open_existing(path).verified_events()
+    )

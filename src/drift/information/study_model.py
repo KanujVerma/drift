@@ -2,15 +2,18 @@
 
 This module does not call or authenticate a model. A reservation consumes the
 session budget even if a later request fails; the supplied clock is not an
-independent time attestation. Production use requires a reviewed live adapter,
-subscription and billing checks, and a trusted clock.
+independent time attestation. Review content and hashes are not independent
+origin authentication. Separate ledger copies do not share a budget. Production
+use requires a reviewed live adapter, subscription and billing checks, a trusted
+clock, and a shared budget. After an interrupted write, inspect the ledger
+before retrying: the reservation may already have committed.
 """
 
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from drift.information.decision import _book
+from drift.information.decision import _book, _validate_scripted_proposal
 from drift.manager.book import (
     INFORMATION_REQUEST_ATTEMPT,
     INFORMATION_REVIEW,
@@ -19,7 +22,7 @@ from drift.manager.book import (
     replay,
     thaw,
 )
-from drift.manager.models import INFORMATION_POST_CLOSE
+from drift.manager.models import INFORMATION_POST_CLOSE, InvestmentProposal
 from drift.manager.service import _study_review_session
 from drift.serialization.canonical import content_hash
 
@@ -54,6 +57,8 @@ def reserve_request(book_path: Path, now: datetime) -> dict[str, object]:
         raise ValueError("study model request already attempted for this session")
     if events[-1].event_hash != review.event_hash:
         raise ValueError("saved review is not the current ledger head")
+    if any(event.timestamp > cutoff for event in events[:-1]):
+        raise ValueError("saved review precedes earlier ledger activity")
     context = payload.get("context")
     context_hash = payload.get("context_sha256")
     proposal_id = payload.get("proposal_id")
@@ -88,7 +93,8 @@ def reserve_request(book_path: Path, now: datetime) -> dict[str, object]:
                 "context_sha256": context_hash,
                 "symbol": symbol,
                 "limitations": [
-                    "Caller-supplied clock; no model call or authentication."
+                    "Caller-supplied clock; no model call or authentication.",
+                    "Review origin is not authenticated; budget is per ledger copy.",
                 ],
             },
         ),
@@ -100,4 +106,70 @@ def reserve_request(book_path: Path, now: datetime) -> dict[str, object]:
         "review_hash": review.event_hash,
         "context_sha256": context_hash,
         "request_status": "reserved_no_model_call",
+    }
+
+
+def submit_reserved_scripted_proposal(
+    book_path: Path, proposal: InvestmentProposal
+) -> dict[str, object]:
+    """Submit a scripted fixture through a matching, current reservation.
+
+    The decision timestamp is its review cutoff; the reservation records the
+    later caller-supplied time. Neither event authenticates a model or source.
+    """
+    ledger, manager = _book(book_path)
+    events = ledger.verified_events()
+    packet, mandate, _, _, _, _ = replay(events)
+    if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
+        raise ValueError("isolated study mandate required")
+    if (
+        len(events) < 3
+        or events[-1].event_type != INFORMATION_REQUEST_ATTEMPT
+        or events[-2].event_type != INFORMATION_REVIEW
+    ):
+        raise ValueError("current review and attempt are required")
+    review, attempt = events[-2:]
+    cutoff = review.timestamp
+    if _study_review_session(packet, mandate, cutoff, book_path) is None:
+        raise ValueError("saved study review cutoff is invalid")
+    if any(event.timestamp > cutoff for event in events[:-2]):
+        raise ValueError("saved review precedes earlier ledger activity")
+    review_payload = thaw(review.payload)
+    if review_payload.get("as_of") != cutoff.isoformat() or proposal.as_of != cutoff:
+        raise ValueError("review and proposal do not match the study cutoff")
+    _validate_scripted_proposal(review_payload, proposal)
+    session_day = cutoff.astimezone(UTC).date().isoformat()
+    attempt_payload = thaw(attempt.payload)
+    next_open = min(
+        session.opened_at for session in packet.sessions if session.opened_at > cutoff
+    )
+    if (
+        attempt_payload.get("review_hash") != review.event_hash
+        or attempt_payload.get("proposal_id") != str(proposal.proposal_id)
+        or attempt_payload.get("context_sha256") != review_payload.get("context_sha256")
+        or attempt_payload.get("symbol") != proposal.symbol
+        or attempt_payload.get("session_day") != session_day
+        or attempt.deduplication_key != f"information-request-attempt:{session_day}"
+        or not cutoff <= attempt.timestamp < next_open
+        or sum(
+            event.event_type == INFORMATION_REQUEST_ATTEMPT
+            and thaw(event.payload).get("session_day") == session_day
+            for event in events
+        )
+        != 1
+    ):
+        raise ValueError("reserved attempt does not match the saved review")
+    result = manager.propose(
+        proposal, enforce_event_time=False, expected_review_head=attempt.event_hash
+    )
+    return {
+        "request_status": "scripted_no_model_call",
+        "review_hash": review.event_hash,
+        "attempt_hash": attempt.event_hash,
+        "decision": result,
+        "limitations": [
+            "Scripted fixture; no model call or authentication.",
+            "Decision time is the review cutoff; reservation time is caller-supplied.",
+            "Review origin is not authenticated; budget is per ledger copy.",
+        ],
     }

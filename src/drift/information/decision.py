@@ -175,15 +175,11 @@ def prepare_review(
     return {"context": context, "review_hash": event.event_hash}
 
 
-def submit_reviewed_proposal(book_path: Path, proposal: InvestmentProposal) -> object:
-    """Submit a scripted simulation tied to its immediately preceding review."""
-    ledger, manager = _book(book_path)
-    events = ledger.verified_events()
-    last = events[-1]
-    payload = thaw(last.payload)
-    if last.event_type != INFORMATION_REVIEW or payload.get("proposal_id") != str(
-        proposal.proposal_id
-    ):
+def _validate_scripted_proposal(
+    payload: dict[str, Json], proposal: InvestmentProposal
+) -> None:
+    """Validate a scripted proposal against one retained research context."""
+    if payload.get("proposal_id") != str(proposal.proposal_id):
         raise ValueError("matching current research review required")
     if proposal.execution != "simulation" or proposal.inference != "scripted":
         raise ValueError("only scripted simulated proposals are supported")
@@ -202,6 +198,16 @@ def submit_reviewed_proposal(book_path: Path, proposal: InvestmentProposal) -> o
     allowed = {item["evidence_id"] for item in evidence if isinstance(item, dict)}
     if not set(proposal.evidence_ids) <= allowed:
         raise ValueError("proposal cites evidence outside reviewed context")
+
+
+def submit_reviewed_proposal(book_path: Path, proposal: InvestmentProposal) -> object:
+    """Submit a scripted simulation tied to its immediately preceding review."""
+    ledger, manager = _book(book_path)
+    events = ledger.verified_events()
+    last = events[-1]
+    if last.event_type != INFORMATION_REVIEW:
+        raise ValueError("matching current research review required")
+    _validate_scripted_proposal(thaw(last.payload), proposal)
     return manager.propose(
         proposal, enforce_event_time=True, expected_review_head=last.event_hash
     )
