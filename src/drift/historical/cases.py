@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -21,15 +20,14 @@ from drift.historical.sources import (
     PriceBar,
     TextInput,
     fetch_json,
-    filing_archive_url,
-    filing_excerpt,
     load_alpaca_bars,
     load_alpaca_news,
     parse_company_facts,
     parse_submission_filings,
+    received_filing_excerpt,
 )
-from drift.prospective.collect import fetch_bytes
 from drift.prospective.config import UNIVERSE
+from drift.research.collect import _excerpt
 
 CASE_DATES = {
     "between": (date(2026, 10, 15), date(2026, 10, 16), date(2026, 10, 19)),
@@ -65,7 +63,7 @@ def write_cases(state: Path) -> dict[str, object]:
         else:
             gaps = tuple(gaps)
         kept = texts_for_window(texts, window)
-        excerpted, excerpt_gaps = _excerpts(kept)
+        excerpted, excerpt_gaps = _excerpts(state, kept)
         study = _study(
             bars,
             (*excerpted, *news),
@@ -150,7 +148,9 @@ def _filings_and_facts() -> tuple[TextInput, ...]:
     return tuple(found)
 
 
-def _excerpts(texts: tuple[TextInput, ...]) -> tuple[tuple[TextInput, ...], list[str]]:
+def _excerpts(
+    state: Path, texts: tuple[TextInput, ...]
+) -> tuple[tuple[TextInput, ...], list[str]]:
     cik_by_symbol = {symbol: cik for symbol, cik, _name in UNIVERSE}
     gaps: list[str] = []
     updated: list[TextInput] = []
@@ -159,29 +159,17 @@ def _excerpts(texts: tuple[TextInput, ...]) -> tuple[tuple[TextInput, ...], list
             updated.append(item)
             continue
         accession = item.evidence_id.removeprefix("sec:filing:")
-        try:
-            body = fetch_bytes(
-                filing_archive_url(
-                    cik_by_symbol[item.symbol], accession, item.document_name
-                )
-            )
-        except OSError as error:
+        excerpt, received, error = _excerpt(state, item, cik_by_symbol[item.symbol])
+        if error is not None or excerpt is None or received is None:
             gaps.append(f"{item.symbol} {accession}: {error}")
             updated.append(item)
             continue
-        excerpt = filing_excerpt(body.decode("utf-8", errors="replace"))
         if "item " not in excerpt.casefold():
             gaps.append(f"{item.symbol} {accession}: no narrative item")
             updated.append(item)
             continue
-        updated.append(
-            replace(
-                item,
-                summary=f"{item.summary} Excerpt: {excerpt}",
-                source_label="sec-filing-text",
-                limitations=item.limitations + ("excerpt is not the full filing",),
-            )
-        )
+        updated.append(item)
+        updated.append(received_filing_excerpt(item, excerpt, received))
     return tuple(updated), gaps
 
 

@@ -22,7 +22,7 @@ from drift.historical.replay import (
     render_decision_prompt,
     research_brief,
 )
-from drift.historical.sources import PriceBar, TextInput
+from drift.historical.sources import PriceBar, TextInput, has_excerpt_receipt
 from drift.manager.models import (
     REQUIRED_CONTEXT_LIMITATIONS,
     REQUIRED_PACKET_LIMITATIONS,
@@ -121,6 +121,7 @@ def assemble_book(
         for item in texts
         if item.observed_at <= as_of
         and (item.available_at is None or item.available_at <= as_of)
+        and has_excerpt_receipt(item)
     ]
     visible_suggestions = tuple(
         item for item in suggestions if item.observed_at <= as_of

@@ -18,7 +18,7 @@ from typing import Literal
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PERIOD_START = re.compile(r"period start (\d{4}-\d{2}-\d{2})")
 _FILING = re.compile(
-    r"^(?P<form>10-K/A|10-Q/A|8-K/A|10-K|10-Q|8-K) accession \S+"
+    r"^(?P<form>10-K/A|10-Q/A|8-K/A|10-K|10-Q|8-K) accession (?P<accession>\S+)"
     r"(?: report (?P<report>\d{4}-\d{2}-\d{2}))?"
 )
 
@@ -216,7 +216,17 @@ def _amended_filing(
             and candidate.observed_at <= as_of
             and candidate.available_at <= as_of
         ]
-        if len(targets) == 1 and targets[0].evidence_id == row.evidence_id:
+        accessions = {
+            match.group("accession")
+            for candidate in targets
+            if (match := _FILING.match(candidate.summary)) is not None
+        }
+        own = _FILING.match(row.summary)
+        if (
+            len(accessions) == 1
+            and own is not None
+            and own.group("accession") in accessions
+        ):
             return True
     return False
 

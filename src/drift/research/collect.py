@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import xml.etree.ElementTree as ET
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import sleep
@@ -28,6 +27,7 @@ from drift.historical.sources import (
     parse_company_facts,
     parse_submission_filings,
     parse_yahoo_chart,
+    received_filing_excerpt,
 )
 from drift.prospective.collect import fetch_bytes, rss_headlines
 from drift.research.universe import RESEARCH_UNIVERSE, ResearchName
@@ -174,19 +174,13 @@ def collect_excerpts(
         if item.evidence_id not in chosen_ids or item.document_name is None:
             updated.append(item)
             continue
-        excerpt, error = _excerpt(state, item, cik.get(item.symbol, ""))
-        if error is not None or excerpt is None:
+        excerpt, received, error = _excerpt(state, item, cik.get(item.symbol, ""))
+        if error is not None or excerpt is None or received is None:
             gaps.append(f"{item.symbol} filing text: {error or 'empty'}")
             updated.append(item)
             continue
-        updated.append(
-            replace(
-                item,
-                summary=f"{item.summary} Excerpt: {excerpt}",
-                source_label="sec-filing-text",
-                limitations=item.limitations + ("excerpt is not the full filing",),
-            )
-        )
+        updated.append(item)
+        updated.append(received_filing_excerpt(item, excerpt, received))
     return tuple(updated), tuple(gaps)
 
 
@@ -255,23 +249,52 @@ def _cached_json(state: Path, name: str, url: str) -> tuple[object | None, str |
     return payload, fetched_error
 
 
-def _excerpt(state: Path, item: TextInput, cik: str) -> tuple[str | None, str | None]:
+def _excerpt(
+    state: Path, item: TextInput, cik: str
+) -> tuple[str | None, datetime | None, str | None]:
     if cik == "" or item.document_name is None:
-        return None, "filing has no CIK or primary document"
+        return None, None, "filing has no CIK or primary document"
     accession = item.evidence_id.removeprefix("sec:filing:")
-    path = state / "raw" / f"excerpt-{accession.replace('/', '-')}.txt"
+    path = state / "raw" / f"excerpt-{accession.replace('/', '-')}.receipt.json"
     if path.is_file():
-        cached = path.read_text(encoding="utf-8").strip()
-        if cached:
-            return cached, None
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            text = cached["excerpt"]
+            received = datetime.fromisoformat(cached["received_at"])
+            if (
+                isinstance(text, str)
+                and text.strip()
+                and cached["evidence_id"] == item.evidence_id
+                and cached["document_name"] == item.document_name
+                and received.tzinfo is not None
+                and received <= datetime.now(UTC)
+                and cached["excerpt_sha256"]
+                == hashlib.sha256(text.encode()).hexdigest()
+            ):
+                return text, received, None
+        except KeyError, TypeError, ValueError, OSError:
+            pass
     try:
         body = fetch_bytes(filing_archive_url(cik, accession, item.document_name))
     except OSError as error:
-        return None, str(error)
+        return None, None, str(error)
+    received = datetime.now(UTC)
     sleep(0.2)
     text = filing_excerpt(body.decode("utf-8", errors="replace"))
     if not text:
-        return None, "filing document had no visible text"
+        return None, None, "filing document had no visible text"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return text, None
+    path.write_text(
+        json.dumps(
+            {
+                "evidence_id": item.evidence_id,
+                "document_name": item.document_name,
+                "received_at": received.isoformat(),
+                "body_sha256": hashlib.sha256(body).hexdigest(),
+                "excerpt_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "excerpt": text,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return text, received, None

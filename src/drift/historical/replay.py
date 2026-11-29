@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from drift.domain.evaluator_portfolio import decimal_context
 from drift.historical.select import Window
-from drift.historical.sources import PriceBar, TextInput
+from drift.historical.sources import PriceBar, TextInput, has_excerpt_receipt
 from drift.manager.book import packet_through
 from drift.manager.evidence_validity import (
     CitationRow,
@@ -384,8 +384,9 @@ def texts_for_window(
     """Keep a short pre-window sample plus anything filed inside the window."""
     start = open_time(window.decision_days[0])
     end = decision_time(window.settlement_day)
-    before = [item for item in texts if item.observed_at <= start]
-    during = [item for item in texts if start < item.observed_at <= end]
+    eligible = [item for item in texts if has_excerpt_receipt(item)]
+    before = [item for item in eligible if item.observed_at <= start]
+    during = [item for item in eligible if start < item.observed_at <= end]
     kept: list[TextInput] = []
     for symbol in symbols if symbols is not None else tuple(row[0] for row in UNIVERSE):
         fundamentals = [
@@ -641,7 +642,7 @@ def _items_through(
                 if item.available_at <= deadline:
                     items.append(item)
     for text in study.texts:
-        if text.symbol not in _symbols(study):
+        if text.symbol not in _symbols(study) or not has_excerpt_receipt(text):
             continue
         available = _ready_at(text, window)
         if available <= deadline:
@@ -733,7 +734,7 @@ def _texts_due(
     opened = open_time(day)
     due: list[EvidenceItem] = []
     for text in study.texts:
-        if text.symbol not in _symbols(study):
+        if text.symbol not in _symbols(study) or not has_excerpt_receipt(text):
             continue
         available = _ready_at(text, window)
         if at_open and available == opened:
@@ -752,7 +753,13 @@ def _ready_at(item: TextInput, window: Window) -> datetime:
 
 
 def _text_item(item: TextInput, available: datetime | None = None) -> EvidenceItem:
-    when = item.observed_at if available is None else available
+    if not has_excerpt_receipt(item):
+        raise ValueError("filing excerpt lacks a receipt time")
+    when = max(
+        item.observed_at,
+        item.available_at or item.observed_at,
+        available or item.observed_at,
+    )
     limitations = item.limitations
     if when != item.observed_at and (
         item.available_at is None or when != item.available_at

@@ -35,21 +35,20 @@ from drift.historical.sources import (
     PriceBar,
     TextInput,
     fetch_json,
-    filing_archive_url,
-    filing_excerpt,
     load_alpaca_bars,
     load_alpaca_news,
     parse_company_facts,
     parse_submission_filings,
     parse_yahoo_chart,
+    received_filing_excerpt,
     restamp_companyfact,
     submission_file_names,
     yahoo_adjustment_note,
     yahoo_split_dates,
 )
 from drift.manager.service import ManagerError
-from drift.prospective.collect import fetch_bytes
 from drift.prospective.config import UNIVERSE
+from drift.research.collect import _excerpt as _cached_excerpt
 
 DEFAULT_STATE = Path(".local-artifacts/historical")
 PERIOD_START = int(datetime(2020, 12, 1, tzinfo=UTC).timestamp())
@@ -297,6 +296,8 @@ def _load(state: Path, regime: str) -> tuple[Study, Window]:
             document_name=_optional_text(row.get("document_name")),
             report_date=_optional_text(row.get("report_date")),
             available_at=_optional_time(row.get("available_at")),
+            excerpt_received_at=_optional_time(row.get("excerpt_received_at")),
+            excerpt_sha256=_optional_text(row.get("excerpt_sha256")),
         )
         for row in cached["texts"]
     )
@@ -346,6 +347,12 @@ def _cache_study(state: Path, study: Study) -> None:
                     None if item.available_at is None else item.available_at.isoformat()
                 ),
                 "observed_at": item.observed_at.isoformat(),
+                "excerpt_received_at": (
+                    None
+                    if item.excerpt_received_at is None
+                    else item.excerpt_received_at.isoformat()
+                ),
+                "excerpt_sha256": item.excerpt_sha256,
                 "document_name": item.document_name,
                 "report_date": item.report_date,
                 "source_label": item.source_label,
@@ -523,48 +530,18 @@ def _attach_excerpts(
         if chosen is None or chosen.document_name is None:
             updated.append(item)
             continue
-        excerpt, error = _cached_excerpt(
+        excerpt, received, error = _cached_excerpt(
             state,
             chosen,
             cik_by_symbol[chosen.symbol],
         )
-        if error is not None or excerpt is None:
+        if error is not None or excerpt is None or received is None:
             gaps.append(f"{chosen.symbol} filing text {chosen.evidence_id}: {error}")
             updated.append(item)
             continue
-        updated.append(
-            replace(
-                item,
-                summary=f"{item.summary} Excerpt: {excerpt}",
-                source_label="sec-filing-text",
-                limitations=item.limitations + ("excerpt is not the full filing",),
-            )
-        )
+        updated.append(item)
+        updated.append(received_filing_excerpt(item, excerpt, received))
     return updated, gaps
-
-
-def _cached_excerpt(
-    state: Path, item: TextInput, cik: str
-) -> tuple[str | None, str | None]:
-    accession = item.evidence_id.removeprefix("sec:filing:")
-    path = state / "raw" / f"excerpt-{accession.replace('/', '-')}.txt"
-    if path.is_file():
-        cached = path.read_text(encoding="utf-8").strip()
-        if cached:
-            return cached, None
-    if item.document_name is None:
-        return None, "filing has no primary document"
-    try:
-        body = fetch_bytes(filing_archive_url(cik, accession, item.document_name))
-    except (OSError, urllib.error.URLError) as error:
-        return None, str(error)
-    sleep(0.2)
-    text = filing_excerpt(body.decode("utf-8", errors="replace"))
-    if not text:
-        return None, "filing document had no visible text"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return text, None
 
 
 def _news_for_windows(

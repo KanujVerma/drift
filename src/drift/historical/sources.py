@@ -7,6 +7,7 @@ and filings. Yahoo chart bars are the labeled fallback for prices.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -73,6 +74,51 @@ class TextInput:
     document_name: str | None = None
     report_date: str | None = None
     available_at: datetime | None = None
+    excerpt_received_at: datetime | None = None
+    excerpt_sha256: str | None = None
+
+
+def has_excerpt_receipt(item: TextInput) -> bool:
+    """Filing text requires its own receipt and a digest bound to the excerpt."""
+    if item.source_label != "sec-filing-text":
+        return True
+    if (
+        item.excerpt_received_at is None
+        or item.excerpt_received_at.tzinfo is None
+        or item.available_at is None
+        or item.available_at.tzinfo is None
+        or item.available_at < item.excerpt_received_at
+    ):
+        return False
+    _prefix, separator, excerpt = item.summary.partition(" Excerpt: ")
+    return bool(separator and excerpt and item.excerpt_sha256) and (
+        hashlib.sha256(excerpt.encode()).hexdigest() == item.excerpt_sha256
+    )
+
+
+def received_filing_excerpt(
+    item: TextInput, text: str, received: datetime
+) -> TextInput:
+    """Keep exact text separate from metadata and gate it by its receipt."""
+    if received.tzinfo is None or not text.strip():
+        raise ValueError("filing excerpt requires text and a timezone-aware receipt")
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    return replace(
+        item,
+        evidence_id=f"sec:excerpt:{item.symbol}:{item.evidence_id}",
+        summary=f"{item.summary} Excerpt: {text}",
+        source_label="sec-filing-text",
+        excerpt_received_at=received,
+        excerpt_sha256=digest,
+        available_at=max(
+            item.observed_at, item.available_at or item.observed_at, received
+        ),
+        limitations=item.limitations
+        + (
+            "excerpt is not the full filing; receipt is not proof of origin",
+            f"excerpt received {received.isoformat()}; sha256 {digest}",
+        ),
+    )
 
 
 @dataclass(frozen=True)
