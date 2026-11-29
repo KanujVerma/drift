@@ -131,9 +131,12 @@ def test_case_records_gap_when_news_arrived_after_decision(
     assert all(texts == (eligible,) for texts in captured)
 
 
+@pytest.mark.parametrize("published_after_cutoff", [False, True])
 def test_window_records_gap_for_news_received_after_decision(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, published_after_cutoff: bool
 ) -> None:
+    from datetime import timedelta
+
     from test_historical_replay import _study
 
     from drift.historical import __main__ as historical
@@ -146,7 +149,7 @@ def test_window_records_gap_for_news_received_after_decision(
         "news:one",
         "AAPL",
         "news",
-        cutoff,
+        cutoff + timedelta(hours=1) if published_after_cutoff else cutoff,
         "headline",
         "alpaca-news",
         ("fixture",),
@@ -182,6 +185,13 @@ def test_news_cutoff_distinguishes_timely_unknown_and_future_items() -> None:
         )
         is None
     )
+    future = replace(
+        row,
+        observed_at=cutoff + timedelta(hours=1),
+        available_at=cutoff + timedelta(hours=1),
+    )
+    assert news_cutoff_gap((future,), cutoff) is not None
+    assert news_cutoff_gap((replace(future, available_at=None),), cutoff) is not None
 
 
 def test_research_prepare_records_late_receipt_and_preserves_fetch_gap(

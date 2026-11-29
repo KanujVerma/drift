@@ -100,15 +100,11 @@ class TextInput:
 
 
 def news_cutoff_gap(rows: tuple[TextInput, ...], cutoff: datetime) -> str | None:
-    """Flag headlines whose historical availability cannot be established."""
-    if any(
-        item.observed_at <= cutoff
-        and (item.available_at is None or item.available_at > cutoff)
-        for item in rows
-    ):
+    """Flag responses containing headlines unavailable at the decision cutoff."""
+    if any(item.available_at is None or item.available_at > cutoff for item in rows):
         return (
             "News coverage at the decision cutoff is unverified; "
-            "some headlines lack timely receipts."
+            "some headlines have later or unknown availability."
         )
     return None
 
