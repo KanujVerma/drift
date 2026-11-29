@@ -15,7 +15,7 @@ from typing import cast
 from uuid import UUID
 
 from drift.domain.events import AuditEvent
-from drift.information.decision import _book, _validate_scripted_proposal
+from drift.information.decision import _book, _same_instant, _validate_scripted_proposal
 from drift.manager.book import (
     DECISION,
     INFORMATION_REQUEST_ATTEMPT,
@@ -107,10 +107,13 @@ def _study_attempt_days(
             or any(prior.timestamp > cutoff for prior in events[: index - 1])
             or _decision_at_cutoff(events[: index - 1], cutoff)
             or not isinstance(context, dict)
+            or not _same_instant(context.get("as_of"), cutoff)
             or not isinstance(context_hash, str)
             or content_hash(context) != context_hash
-            or payload.get("as_of") != cutoff.isoformat()
+            or not _same_instant(payload.get("as_of"), cutoff)
             or not _valid_proposal_identity(payload.get("proposal_id"))
+            or review.deduplication_key
+            != f"information-review:{payload.get('proposal_id')}"
             or payload.get("symbol") not in mandate.allowed_symbols
             or attempt.get("review_hash") != review.event_hash
             or attempt.get("proposal_id") != payload.get("proposal_id")
@@ -165,14 +168,17 @@ def reserve_request(book_path: Path, now: datetime) -> dict[str, object]:
     symbol = payload.get("symbol")
     if (
         not isinstance(context, dict)
+        or not _same_instant(context.get("as_of"), cutoff)
         or not isinstance(context_hash, str)
         or content_hash(context) != context_hash
         or not _valid_proposal_identity(proposal_id)
         or not isinstance(symbol, str)
         or symbol not in mandate.allowed_symbols
-        or payload.get("as_of") != cutoff.isoformat()
+        or not _same_instant(payload.get("as_of"), cutoff)
     ):
         raise ValueError("saved review context or identity is invalid")
+    if review.deduplication_key != f"information-review:{proposal_id}":
+        raise ValueError("saved review key does not match its proposal identity")
     next_open = min(
         session.opened_at for session in packet.sessions if session.opened_at > cutoff
     )
@@ -233,7 +239,10 @@ def _validated_reserved_pair(
     if any(event.timestamp > cutoff for event in events[:-2]):
         raise ValueError("saved review precedes earlier ledger activity")
     review_payload = thaw(review.payload)
-    if review_payload.get("as_of") != cutoff.isoformat() or proposal.as_of != cutoff:
+    if (
+        not _same_instant(review_payload.get("as_of"), cutoff)
+        or proposal.as_of != cutoff
+    ):
         raise ValueError("review and proposal do not match the study cutoff")
     _validate_scripted_proposal(review_payload, proposal)
     session_day = cutoff.astimezone(UTC).date().isoformat()

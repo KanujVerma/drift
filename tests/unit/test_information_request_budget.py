@@ -610,7 +610,7 @@ def _append_synthetic_legacy_review(ledger, proposal_id):
         ledger,
         book_id=book_id,
         event_type=INFORMATION_REVIEW,
-        dedup_key=f"synthetic-legacy-review:{proposal_id}",
+        dedup_key=f"information-review:{proposal_id}",
         timestamp=CUTOFF,
         payload=payload,
         expected_previous_hash=events[-1].event_hash,
@@ -887,5 +887,244 @@ def test_reservation_refuses_malformed_review_proposal_identity(tmp_path):
         expected_previous_hash=events[-1].event_hash,
     )
     with pytest.raises(ValueError, match="identity"):
+        reserve_request(path, CUTOFF)
+    assert ledger.verified_events()[-1].event_hash == review.event_hash
+
+
+def test_reservation_refuses_review_with_noncanonical_key(tmp_path):
+    from drift.information.study_model import reserve_request
+    from drift.manager.book import (
+        INFORMATION_REVIEW,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key="synthetic-wrong-review-key",
+        timestamp=CUTOFF,
+        payload=thaw(events[-1].payload),
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="review.*key"):
+        reserve_request(path, CUTOFF)
+    assert ledger.verified_events()[-1].event_hash == review.event_hash
+
+
+def test_malformed_review_key_invalidates_retained_attempt(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.manager.book import (
+        INFORMATION_REQUEST_ATTEMPT,
+        INFORMATION_REVIEW,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    payload = thaw(events[-1].payload)
+    _, _, _, _, book_id, _ = replay(events)
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key="synthetic-wrong-review-key",
+        timestamp=CUTOFF,
+        payload=payload,
+        expected_previous_hash=events[-1].event_hash,
+    )
+    attempt = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REQUEST_ATTEMPT,
+        dedup_key="information-request-attempt:2026-01-05",
+        timestamp=CUTOFF,
+        payload={
+            "session_day": "2026-01-05",
+            "review_hash": review.event_hash,
+            "proposal_id": payload["proposal_id"],
+            "context_sha256": payload["context_sha256"],
+            "symbol": payload["symbol"],
+        },
+        expected_previous_hash=review.event_hash,
+    )
+    with pytest.raises(ValueError, match="malformed.*attempt"):
+        PortfolioManager.recover(path).propose(_proposal(as_of=CUTOFF))
+    assert ledger.verified_events()[-1].event_hash == attempt.event_hash
+
+
+def test_non_utc_cutoff_is_normalized_for_reservation_and_handoff(tmp_path):
+    from datetime import timezone
+
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.manager.book import thaw
+
+    path = tmp_path / "book.sqlite"
+    PortfolioManager.open(path, _packet(), _study_mandate())
+    local_cutoff = CUTOFF.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    with Store(tmp_path / "research.sqlite") as store:
+        prepare_review(store, path, BUY_ID, local_cutoff, "daily", symbol="ACME")
+    ledger = SQLiteLedger.open_existing(path)
+    review = ledger.verified_events()[-1]
+    assert review.timestamp == CUTOFF
+    assert thaw(review.payload)["as_of"] == CUTOFF.isoformat()
+    reserve_request(path, CUTOFF + timedelta(seconds=1))
+    result = submit_reserved_scripted_proposal(
+        path, _proposal(as_of=CUTOFF), recorded_at=CUTOFF + timedelta(seconds=2)
+    )
+    assert result["decision"]["status"] == "accepted"
+
+
+def test_retained_legacy_non_utc_review_can_be_reserved_without_rewrite(tmp_path):
+    from datetime import timezone
+
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.manager.book import INFORMATION_REVIEW, append_manager_event, replay
+    from drift.serialization.canonical import content_hash
+
+    path = tmp_path / "book.sqlite"
+    manager, _ = PortfolioManager.open(path, _packet(), _study_mandate())
+    context = manager.context(CUTOFF)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    local_cutoff = CUTOFF.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key=f"information-review:{BUY_ID}",
+        timestamp=CUTOFF,
+        payload={
+            "proposal_id": str(BUY_ID),
+            "as_of": local_cutoff.isoformat(),
+            "symbol": "ACME",
+            "context": context,
+            "context_sha256": content_hash(context),
+            "limitations": ["Synthetic legacy fixture."],
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    result = reserve_request(path, CUTOFF + timedelta(seconds=1))
+    assert result["review_hash"] == review.event_hash
+    decision = submit_reserved_scripted_proposal(
+        path, _proposal(as_of=CUTOFF), recorded_at=CUTOFF + timedelta(seconds=2)
+    )
+    assert decision["decision"]["status"] == "accepted"
+    assert ledger.verified_events()[1].event_hash == review.event_hash
+
+
+def test_scripted_submission_refuses_review_with_noncanonical_key(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.information.decision import submit_reviewed_proposal
+    from drift.manager.book import (
+        INFORMATION_REVIEW,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key="synthetic-wrong-review-key",
+        timestamp=CUTOFF,
+        payload=thaw(events[-1].payload),
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="review"):
+        submit_reviewed_proposal(path, _proposal(as_of=CUTOFF))
+    assert ledger.verified_events()[-1].event_hash == review.event_hash
+
+
+@pytest.mark.parametrize(
+    "saved_time", ["2026-01-05T22:00:00", "2026-01-06T03:31:00+05:30", "invalid"]
+)
+def test_reservation_refuses_ambiguous_or_different_review_time(tmp_path, saved_time):
+    from drift.information.study_model import reserve_request
+    from drift.manager.book import INFORMATION_REVIEW, append_manager_event, replay
+    from drift.serialization.canonical import content_hash
+
+    path = tmp_path / "book.sqlite"
+    manager, _ = PortfolioManager.open(path, _packet(), _study_mandate())
+    context = manager.context(CUTOFF)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key=f"information-review:{BUY_ID}",
+        timestamp=CUTOFF,
+        payload={
+            "proposal_id": str(BUY_ID),
+            "as_of": saved_time,
+            "symbol": "ACME",
+            "context": context,
+            "context_sha256": content_hash(context),
+            "limitations": ["Synthetic fixture."],
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="context or identity"):
+        reserve_request(path, CUTOFF + timedelta(seconds=1))
+    assert ledger.verified_events()[-1].event_hash == review.event_hash
+
+
+def test_reservation_refuses_context_from_a_different_cutoff(tmp_path):
+    from drift.information.study_model import reserve_request
+    from drift.manager.book import INFORMATION_REVIEW, append_manager_event, replay
+    from drift.serialization.canonical import content_hash
+
+    path = tmp_path / "book.sqlite"
+    manager, _ = PortfolioManager.open(path, _packet(), _study_mandate())
+    context = manager.context(CUTOFF + timedelta(hours=1))
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key=f"information-review:{BUY_ID}",
+        timestamp=CUTOFF,
+        payload={
+            "proposal_id": str(BUY_ID),
+            "as_of": CUTOFF.isoformat(),
+            "symbol": "ACME",
+            "context": context,
+            "context_sha256": content_hash(context),
+            "limitations": ["Synthetic mismatched context."],
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="context or identity"):
         reserve_request(path, CUTOFF)
     assert ledger.verified_events()[-1].event_hash == review.event_hash

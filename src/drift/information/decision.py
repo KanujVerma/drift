@@ -32,6 +32,23 @@ from drift.manager.service import PortfolioManager
 from drift.serialization.canonical import content_hash
 
 
+def _same_instant(value: object, expected: datetime) -> bool:
+    """Compare aware timestamps without changing retained source spelling."""
+    if not isinstance(value, str):
+        return False
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return (
+        stamp.tzinfo is not None
+        and stamp.utcoffset() is not None
+        and expected.tzinfo is not None
+        and expected.utcoffset() is not None
+        and stamp == expected
+    )
+
+
 def _book(path: Path) -> tuple[SQLiteLedger, PortfolioManager]:
     resolved = path.resolve()
     assert_isolated(resolved.parent)
@@ -70,6 +87,7 @@ def prepare_review(
     if INFORMATION_POST_CLOSE in mandate.acknowledgements:
         if as_of.tzinfo is None or as_of.utcoffset() is None:
             raise ValueError("study review time must be timezone-aware")
+        as_of = as_of.astimezone(UTC)
         from drift.information.study_model import (
             _decision_at_cutoff,
             _study_attempt_days,
@@ -199,13 +217,15 @@ def _validate_scripted_proposal(
         raise ValueError("only scripted simulated proposals are supported")
     if proposal.symbol != payload.get("symbol"):
         raise ValueError("proposal symbol does not match review")
-    if proposal.as_of.isoformat() != payload.get("as_of"):
+    if not _same_instant(payload.get("as_of"), proposal.as_of):
         raise ValueError("proposal time does not match review")
     context = payload.get("context")
     if not isinstance(context, dict) or content_hash(context) != payload.get(
         "context_sha256"
     ):
         raise ValueError("review context hash mismatch")
+    if not _same_instant(context.get("as_of"), proposal.as_of):
+        raise ValueError("review context time does not match proposal")
     evidence = context.get("evidence")
     if not isinstance(evidence, list):
         raise ValueError("review evidence missing")
@@ -219,7 +239,10 @@ def submit_reviewed_proposal(book_path: Path, proposal: InvestmentProposal) -> o
     ledger, manager = _book(book_path)
     events = ledger.verified_events()
     last = events[-1]
-    if last.event_type != INFORMATION_REVIEW:
+    if (
+        last.event_type != INFORMATION_REVIEW
+        or last.deduplication_key != f"information-review:{proposal.proposal_id}"
+    ):
         raise ValueError("matching current research review required")
     _validate_scripted_proposal(thaw(last.payload), proposal)
     return manager.propose(
