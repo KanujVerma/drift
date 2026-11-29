@@ -677,3 +677,46 @@ def test_native_submission_holds_other_book_through_decision_append(
             thread.join(timeout=10)
     assert completed.is_set()
     assert not errors
+
+
+@pytest.mark.parametrize("_trial", range(3))
+def test_concurrent_native_submissions_terminate_and_preserve_one_decision_per_arm(
+    tmp_path,
+    _trial,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from drift.information.paired_native import submit_paired_native
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import DECISION
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    start = Barrier(2, timeout=5)
+
+    def submit(arm):
+        start.wait()
+        try:
+            return submit_paired_native(
+                budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+            )
+        except (ValueError, sqlite3.OperationalError) as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {arm: pool.submit(submit, arm) for arm in ("price", "research")}
+        results = {arm: future.result(timeout=30) for arm, future in futures.items()}
+    assert any(isinstance(result, dict) for result in results.values())
+    for arm, result in results.items():
+        if isinstance(result, Exception):
+            assert "changed" in str(result) or "locked" in str(result)
+            result = submit_paired_native(
+                budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=5)
+            )
+        assert result["decision"]["status"] == "accepted"
+    for arm in ("price", "research"):
+        events = SQLiteLedger.open_existing(
+            tmp_path / arm / "book.sqlite"
+        ).verified_events()
+        assert sum(event.event_type == DECISION for event in events) == 1
