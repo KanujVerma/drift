@@ -247,7 +247,9 @@ def test_postclose_research_decision_can_be_quoted_against_next_session(tmp_path
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before
 
 
-def _study_with_synthetic_holding(tmp_path, close_observed, close_available):
+def _study_with_synthetic_holding(
+    tmp_path, close_observed, close_available, *, session_close=None, max_age_hours=72
+):
     """Seed a synthetic fill directly: the study execution path is still disabled."""
     from test_manager_cycle import ACME, BUY_AT
 
@@ -274,9 +276,19 @@ def _study_with_synthetic_holding(tmp_path, close_observed, close_available):
         price="110",
         price_role="close",
     )
+    if session_close is not None:
+        first_session = packet.sessions[0].model_copy(
+            update={"closed_at": session_close}
+        )
+        packet = packet.model_copy(
+            update={"sessions": (first_session, *packet.sessions[1:])}
+        )
     packet = packet.model_copy(update={"evidence": (close,)})
     path = tmp_path / "study.sqlite"
-    manager, _ = PortfolioManager.open(path, packet, _study_mandate())
+    mandate = _study_mandate().model_copy(
+        update={"max_evidence_age_hours": max_age_hours}
+    )
+    manager, _ = PortfolioManager.open(path, packet, mandate)
     ledger = SQLiteLedger(path, create_schema=False)
     events = ledger.verified_events()
     _, _, _, _, book_id, kernel = replay(events)
@@ -306,13 +318,13 @@ def _study_with_synthetic_holding(tmp_path, close_observed, close_available):
     return manager, ledger
 
 
-def test_study_marks_close_received_after_market_close_at_review_cutoff(tmp_path):
+def test_study_marks_close_received_after_market_close_before_review_cutoff(tmp_path):
     close = datetime(2026, 1, 5, 21, tzinfo=UTC)
     cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
     manager, _ = _study_with_synthetic_holding(
         tmp_path, close, close + timedelta(minutes=5)
     )
-    result = manager.mark(cutoff)
+    result = manager.mark(cutoff - timedelta(seconds=1))
     assert result["status"] == "marked"
     context = manager.context(cutoff)
     assert context["book"]["valuation"] == "marked"
@@ -353,7 +365,7 @@ def test_study_mark_does_not_extend_review_time_or_reuse_the_mark(tmp_path):
     before = ledger.verified_events()[-1].event_hash
     assert manager.mark(close)["status"] == "rejected"
     assert ledger.verified_events()[-1].event_hash == before
-    assert manager.mark(cutoff)["status"] == "marked"
+    assert manager.mark(cutoff - timedelta(seconds=1))["status"] == "marked"
     assert (
         manager.context(cutoff + timedelta(seconds=1))["book"]["net_asset_value"]
         is None
@@ -382,3 +394,62 @@ def test_postclose_review_retains_provisional_mark_in_decision_context(tmp_path)
     context = prepared["context"]
     assert context["book"]["net_asset_value"] == "10099"
     assert any("corporate action" in item for item in context["limitations"])
+
+
+def test_cutoff_mark_refusal_preserves_new_research_review(tmp_path):
+    from test_information_decision import _feed
+    from test_manager_cycle import BUY_ID
+
+    from drift.information.decision import prepare_review
+    from drift.information.workflow import Store
+
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, ledger = _study_with_synthetic_holding(
+        tmp_path, close, close + timedelta(minutes=5)
+    )
+    before = ledger.verified_events()[-1].event_hash
+    assert manager.mark(cutoff)["status"] == "rejected"
+    assert ledger.verified_events()[-1].event_hash == before
+    body, event = _feed("cutoff-mark-refusal", "Synthetic release", close)
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", body, close, (event,))
+        prepared = prepare_review(
+            store, tmp_path / "study.sqlite", BUY_ID, cutoff, "daily", symbol="ACME"
+        )
+    assert prepared["context"]["research_information"]["evidence"]
+    assert prepared["context"]["book"]["net_asset_value"] is None
+
+
+def test_early_close_mark_is_unavailable_when_stale_at_review(tmp_path):
+    from test_information_decision import _feed
+    from test_manager_cycle import BUY_ID
+
+    from drift.information.decision import prepare_review
+    from drift.information.workflow import Store
+
+    close = datetime(2026, 1, 5, 18, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, _ = _study_with_synthetic_holding(
+        tmp_path, close, close, session_close=close, max_age_hours=1
+    )
+    assert manager.mark(close + timedelta(minutes=1))["status"] == "marked"
+    book = manager.context(cutoff)["book"]
+    assert book["valuation"] == "unavailable"
+    assert book["net_asset_value"] is None
+    assert "fresh" in book["valuation_reason"]
+    body, event = _feed("early-close", "Synthetic release", close)
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", body, close, (event,))
+        prepared = prepare_review(
+            store, tmp_path / "study.sqlite", BUY_ID, cutoff, "daily", symbol="ACME"
+        )
+    assert prepared["context"]["book"]["net_asset_value"] is None
+
+
+def test_close_mark_is_fresh_at_exact_evidence_age_limit(tmp_path):
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, _ = _study_with_synthetic_holding(tmp_path, close, close, max_age_hours=1)
+    assert manager.mark(cutoff - timedelta(seconds=1))["status"] == "marked"
+    assert manager.context(cutoff)["book"]["net_asset_value"] == "10099"

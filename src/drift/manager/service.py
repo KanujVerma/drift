@@ -160,14 +160,54 @@ def _study_review_session(
 def _study_mark_session(
     packet: ResearchPacket, mandate: SimulationMandate, as_of: datetime, path: Path
 ) -> date | None:
-    """Allow a close mark after the session and through the study cutoff."""
+    """Allow a close mark after the session and before the study cutoff."""
     stamp = as_of.astimezone(UTC)
     cutoff = datetime.combine(stamp.date(), time(22), tzinfo=UTC)
     target = _study_review_session(packet, mandate, cutoff, path)
-    if target is None or stamp > cutoff:
+    if target is None or stamp >= cutoff:
         return None
     _, session_close = _session_bounds(packet, target)
     return target if session_close < stamp else None
+
+
+def _study_mark_is_fresh(
+    events: tuple[AuditEvent, ...],
+    packet: ResearchPacket,
+    mandate: SimulationMandate,
+    as_of: datetime,
+    path: Path,
+    book_session: date,
+) -> bool:
+    """Recheck the recorded mark's actual inputs at the review cutoff."""
+    from datetime import timedelta
+
+    if _study_review_session(packet, mandate, as_of, path) != book_session:
+        return False
+    for event in reversed(events):
+        if event.timestamp > as_of or event.event_type != MARK:
+            continue
+        if _study_mark_session(packet, mandate, event.timestamp, path) != book_session:
+            continue
+        rows = thaw(event.payload).get("mark")
+        if not isinstance(rows, list) or not rows:
+            return False
+        for row in rows:
+            if not isinstance(row, dict):
+                return False
+            evidence_id = row.get("evidence_id")
+            if not isinstance(evidence_id, str):
+                return False
+            item = _item(packet, evidence_id)
+            if (
+                item is None
+                or evidence_hash(item) != row.get("evidence_hash")
+                or item.available_at > event.timestamp
+                or as_of - citation_time(item.observed_at, item.available_at)
+                > timedelta(hours=mandate.max_evidence_age_hours)
+            ):
+                return False
+        return True
+    return False
 
 
 def _require_window_binding(packet: ResearchPacket, mandate: SimulationMandate) -> None:
@@ -1136,16 +1176,25 @@ class PortfolioManager:
                 and normalize_trade_id(item.evidence_id) not in invalidated_prices
             ):
                 evidence.append(_evidence_context(item))
-        study_cutoff_mark = _study_review_session(
-            packet, mandate, as_of, self._ledger.path
-        ) == kernel.state.session_key.local_date and any(
-            e.event_type == MARK
-            and e.timestamp <= as_of
-            and _study_mark_session(packet, mandate, e.timestamp, self._ledger.path)
-            == kernel.state.session_key.local_date
-            for e in events
+        study_cutoff_mark = _study_mark_is_fresh(
+            events,
+            packet,
+            mandate,
+            as_of,
+            self._ledger.path,
+            kernel.state.session_key.local_date,
         )
         book = _public_book(kernel, packet, as_of, study_cutoff_mark=study_cutoff_mark)
+        if (
+            not study_cutoff_mark
+            and kernel.state.holdings
+            and isinstance(book, dict)
+            and _study_review_session(packet, mandate, as_of, self._ledger.path)
+            == kernel.state.session_key.local_date
+        ):
+            book["valuation_reason"] = (
+                "no eligible fresh closing mark is available at the study cutoff"
+            )
         if _pilot_book(mandate):
             affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
             coverage_missing = not _pilot_coverage_available(self._ledger, as_of)
