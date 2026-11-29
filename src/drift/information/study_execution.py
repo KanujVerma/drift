@@ -36,6 +36,7 @@ from drift.manager.book import (
 from drift.manager.models import (
     CENT_BASIS_ALLOCATION,
     INFORMATION_POST_CLOSE,
+    InvestmentProposal,
     ResearchPacket,
     SimulationMandate,
 )
@@ -248,8 +249,6 @@ def record_exploratory_fill(
         or datetime.fromisoformat(decision_at) <= datetime.fromisoformat(review_cutoff)
     ):
         raise ValueError("a reserved scripted decision is required")
-    if not quote["passes_quoted_limits"]:
-        return {"status": "rejected", "reasons": quote["reasons"]}
     pending, used = _pending_executions(events, recorded_at)
     if len(pending) != 1 or pending[0].proposal_id != str(proposal_id):
         raise ValueError("exactly one matching pending decision is required")
@@ -272,6 +271,43 @@ def record_exploratory_fill(
         for day in _split_dates(packet, recorded_at).get(order.symbol, ())
     ):
         raise ValueError("a split occurred after the decision")
+    if not quote["passes_quoted_limits"]:
+        reasons = quote.get("reasons")
+        if (
+            not isinstance(reasons, list)
+            or not reasons
+            or not all(isinstance(reason, str) for reason in reasons)
+        ):
+            raise ValueError("invalid risk refusal reasons")
+        limitations = [
+            "Provisional risk refusal using caller-supplied unauthenticated data.",
+            "The supplied body is not retained; earliest-price coverage is unverified.",
+        ]
+        event = append_manager_event(
+            ledger,
+            book_id=book_id,
+            event_type=FILL,
+            dedup_key=f"fill:{proposal_id}",
+            timestamp=recorded_at,
+            payload={
+                "fill": None,
+                "price_evidence_id": evidence_id,
+                "proposal_id": str(proposal_id),
+                "reasons": cast(list[Json], reasons),
+                "status": "rejected",
+                "exploratory_cost_bps": bps,
+                "exploratory_receipt_sha256": cast(str, quote["body_sha256"]),
+                "limitations": cast(list[Json], limitations),
+            },
+            expected_previous_hash=events[-1].event_hash,
+        )
+        replay(_events_through(ledger.verified_events(), event.event_id))
+        return {
+            "status": "rejected",
+            "reasons": reasons,
+            "settlement_hash": event.event_hash,
+            "limitations": limitations,
+        }
     advances = advance_dates(packet, kernel.state.session_key.local_date, target)
     for day in advances:
         kernel.advance_session(simulation_session_key(date.fromisoformat(day)))
@@ -341,5 +377,90 @@ def record_exploratory_fill(
         "status": "filled_provisional",
         "fill_hash": event.event_hash,
         "total_fee": fee,
+        "limitations": limitations,
+    }
+
+
+def expire_exploratory_pending(
+    book_path: Path, proposal_id: UUID, *, recorded_at: datetime
+) -> dict[str, object]:
+    """Close a pending fixture after its next session without inventing a trade."""
+    import json
+
+    from drift.information.study_model import _validated_reserved_pair
+    from drift.manager.book import DECISION, identity_hash
+
+    if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+        raise ValueError("timezone-aware recording time required")
+    recorded_at = recorded_at.astimezone(UTC)
+    ledger, _ = _book(book_path)
+    events = ledger.verified_events()
+    packet, mandate, _, _, book_id, _ = replay(events)
+    _require_study_isolation(mandate, ledger.path)
+    if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
+        raise ValueError("isolated study mandate required")
+    _cost_profile(events, packet, mandate, ledger.path)
+    if recorded_at <= max(event.timestamp for event in events):
+        raise ValueError("expiration recording time must follow ledger activity")
+    if _study_review_session(packet, mandate, recorded_at, ledger.path) is not None:
+        raise ValueError("expiration cannot be recorded at a study review cutoff")
+    pending, _ = _pending_executions(events, recorded_at)
+    matches = [item for item in pending if item.proposal_id == str(proposal_id)]
+    if len(matches) != 1:
+        raise ValueError("one matching pending decision is required")
+    decisions = [
+        event
+        for event in events
+        if event.event_type == DECISION
+        and isinstance(data := thaw(event.payload).get("proposal"), dict)
+        and data.get("proposal_id") == str(proposal_id)
+    ]
+    if len(decisions) != 1:
+        raise ValueError("one recorded decision is required")
+    decision = decisions[0]
+    data = thaw(decision.payload)
+    proposal = InvestmentProposal.model_validate_json(json.dumps(data["proposal"]))
+    index = events.index(decision)
+    _review, attempt, next_open = _validated_reserved_pair(
+        events[:index], packet, mandate, ledger.path, proposal
+    )
+    if (
+        not attempt.timestamp < decision.timestamp < next_open
+        or data.get("proposal_hash") != identity_hash(proposal)
+        or data.get("status") != "accepted"
+        or data.get("fill_state") != "pending"
+    ):
+        raise ValueError("pending decision does not match its reserved review")
+    session = next(
+        session for session in packet.sessions if session.opened_at == next_open
+    )
+    if recorded_at <= session.closed_at:
+        raise ValueError("expiration requires the next session to have closed")
+    limitations = [
+        "No fill was recorded by the declared session close; "
+        "source coverage is unverified.",
+        "Caller-supplied clock; no market execution or authenticated source "
+        "is established.",
+    ]
+    event = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=FILL,
+        dedup_key=f"fill:{proposal_id}",
+        timestamp=recorded_at,
+        payload={
+            "fill": None,
+            "price_evidence_id": None,
+            "proposal_id": str(proposal_id),
+            "reasons": ["expired: no provisional fill was recorded by session close"],
+            "status": "expired",
+            "limitations": cast(list[Json], limitations),
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    replay(_events_through(ledger.verified_events(), event.event_id))
+    return {
+        "status": "expired",
+        "settlement_hash": event.event_hash,
         "limitations": limitations,
     }

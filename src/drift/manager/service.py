@@ -123,6 +123,7 @@ def _has_provisional_study_fill(
     return any(
         event.event_type == FILL
         and event.timestamp <= as_of
+        and thaw(event.payload).get("status") == "filled"
         and thaw(event.payload).get("exploratory_receipt_sha256") is not None
         for event in events
     )
@@ -144,7 +145,10 @@ def _provisional_study_fill_issue(
         if event.event_type != FILL or event.timestamp > as_of:
             continue
         payload = thaw(event.payload)
-        if payload.get("exploratory_receipt_sha256") is None:
+        if (
+            payload.get("status") != "filled"
+            or payload.get("exploratory_receipt_sha256") is None
+        ):
             continue
         has_fill = True
         identifier = payload.get("price_evidence_id")
@@ -173,6 +177,49 @@ def _provisional_study_fill_issue(
         if any(decision_day < day <= fill_day for day in splits.get(item.symbol, ())):
             return "a provisional fill crosses an unadjusted split"
     if has_fill:
+        for instrument in packet.instruments:
+            for split_day in splits.get(instrument.symbol, ()):
+                quantity_before = 0
+                for candidate in events:
+                    if candidate.timestamp > as_of or candidate.event_type not in (
+                        DECISION,
+                        FILL,
+                    ):
+                        continue
+                    data = thaw(candidate.payload)
+                    if (
+                        candidate.event_type == DECISION
+                        and data.get("status") != "accepted"
+                    ):
+                        continue
+                    if candidate.event_type == FILL and data.get("status") != "filled":
+                        continue
+                    fill = data.get("fill")
+                    if not isinstance(fill, dict) or fill.get("security_id") != str(
+                        instrument.security_id
+                    ):
+                        continue
+                    price_id = fill.get("price_evidence_id")
+                    evidence = (
+                        _item(packet, price_id) if isinstance(price_id, str) else None
+                    )
+                    if evidence is None:
+                        return "a provisional fill has ambiguous split history"
+                    if evidence.observed_at.astimezone(NY).date() >= split_day:
+                        continue
+                    amount = fill.get("quantity")
+                    side = fill.get("side")
+                    if (
+                        type(amount) is not int
+                        or amount <= 0
+                        or side not in ("buy", "sell")
+                    ):
+                        return "a provisional fill has ambiguous split history"
+                    quantity_before += amount if side == "buy" else -amount
+                    if quantity_before < 0:
+                        return "a provisional fill has ambiguous split history"
+                if quantity_before > 0:
+                    return "provisional fill history crosses an unadjusted split"
         _, _, _, _, _, kernel = replay(events, until=as_of)
         try:
             if _unadjusted_split_holdings(packet, events, kernel, as_of):
@@ -180,6 +227,38 @@ def _provisional_study_fill_issue(
         except ValueError:
             return "a provisional fill has ambiguous corporate action evidence"
     return None
+
+
+def _provisional_study_refusal_issues(
+    packet: ResearchPacket, events: tuple[AuditEvent, ...], as_of: datetime
+) -> set[str]:
+    """Identify risk refusals whose cited trade later became uncertain."""
+    from drift.information.study_costs import _require_no_visible_trade_invalidation
+
+    found: set[str] = set()
+    for event in events:
+        if event.event_type != FILL or event.timestamp > as_of:
+            continue
+        payload = thaw(event.payload)
+        proposal_id, evidence_id = (
+            payload.get("proposal_id"),
+            payload.get("price_evidence_id"),
+        )
+        if (
+            payload.get("status") != "rejected"
+            or payload.get("exploratory_receipt_sha256") is None
+            or not isinstance(proposal_id, str)
+        ):
+            continue
+        item = _item(packet, evidence_id) if isinstance(evidence_id, str) else None
+        if item is None:
+            found.add(proposal_id)
+            continue
+        try:
+            _require_no_visible_trade_invalidation(packet, item, as_of)
+        except ValueError:
+            found.add(proposal_id)
+    return found
 
 
 def _require_study_isolation(mandate: SimulationMandate, path: Path) -> None:
@@ -1192,6 +1271,11 @@ class PortfolioManager:
         study_issue = (
             _provisional_study_fill_issue(packet, events, as_of) if study_book else None
         )
+        refusal_issues = (
+            _provisional_study_refusal_issues(packet, events, as_of)
+            if study_book
+            else set()
+        )
         if (
             study_book
             and not study_issue
@@ -1205,8 +1289,10 @@ class PortfolioManager:
                     continue
                 payload = thaw(event.payload)
                 identifier = payload.get("proposal_id")
-                if payload.get("exploratory_receipt_sha256") is not None and isinstance(
-                    identifier, str
+                if (
+                    payload.get("status") == "filled"
+                    and payload.get("exploratory_receipt_sha256") is not None
+                    and isinstance(identifier, str)
                 ):
                     provisional_proposals.add(identifier)
         decisions: list[Json] = []
@@ -1307,6 +1393,19 @@ class PortfolioManager:
                         **view,
                         "status": "unavailable",
                         "settlement_status": "unavailable",
+                        "fill": None,
+                    }
+                elif (
+                    isinstance(proposal_id, str)
+                    and proposal_id in refusal_issues
+                    and isinstance(view, dict)
+                ):
+                    view = {
+                        **view,
+                        "settlement_status": "unavailable",
+                        "settlement_reason": (
+                            "risk refusal used invalidated or ambiguous evidence"
+                        ),
                         "fill": None,
                     }
                 if (
@@ -1460,6 +1559,11 @@ class PortfolioManager:
             body["limitations"].append(
                 "Provisional fills use unauthenticated caller-supplied data; "
                 "they are not matched-study results."
+            )
+        if refusal_issues:
+            assert isinstance(body["limitations"], list)
+            body["limitations"].append(
+                "A provisional risk refusal used invalidated or ambiguous evidence."
             )
         if (
             include_exact_nav

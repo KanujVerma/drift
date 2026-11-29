@@ -34,6 +34,7 @@ def _setup(
     forged_config=False,
     direct_inference=None,
     next_close=False,
+    fourth_session=False,
     extra_evidence=(),
 ):
     from drift.information.study_execution import configure_exploratory_costs
@@ -77,6 +78,14 @@ def _setup(
                 "sessions": packet.sessions + (_session(date(2026, 1, 7)),),
                 "evidence": packet.evidence + (close_item,),
             }
+        )
+    if fourth_session:
+        from datetime import date
+
+        from test_manager_cycle import _session
+
+        packet = packet.model_copy(
+            update={"sessions": packet.sessions + (_session(date(2026, 1, 8)),)}
         )
     path = tmp_path / "book.sqlite"
     PortfolioManager.open(path, packet, _study_mandate())
@@ -204,8 +213,9 @@ def test_provisional_fill_refuses_unmatched_body_without_ledger_change(tmp_path)
     assert ledger.verified_events()[-1].event_hash == before
 
 
-def test_provisional_fill_refuses_risk_limit_without_ledger_change(tmp_path):
+def test_provisional_fill_records_terminal_risk_refusal(tmp_path):
     from drift.information.study_execution import record_exploratory_fill
+    from drift.manager.book import replay, thaw
 
     path, identity, body = _setup(tmp_path, quantity=25)
     ledger = SQLiteLedger.open_existing(path)
@@ -214,7 +224,10 @@ def test_provisional_fill_refuses_risk_limit_without_ledger_change(tmp_path):
         path, BUY_ID, identity, body=body, received_at=RECEIVED, recorded_at=RECORDED
     )
     assert outcome["status"] == "rejected"
-    assert ledger.verified_events()[-1].event_hash == before
+    events = ledger.verified_events()
+    assert events[-1].event_hash != before
+    assert thaw(events[-1].payload)["fill"] is None
+    assert replay(events)[-1].state.cash_balance == Decimal("10000")
 
 
 def test_cost_scenario_is_fixed_before_any_review(tmp_path):
@@ -793,3 +806,377 @@ def test_concurrent_cost_configuration_seals_only_one_scenario(tmp_path):
     )
     events = SQLiteLedger.open_existing(path).verified_events()
     assert sum(event.event_type == "information.cost_config" for event in events) == 1
+
+
+def _later_trade(day, trade_id):
+    observed = datetime(2026, 1, day, 15, tzinfo=UTC)
+    received = observed + timedelta(seconds=1)
+    stamp = observed.isoformat().replace("+00:00", "Z")
+    identity = canonical_trade_id("iex", "ACME", stamp, "V", trade_id)
+    trade = EvidenceItem(
+        evidence_id=identity,
+        kind="observation",
+        symbol="ACME",
+        observed_at=observed,
+        available_at=received,
+        limitations=("Synthetic, source not authenticated.",),
+        summary="Synthetic later trade",
+        source_label="alpaca-trades-v2-iex",
+        price="110",
+        price_role="trade",
+    )
+    body = json.dumps(
+        {
+            "trades": {
+                "ACME": [
+                    {"t": stamp, "p": 110, "s": 10, "i": trade_id, "x": "V", "c": ["@"]}
+                ]
+            },
+            "next_page_token": None,
+        }
+    ).encode()
+    return trade, body
+
+
+def _submit_next(path, tmp_path, cutoff, proposal_id, *, action="buy", quantity=10):
+    with Store(tmp_path / "research.sqlite") as store:
+        prepare_review(store, path, proposal_id, cutoff, "daily", symbol="ACME")
+    reserve_request(path, cutoff + timedelta(seconds=1))
+    proposal = _proposal(
+        as_of=cutoff,
+        proposal_id=proposal_id,
+        action=action,
+        quantity=quantity,
+        evidence_ids=("ev-fund", "ev-tue-close"),
+    )
+    assert (
+        submit_reserved_scripted_proposal(
+            path, proposal, recorded_at=cutoff + timedelta(seconds=2)
+        )["decision"]["status"]
+        == "accepted"
+    )
+
+
+def test_late_split_after_full_sale_hides_invalidated_flat_book(tmp_path):
+    from drift.information.study_execution import record_exploratory_fill
+    from drift.manager.models import IngestBatch
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    later, sell_body = _later_trade(8, 43)
+    path, buy_id, buy_body = _setup(
+        tmp_path, next_close=True, fourth_session=True, extra_evidence=(later,)
+    )
+    record_exploratory_fill(
+        path, BUY_ID, buy_id, body=buy_body, received_at=RECEIVED, recorded_at=RECORDED
+    )
+    sell_cutoff = datetime(2026, 1, 7, 22, tzinfo=UTC)
+    sell_id = deterministic_memory_uuid7("full-sale-after-unseen-split")
+    _submit_next(path, tmp_path, sell_cutoff, sell_id, action="sell", quantity=10)
+    sold_at = later.available_at + timedelta(seconds=1)
+    record_exploratory_fill(
+        path,
+        sell_id,
+        later.evidence_id,
+        body=sell_body,
+        received_at=later.available_at,
+        recorded_at=sold_at,
+    )
+    manager = PortfolioManager.recover(path)
+    before_notice = manager.report(sold_at)
+    assert before_notice["positions"] == [] and before_notice["cash"] == "10096.901"
+    seen = sold_at + timedelta(seconds=1)
+    split = EvidenceItem(
+        evidence_id="alpaca:split:ACME:2026-01-07",
+        kind="news",
+        symbol="ACME",
+        observed_at=seen,
+        available_at=seen,
+        summary="Synthetic delayed split",
+        source_label="alpaca-corporate-action",
+        limitations=("Synthetic, not authenticated.",),
+    )
+    assert manager.ingest(IngestBatch(evidence=(split,)))["status"] == "ingested"
+    context, report = manager.context(seen), manager.report(seen)
+    assert (
+        context["book"]["cash"] is None
+        and "split" in context["book"]["valuation_reason"]
+    )
+    assert report["cash"] is None and report["realized_net_pnl"] is None
+    assert "split" in report["valuation_reason"]
+    ledger = SQLiteLedger.open_existing(path)
+    before = ledger.verified_events()[-1].event_hash
+    next_cutoff = datetime(2026, 1, 8, 22, tzinfo=UTC)
+    next_id = deterministic_memory_uuid7("review-after-late-split")
+    with Store(tmp_path / "research.sqlite") as store:
+        with pytest.raises(ValueError, match="invalidated or ambiguous"):
+            prepare_review(store, path, next_id, next_cutoff, "daily", symbol="ACME")
+    decision = manager.propose(_proposal(as_of=next_cutoff, proposal_id=next_id))
+    assert decision["status"] == "rejected" and decision["snapshot"] is None
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_risk_rejection_is_durable_and_does_not_strand_later_decision(tmp_path):
+    from drift.information.study_execution import record_exploratory_fill
+    from drift.manager.book import thaw
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    later, later_body = _later_trade(7, 43)
+    path, identity, body = _setup(
+        tmp_path, quantity=25, next_close=True, extra_evidence=(later,)
+    )
+    outcome = record_exploratory_fill(
+        path, BUY_ID, identity, body=body, received_at=RECEIVED, recorded_at=RECORDED
+    )
+    ledger = SQLiteLedger.open_existing(path)
+    rejection = ledger.verified_events()[-1]
+    assert outcome["status"] == "rejected" and rejection.event_type == "manager.fill"
+    assert (
+        thaw(rejection.payload)["status"] == "rejected"
+        and thaw(rejection.payload)["fill"] is None
+    )
+    rejected_context = PortfolioManager.recover(path).context(RECORDED)
+    assert rejected_context["decisions"][0]["settlement_status"] == "rejected"
+    assert rejected_context["decisions"][0]["fill"] is None
+    with pytest.raises(ValueError):
+        record_exploratory_fill(
+            path,
+            BUY_ID,
+            identity,
+            body=body,
+            received_at=RECEIVED,
+            recorded_at=RECORDED + timedelta(seconds=1),
+        )
+    assert ledger.verified_events()[-1].event_hash == rejection.event_hash
+    next_id = deterministic_memory_uuid7("after-risk-rejection")
+    _submit_next(path, tmp_path, datetime(2026, 1, 6, 22, tzinfo=UTC), next_id)
+    result = record_exploratory_fill(
+        path,
+        next_id,
+        later.evidence_id,
+        body=later_body,
+        received_at=later.available_at,
+        recorded_at=later.available_at + timedelta(seconds=1),
+    )
+    assert result["status"] == "filled_provisional"
+
+
+def test_expired_unfilled_decision_does_not_strand_later_decision(tmp_path):
+    from drift.information.study_execution import (
+        expire_exploratory_pending,
+        record_exploratory_fill,
+    )
+    from drift.manager.book import thaw
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    later, later_body = _later_trade(7, 43)
+    path, _, _ = _setup(tmp_path, next_close=True, extra_evidence=(later,))
+    ledger = SQLiteLedger.open_existing(path)
+    before = ledger.verified_events()[-1].event_hash
+    close = datetime(2026, 1, 6, 21, tzinfo=UTC)
+    with pytest.raises(ValueError, match="session|close"):
+        expire_exploratory_pending(path, BUY_ID, recorded_at=close)
+    assert ledger.verified_events()[-1].event_hash == before
+    with pytest.raises(ValueError, match="cutoff"):
+        expire_exploratory_pending(path, BUY_ID, recorded_at=close + timedelta(hours=1))
+    assert ledger.verified_events()[-1].event_hash == before
+    outcome = expire_exploratory_pending(
+        path, BUY_ID, recorded_at=close + timedelta(seconds=1)
+    )
+    expired = ledger.verified_events()[-1]
+    assert outcome["status"] == "expired" and thaw(expired.payload)["fill"] is None
+    assert "coverage" in " ".join(outcome["limitations"]).lower()
+    with pytest.raises(ValueError, match="pending"):
+        expire_exploratory_pending(
+            path, BUY_ID, recorded_at=close + timedelta(seconds=2)
+        )
+    assert ledger.verified_events()[-1].event_hash == expired.event_hash
+    next_id = deterministic_memory_uuid7("after-expiration")
+    _submit_next(path, tmp_path, datetime(2026, 1, 6, 22, tzinfo=UTC), next_id)
+    result = record_exploratory_fill(
+        path,
+        next_id,
+        later.evidence_id,
+        body=later_body,
+        received_at=later.available_at,
+        recorded_at=later.available_at + timedelta(seconds=1),
+    )
+    assert result["status"] == "filled_provisional"
+
+
+def test_expiration_can_resolve_old_pending_after_new_decision_exists(tmp_path):
+    from drift.information.study_execution import (
+        expire_exploratory_pending,
+        record_exploratory_fill,
+    )
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    later, later_body = _later_trade(7, 43)
+    path, _, _ = _setup(tmp_path, next_close=True, extra_evidence=(later,))
+    next_cutoff = datetime(2026, 1, 6, 22, tzinfo=UTC)
+    next_id = deterministic_memory_uuid7("new-decision-before-old-expiry")
+    _submit_next(path, tmp_path, next_cutoff, next_id)
+    with pytest.raises(ValueError, match="one matching pending"):
+        record_exploratory_fill(
+            path,
+            next_id,
+            later.evidence_id,
+            body=later_body,
+            received_at=later.available_at,
+            recorded_at=later.available_at + timedelta(seconds=1),
+        )
+    outcome = expire_exploratory_pending(
+        path, BUY_ID, recorded_at=next_cutoff + timedelta(seconds=3)
+    )
+    assert outcome["status"] == "expired"
+    result = record_exploratory_fill(
+        path,
+        next_id,
+        later.evidence_id,
+        body=later_body,
+        received_at=later.available_at,
+        recorded_at=later.available_at + timedelta(seconds=1),
+    )
+    assert result["status"] == "filled_provisional"
+
+
+def test_split_after_already_flat_position_does_not_invalidate_book(tmp_path):
+    from drift.information.study_execution import record_exploratory_fill
+    from drift.manager.models import IngestBatch
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    later, sell_body = _later_trade(7, 43)
+    path, buy_id, buy_body = _setup(
+        tmp_path, next_close=True, fourth_session=True, extra_evidence=(later,)
+    )
+    record_exploratory_fill(
+        path, BUY_ID, buy_id, body=buy_body, received_at=RECEIVED, recorded_at=RECORDED
+    )
+    sell_id = deterministic_memory_uuid7("full-sale-before-split")
+    _submit_next(
+        path,
+        tmp_path,
+        datetime(2026, 1, 6, 22, tzinfo=UTC),
+        sell_id,
+        action="sell",
+        quantity=10,
+    )
+    sold_at = later.available_at + timedelta(seconds=1)
+    record_exploratory_fill(
+        path,
+        sell_id,
+        later.evidence_id,
+        body=sell_body,
+        received_at=later.available_at,
+        recorded_at=sold_at,
+    )
+    seen = datetime(2026, 1, 8, 15, tzinfo=UTC)
+    split = EvidenceItem(
+        evidence_id="alpaca:split:ACME:2026-01-08",
+        kind="news",
+        symbol="ACME",
+        observed_at=seen,
+        available_at=seen,
+        summary="Synthetic split after sale",
+        source_label="alpaca-corporate-action",
+        limitations=("Synthetic, not authenticated.",),
+    )
+    manager = PortfolioManager.recover(path)
+    assert manager.ingest(IngestBatch(evidence=(split,)))["status"] == "ingested"
+    report = manager.report(seen)
+    assert report["cash"] == "10096.901"
+    assert report["positions"] == []
+
+
+def test_risk_refusal_cannot_be_retried_at_a_different_trade_price(tmp_path):
+    from drift.information.study_execution import record_exploratory_fill
+    from drift.manager.book import thaw
+
+    alternate_time = OBSERVED + timedelta(minutes=1)
+    alternate_received = alternate_time + timedelta(seconds=1)
+    alternate_stamp = alternate_time.isoformat().replace("+00:00", "Z")
+    alternate_id = canonical_trade_id("iex", "ACME", alternate_stamp, "V", 43)
+    alternate = EvidenceItem(
+        evidence_id=alternate_id,
+        kind="observation",
+        symbol="ACME",
+        observed_at=alternate_time,
+        available_at=alternate_received,
+        limitations=("Synthetic.",),
+        summary="Synthetic lower price",
+        source_label="alpaca-trades-v2-iex",
+        price="90",
+        price_role="trade",
+    )
+    alternate_body = json.dumps(
+        {
+            "trades": {
+                "ACME": [
+                    {
+                        "t": alternate_stamp,
+                        "p": 90,
+                        "s": 25,
+                        "i": 43,
+                        "x": "V",
+                        "c": ["@"],
+                    }
+                ]
+            },
+            "next_page_token": None,
+        }
+    ).encode()
+    path, identity, body = _setup(tmp_path, quantity=25, extra_evidence=(alternate,))
+    result = record_exploratory_fill(
+        path, BUY_ID, identity, body=body, received_at=RECEIVED, recorded_at=RECORDED
+    )
+    assert result["status"] == "rejected"
+    assert any("unverified" in item for item in result["limitations"])
+    ledger = SQLiteLedger.open_existing(path)
+    rejection = ledger.verified_events()[-1]
+    assert thaw(rejection.payload)["price_evidence_id"] == identity
+    with pytest.raises(ValueError, match="settlement"):
+        record_exploratory_fill(
+            path,
+            BUY_ID,
+            alternate_id,
+            body=alternate_body,
+            received_at=alternate_received,
+            recorded_at=alternate_received + timedelta(seconds=1),
+        )
+    assert ledger.verified_events()[-1].event_hash == rejection.event_hash
+
+
+def test_later_invalidation_hides_risk_refusal_but_preserves_cash(
+    tmp_path,
+):
+    from drift.information.study_execution import record_exploratory_fill
+    from drift.manager.models import IngestBatch
+
+    path, identity, body = _setup(tmp_path, quantity=25)
+    assert (
+        record_exploratory_fill(
+            path,
+            BUY_ID,
+            identity,
+            body=body,
+            received_at=RECEIVED,
+            recorded_at=RECORDED,
+        )["status"]
+        == "rejected"
+    )
+    notice_at = RECORDED + timedelta(seconds=1)
+    notice = EvidenceItem(
+        evidence_id=f"alpaca:trade-invalid:{identity}:incorrect",
+        kind="news",
+        symbol="ACME",
+        observed_at=notice_at,
+        available_at=notice_at,
+        summary="Synthetic late invalidation",
+        source_label="alpaca-trade-invalidation",
+        limitations=("Synthetic, not authenticated.",),
+    )
+    manager = PortfolioManager.recover(path)
+    assert manager.ingest(IngestBatch(evidence=(notice,)))["status"] == "ingested"
+    context = manager.context(notice_at)
+    assert context["book"]["cash"] == "10000"
+    assert context["decisions"][0]["settlement_status"] == "unavailable"
+    assert context["decisions"][0]["fill"] is None
