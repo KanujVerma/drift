@@ -18,7 +18,14 @@ from zoneinfo import ZoneInfo
 
 from drift.domain.evaluator_portfolio import decimal_context
 from drift.historical.select import Window
-from drift.historical.sources import PriceBar, TextInput
+from drift.historical.sources import (
+    NEXT_SESSION_NOTE,
+    SEC_METADATA_NOTE,
+    PriceBar,
+    TextInput,
+    has_excerpt_receipt,
+    safe_filing_row,
+)
 from drift.manager.book import packet_through
 from drift.manager.evidence_validity import (
     CitationRow,
@@ -227,6 +234,7 @@ def prepare_review(
     manager.mark(decision_time(day))
     context = _record_report(root, manager, study, window, day)
     shown = shown_context(context, book)
+    shown = _filter_historical_filing_evidence(shown, decision_time(day))
     if study.workflow == "current13":
         from drift.prospective.discovery import review_context
 
@@ -384,8 +392,9 @@ def texts_for_window(
     """Keep a short pre-window sample plus anything filed inside the window."""
     start = open_time(window.decision_days[0])
     end = decision_time(window.settlement_day)
-    before = [item for item in texts if item.observed_at <= start]
-    during = [item for item in texts if start < item.observed_at <= end]
+    eligible = [item for item in texts if has_excerpt_receipt(item)]
+    before = [item for item in eligible if item.observed_at <= start]
+    during = [item for item in eligible if start < item.observed_at <= end]
     kept: list[TextInput] = []
     for symbol in symbols if symbols is not None else tuple(row[0] for row in UNIVERSE):
         fundamentals = [
@@ -641,7 +650,7 @@ def _items_through(
                 if item.available_at <= deadline:
                     items.append(item)
     for text in study.texts:
-        if text.symbol not in _symbols(study):
+        if text.symbol not in _symbols(study) or not has_excerpt_receipt(text):
             continue
         available = _ready_at(text, window)
         if available <= deadline:
@@ -733,7 +742,7 @@ def _texts_due(
     opened = open_time(day)
     due: list[EvidenceItem] = []
     for text in study.texts:
-        if text.symbol not in _symbols(study):
+        if text.symbol not in _symbols(study) or not has_excerpt_receipt(text):
             continue
         available = _ready_at(text, window)
         if at_open and available == opened:
@@ -752,15 +761,22 @@ def _ready_at(item: TextInput, window: Window) -> datetime:
 
 
 def _text_item(item: TextInput, available: datetime | None = None) -> EvidenceItem:
-    when = item.observed_at if available is None else available
-    limitations = item.limitations
+    if not has_excerpt_receipt(item):
+        raise ValueError("filing excerpt lacks a receipt time")
+    when = max(
+        item.observed_at,
+        item.available_at or item.observed_at,
+        available or item.observed_at,
+    )
+    limitations = (
+        (SEC_METADATA_NOTE,)
+        if item.source_label == "sec-submissions"
+        else item.limitations
+    )
     if when != item.observed_at and (
         item.available_at is None or when != item.available_at
     ):
-        limitations = limitations + (
-            "available at the next session open; "
-            "the source time is after that day's decision",
-        )
+        limitations = limitations + (NEXT_SESSION_NOTE,)
     return EvidenceItem.model_validate(
         {
             "evidence_id": item.evidence_id,
@@ -971,6 +987,28 @@ def render_decision_prompt(
     return "\n".join(lines)
 
 
+def _filter_historical_filing_evidence(context: Json, as_of: datetime) -> Json:
+    """Exclude unreceipted or mislabelled filing rows from historical prompts."""
+    if not isinstance(context, dict) or not isinstance(context.get("evidence"), list):
+        return context
+    original = cast(list[Json], context["evidence"])
+    safe: list[Json] = []
+    for row in original:
+        if not isinstance(row, dict) or not safe_filing_row(row, require_receipt=True):
+            continue
+        observed = _stamp(row.get("observed_at"))
+        available = _stamp(row.get("available_at"))
+        if observed is None or available is None or max(observed, available) > as_of:
+            continue
+        safe.append(row)
+    if len(safe) == len(original):
+        return context
+    result = dict(context)
+    result["evidence"] = safe
+    result["unsafe_evidence_omitted"] = len(original) - len(safe)
+    return result
+
+
 def _write_prompt(
     root: Path,
     window: Window,
@@ -982,6 +1020,7 @@ def _write_prompt(
     workflow: Literal["legacy", "current13"] = "legacy",
     review_exit_conditions: bool = False,
 ) -> None:
+    context = _filter_historical_filing_evidence(context, decision_time(day))
     identity = MODELS[model]
     proposal_id = str(
         deterministic_memory_uuid7(
@@ -1006,7 +1045,9 @@ def _write_prompt(
             "Decision text was omitted. Do not invent a prior thesis. "
             "Positions are the book."
         )
-    brief = research_brief(context, decision_time(day), policy="research")
+    brief = research_brief(
+        context, decision_time(day), policy="research", require_filing_receipt=True
+    )
     prompt = render_decision_prompt(
         identity=identity,
         proposal_id=proposal_id,
@@ -1051,6 +1092,7 @@ def research_brief(
     *,
     policy: str = "research",
     citable_ids: frozenset[str] | None = None,
+    require_filing_receipt: bool = False,
 ) -> str:
     """Compact indicators from evidence the book can already see.
 
@@ -1070,6 +1112,8 @@ def research_brief(
     citation_rows: list[CitationRow] = []
     for item in rows:
         if not isinstance(item, dict):
+            continue
+        if not safe_filing_row(item, require_receipt=require_filing_receipt):
             continue
         symbol = item.get("symbol")
         available = _stamp(item.get("available_at"))

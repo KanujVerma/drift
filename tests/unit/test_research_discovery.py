@@ -320,6 +320,47 @@ def test_compact_keeps_the_amendment_that_replaces_a_filing() -> None:
     assert later["evidence_id"] in ids
 
 
+def test_compact_keeps_recent_filing_text_when_later_metadata_arrives() -> None:
+    as_of = datetime(2024, 4, 25, 22, tzinfo=UTC)
+    earnings = _filing_row("8-K", "2024-04-25T10:31:31+00:00", "2024-04-25")
+    earnings["source_label"] = "sec-filing-text"
+    earnings["summary"] = (
+        f"{earnings['summary']} Excerpt from Exhibit 99.1: "
+        "Quarterly revenue was $15.8bn."
+    )
+    later = _filing_row("8-K", "2024-04-25T20:00:00+00:00", "2024-04-26")
+    future = _filing_row("10-Q", "2024-04-25T21:00:00+00:00", "2024-03-31")
+    future["source_label"] = "sec-filing-text"
+    future["available_at"] = "2024-04-25T22:00:01+00:00"
+    future["summary"] = f"{future['summary']} Excerpt: Future statement."
+
+    compact = compact_evidence(
+        [earnings, later, future],
+        symbols=frozenset({"CAT"}),
+        deep=frozenset({"CAT"}),
+        as_of=as_of,
+    )
+    ids = {item["evidence_id"] for item in compact}
+    assert earnings["evidence_id"] in ids
+    assert later["evidence_id"] in ids
+    assert future["evidence_id"] not in ids
+
+
+def test_compact_does_not_retain_old_filing_text_over_newer_metadata() -> None:
+    as_of = datetime(2024, 5, 10, 22, tzinfo=UTC)
+    earnings = _filing_row("8-K", "2024-04-25T10:31:31+00:00", "2024-04-25")
+    earnings["source_label"] = "sec-filing-text"
+    earnings["summary"] = f"{earnings['summary']} Excerpt: Quarterly revenue."
+    later = _filing_row("8-K", "2024-05-10T20:00:00+00:00", "2024-05-10")
+    compact = compact_evidence(
+        [earnings, later],
+        symbols=frozenset({"CAT"}),
+        deep=frozenset({"CAT"}),
+        as_of=as_of,
+    )
+    assert {item["evidence_id"] for item in compact} == {later["evidence_id"]}
+
+
 def test_post_cutoff_facts_do_not_displace_the_visible_statement() -> None:
     days = _days(70)
     bars = _bars("CAT", days, start=100, step=1, volume="1000000")

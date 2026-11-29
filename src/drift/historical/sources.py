@@ -7,6 +7,7 @@ and filings. Yahoo chart bars are the labeled fallback for prices.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -14,6 +15,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -26,6 +28,26 @@ from drift.prospective.collect import USER_AGENT, cents, fetch_bytes
 ALPACA_DATA_HOST = "https://data.alpaca.markets"
 ALPACA_BARS_ROUTE = "/v2/stocks/bars"
 Feed = Literal["sip", "iex"]
+_SEC_METADATA = re.compile(
+    r"(?:10-K/A|10-Q/A|8-K/A|10-K|10-Q|8-K) accession "
+    r"(?P<accession>[A-Za-z0-9-]+)(?: report (?P<report>\d{4}-\d{2}-\d{2}))?\."
+)
+_EXCERPT_MARKER = re.compile(r"\bexcerpt(?:\s+from\s+[^:]{1,80})?\s*:", re.I)
+_RECEIPT = re.compile(r"^excerpt received (\S+); sha256 ([0-9a-f]{64})$")
+SEC_INPUT_METADATA_NOTE = (
+    "SEC submissions row; not the full filing text; not origin authentication"
+)
+SEC_METADATA_NOTE = (
+    "SEC metadata only; origin and historical availability are not authenticated; "
+    "original free-text limitations omitted and further caveats may exist"
+)
+SEC_EXCERPT_NOTE = (
+    "excerpt is not the full filing; receipt does not authenticate origin "
+    "or earlier availability"
+)
+NEXT_SESSION_NOTE = (
+    "available at the next session open; the source time is after that day's decision"
+)
 
 
 @dataclass(frozen=True)
@@ -73,6 +95,194 @@ class TextInput:
     document_name: str | None = None
     report_date: str | None = None
     available_at: datetime | None = None
+    excerpt_received_at: datetime | None = None
+    excerpt_sha256: str | None = None
+
+
+def safe_filing_identity(source: object, identity: object, summary: object) -> bool:
+    """Do not accept narrative under metadata or a relabelled SEC identity."""
+    if not all(isinstance(value, str) for value in (source, identity, summary)):
+        return False
+    assert isinstance(source, str) and isinstance(identity, str)
+    assert isinstance(summary, str)
+    if source == "sec-submissions":
+        parsed = _SEC_METADATA.fullmatch(summary)
+        if parsed is None or identity != f"sec:filing:{parsed.group('accession')}":
+            return False
+        report = parsed.group("report")
+        if report is not None:
+            try:
+                date.fromisoformat(report)
+            except ValueError:
+                return False
+        return True
+    if identity.startswith(("sec:filing:", "sec:excerpt:")):
+        return source == "sec-filing-text"
+    if source == "sec-filing-text":
+        return False
+    return _EXCERPT_MARKER.search(summary) is None
+
+
+def has_excerpt_receipt(item: TextInput) -> bool:
+    """Filing text requires its own receipt and a digest bound to the excerpt."""
+    if not safe_filing_identity(item.source_label, item.evidence_id, item.summary):
+        return False
+    if item.source_label in {"sec-submissions", "sec-filing-text"}:
+        if item.observed_at.tzinfo is None:
+            return False
+        if item.available_at is not None and (
+            item.available_at.tzinfo is None or item.available_at < item.observed_at
+        ):
+            return False
+    if item.source_label in {"sec-submissions", "sec-filing-text"} and any(
+        not isinstance(value, str) or _EXCERPT_MARKER.search(value)
+        for value in item.limitations
+    ):
+        return False
+    if item.source_label == "sec-submissions" and item.limitations not in (
+        (),
+        (SEC_INPUT_METADATA_NOTE,),
+        ("SEC submissions row",),
+        (SEC_METADATA_NOTE,),
+        (SEC_METADATA_NOTE, NEXT_SESSION_NOTE),
+    ):
+        return False
+    if item.source_label.startswith("sec-") and item.kind != "news":
+        return item.source_label not in {"sec-submissions", "sec-filing-text"}
+    if item.source_label != "sec-filing-text":
+        return True
+    if (
+        item.excerpt_received_at is None
+        or item.excerpt_received_at.tzinfo is None
+        or item.available_at is None
+        or item.available_at.tzinfo is None
+        or item.available_at < item.excerpt_received_at
+    ):
+        return False
+    prefix, separator, excerpt = item.summary.partition(" Excerpt: ")
+    parsed = _SEC_METADATA.fullmatch(prefix)
+    if parsed is None:
+        return False
+    parent = f"sec:filing:{parsed.group('accession')}"
+    if not safe_filing_identity("sec-submissions", parent, prefix):
+        return False
+    if item.evidence_id not in {parent, f"sec:excerpt:{item.symbol}:{parent}"}:
+        return False
+    expected = (
+        SEC_METADATA_NOTE,
+        SEC_EXCERPT_NOTE,
+        f"excerpt received {item.excerpt_received_at.isoformat()}; "
+        f"sha256 {item.excerpt_sha256}",
+    )
+    if item.limitations != expected:
+        return False
+    return bool(separator and excerpt and item.excerpt_sha256) and (
+        hashlib.sha256(excerpt.encode()).hexdigest() == item.excerpt_sha256
+    )
+
+
+def safe_filing_row(item: Mapping[str, object], *, require_receipt: bool) -> bool:
+    """Validate a serialized evidence row without trusting its source label alone."""
+    if not require_receipt:
+        return True  # Preserve the existing prospective compatibility path.
+    source = item.get("source_label")
+    identity = item.get("evidence_id")
+    summary = item.get("summary")
+    if not safe_filing_identity(source, identity, summary):
+        return False
+    if source in {"sec-submissions", "sec-filing-text"} and item.get("kind") != "news":
+        return False
+    if source in {"sec-submissions", "sec-filing-text"}:
+        limitations = item.get("limitations", [])
+        if not isinstance(limitations, list | tuple) or any(
+            not isinstance(value, str) or _EXCERPT_MARKER.search(value)
+            for value in limitations
+        ):
+            return False
+        if source == "sec-submissions" and tuple(limitations) not in {
+            (SEC_METADATA_NOTE,),
+            (SEC_METADATA_NOTE, NEXT_SESSION_NOTE),
+        }:
+            return False
+    if source in {"sec-submissions", "sec-filing-text"}:
+        try:
+            observed = datetime.fromisoformat(str(item.get("observed_at")))
+            available = datetime.fromisoformat(str(item.get("available_at")))
+        except ValueError:
+            return False
+        if observed.tzinfo is None or available.tzinfo is None or available < observed:
+            return False
+    if source != "sec-filing-text":
+        return True
+    limitations = item.get("limitations")
+    if not isinstance(limitations, list | tuple):
+        return False
+    matches = [
+        match
+        for value in limitations
+        if isinstance(value, str) and (match := _RECEIPT.fullmatch(value)) is not None
+    ]
+    if len(matches) != 1:
+        return False
+    expected = (SEC_METADATA_NOTE, SEC_EXCERPT_NOTE, matches[0].group(0))
+    if tuple(limitations) not in {expected, (*expected, NEXT_SESSION_NOTE)}:
+        return False
+    try:
+        received = datetime.fromisoformat(matches[0].group(1))
+        observed = datetime.fromisoformat(str(item.get("observed_at")))
+        available = datetime.fromisoformat(str(item.get("available_at")))
+    except ValueError:
+        return False
+    if observed.tzinfo is None or available.tzinfo is None or received.tzinfo is None:
+        return False
+    if available < observed:
+        return False
+    symbol = item.get("symbol")
+    if not all(isinstance(value, str) for value in (identity, source, summary, symbol)):
+        return False
+    assert isinstance(identity, str) and isinstance(source, str)
+    assert isinstance(summary, str) and isinstance(symbol, str)
+    return has_excerpt_receipt(
+        TextInput(
+            evidence_id=identity,
+            symbol=symbol,
+            kind="news",
+            observed_at=observed,
+            available_at=available,
+            summary=summary,
+            source_label=source,
+            limitations=expected,
+            excerpt_received_at=received,
+            excerpt_sha256=matches[0].group(2),
+        )
+    )
+
+
+def received_filing_excerpt(
+    item: TextInput, text: str, received: datetime
+) -> TextInput:
+    """Keep exact text separate from metadata and gate it by its receipt."""
+    if received.tzinfo is None or not text.strip():
+        raise ValueError("filing excerpt requires text and a timezone-aware receipt")
+    if item.source_label != "sec-submissions" or not has_excerpt_receipt(item):
+        raise ValueError("filing excerpt requires valid SEC metadata")
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    return replace(
+        item,
+        evidence_id=f"sec:excerpt:{item.symbol}:{item.evidence_id}",
+        summary=f"{item.summary} Excerpt: {text}",
+        source_label="sec-filing-text",
+        excerpt_received_at=received,
+        excerpt_sha256=digest,
+        available_at=max(
+            item.observed_at, item.available_at or item.observed_at, received
+        ),
+        limitations=(
+            SEC_METADATA_NOTE,
+            SEC_EXCERPT_NOTE,
+            f"excerpt received {received.isoformat()}; sha256 {digest}",
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -343,10 +553,7 @@ def parse_submission_filings(symbol: str, payload: object) -> tuple[TextInput, .
                 observed_at=observed,
                 summary=f"{form} accession {accession}{report_text}.",
                 source_label="sec-submissions",
-                limitations=(
-                    "SEC submissions row; not the full filing text; "
-                    "not origin authentication",
-                ),
+                limitations=(SEC_INPUT_METADATA_NOTE,),
                 document_name=document,
                 report_date=report,
             )

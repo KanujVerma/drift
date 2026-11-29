@@ -216,7 +216,9 @@ def detail_one(
 
     receipt = _receipt(state)
     cache = visible_through(
-        _cache(state), datetime.fromisoformat(str(receipt["as_of"]))
+        _cache(state),
+        datetime.fromisoformat(str(receipt["as_of"])),
+        require_filing_receipt=True,
     )
     if evidence_id:
         found = lookup_evidence(cache, evidence_id)
@@ -342,8 +344,12 @@ def measure_context(path: Path, as_of: datetime) -> dict[str, object]:
         if isinstance(symbol, str):
             names.add(symbol)
     symbols = frozenset(names)
-    compact = compact_evidence(rows, symbols=symbols, deep=symbols, as_of=as_of)
-    brief = research_brief(loaded, as_of, policy="research")
+    compact = compact_evidence(
+        rows, symbols=symbols, deep=symbols, as_of=as_of, require_filing_receipt=True
+    )
+    brief = research_brief(
+        loaded, as_of, policy="research", require_filing_receipt=True
+    )
     full = json.dumps(loaded, sort_keys=True)
     reduced = json.dumps({"evidence": compact}, sort_keys=True)
     report: dict[str, object] = dict(size_report(full, reduced))
