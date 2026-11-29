@@ -340,7 +340,9 @@ def test_study_refuses_a_close_observed_before_the_actual_close(tmp_path):
         tmp_path, close - timedelta(minutes=1), close
     )
     before = ledger.verified_events()[-1].event_hash
-    assert manager.mark(cutoff)["status"] == "rejected"
+    result = manager.mark(cutoff - timedelta(seconds=1))
+    assert result["status"] == "rejected"
+    assert any("no close observation" in reason for reason in result["reasons"])
     assert ledger.verified_events()[-1].event_hash == before
 
 
@@ -351,7 +353,9 @@ def test_study_does_not_use_close_available_after_cutoff(tmp_path):
         tmp_path, close, cutoff + timedelta(seconds=1)
     )
     before = ledger.verified_events()[-1].event_hash
-    assert manager.mark(cutoff)["status"] == "rejected"
+    result = manager.mark(cutoff - timedelta(seconds=1))
+    assert result["status"] == "rejected"
+    assert any("no close observation" in reason for reason in result["reasons"])
     assert ledger.verified_events()[-1].event_hash == before
     assert manager.context(cutoff)["book"]["net_asset_value"] is None
 
@@ -453,3 +457,87 @@ def test_close_mark_is_fresh_at_exact_evidence_age_limit(tmp_path):
     manager, _ = _study_with_synthetic_holding(tmp_path, close, close, max_age_hours=1)
     assert manager.mark(cutoff - timedelta(seconds=1))["status"] == "marked"
     assert manager.context(cutoff)["book"]["net_asset_value"] == "10099"
+
+
+def _seed_synthetic_mark(ledger, when, *, corrupt_hash=False):
+    """Build a synthetic legacy or malformed mark without using the mark API."""
+    from test_manager_cycle import ACME
+
+    from drift.manager.book import (
+        MARK,
+        append_manager_event,
+        apply_mark_json,
+        evidence_hash,
+        packet_through,
+        replay,
+        take_snapshot,
+    )
+
+    events = ledger.verified_events()
+    _, _, _, _, book_id, kernel = replay(events)
+    packet = packet_through(events)
+    close = packet.evidence[0]
+    rows = [
+        {
+            "close_price": close.price,
+            "evidence_hash": "0" * 64 if corrupt_hash else evidence_hash(close),
+            "evidence_id": close.evidence_id,
+            "security_id": str(ACME),
+        }
+    ]
+    apply_mark_json(kernel, rows)
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=MARK,
+        dedup_key="synthetic-test-mark",
+        timestamp=when,
+        payload={
+            "advances": [],
+            "fill": None,
+            "mark": rows,
+            "snapshot": take_snapshot(kernel, packet),
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+
+
+def test_historical_cutoff_mark_is_not_accepted_or_silently_rewritten(tmp_path):
+    from test_information_decision import _feed
+    from test_manager_cycle import BUY_ID
+
+    from drift.information.decision import prepare_review
+    from drift.information.workflow import Store
+
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, ledger = _study_with_synthetic_holding(tmp_path, close, close)
+    _seed_synthetic_mark(ledger, cutoff)
+    before = ledger.verified_events()[-1].event_hash
+    assert manager.context(cutoff)["book"]["net_asset_value"] is None
+    body, event = _feed("old-cutoff-mark", "Synthetic release", close)
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", body, close, (event,))
+        with pytest.raises(ValueError, match="research evidence ingestion failed"):
+            prepare_review(
+                store, tmp_path / "study.sqlite", BUY_ID, cutoff, "daily", symbol="ACME"
+            )
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_study_review_refuses_mark_with_mismatched_evidence_hash(tmp_path):
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, ledger = _study_with_synthetic_holding(tmp_path, close, close)
+    _seed_synthetic_mark(ledger, cutoff - timedelta(minutes=1), corrupt_hash=True)
+    assert manager.context(cutoff)["book"]["net_asset_value"] is None
+
+
+def test_study_review_refuses_mark_made_before_evidence_was_available(tmp_path):
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, ledger = _study_with_synthetic_holding(
+        tmp_path, close, close + timedelta(minutes=45)
+    )
+    _seed_synthetic_mark(ledger, close + timedelta(minutes=30))
+    assert manager.context(cutoff)["book"]["net_asset_value"] is None
