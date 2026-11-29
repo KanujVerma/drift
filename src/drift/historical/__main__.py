@@ -570,6 +570,7 @@ def _news_for_windows(
             start.strftime("%Y-%m-%dT%H:%M:%SZ"),
             end.strftime("%Y-%m-%dT%H:%M:%SZ"),
             allowed,
+            tuple(decision_time(day) for day in window.decision_days),
         )
         if gap is not None:
             gaps.append(f"{name}: {gap}")

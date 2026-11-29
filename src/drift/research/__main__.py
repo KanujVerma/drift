@@ -147,6 +147,7 @@ def prepare(state: Path, *, now: datetime | None = None) -> dict[str, object]:
             "%Y-%m-%dT%H:%M:%SZ"
         ),
         state,
+        (cutoff,),
     )
     cutoff_gap = news_cutoff_gap(
         tuple(item for item in news if item.source_label == "alpaca-news"), cutoff
