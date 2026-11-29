@@ -16,6 +16,7 @@ from drift.manager.book import (
     DECISION,
     FILL,
     evidence_hash,
+    identity_hash,
     packet_through,
     replay,
     session_for,
@@ -147,20 +148,28 @@ def quote_recorded_trade(
     ):
         raise ValueError("accepted pending decision required")
     parsed = InvestmentProposal.model_validate_json(json.dumps(proposal))
+    packet = packet_through(events, until=as_of)
+    _, mandate, *_ = replay(events)
     if parsed.as_of != decision.timestamp:
-        raise ValueError("decision timestamp does not match its proposal")
+        from drift.information.study_model import _validated_reserved_pair
+
+        index = events.index(decision)
+        _review, attempt, next_open = _validated_reserved_pair(
+            events[:index], packet, mandate, ledger.path, parsed
+        )
+        if not attempt.timestamp < decision.timestamp < next_open or data.get(
+            "proposal_hash"
+        ) != identity_hash(parsed):
+            raise ValueError("decision recording time or proposal hash is invalid")
     if any(
         event.event_type == FILL
         and thaw(event.payload).get("proposal_id") == str(proposal_id)
         for event in events
     ):
         raise ValueError("decision already has a settlement outcome")
-    packet = packet_through(events, until=as_of)
-    _, mandate, *_ = replay(events)
     if (
-        session_for(packet, decision.timestamp) is None
-        and _study_review_session(packet, mandate, decision.timestamp, ledger.path)
-        is None
+        session_for(packet, parsed.as_of) is None
+        and _study_review_session(packet, mandate, parsed.as_of, ledger.path) is None
     ):
         raise ValueError("decision is outside a declared session")
     next_sessions = [
@@ -203,6 +212,7 @@ def quote_recorded_trade(
         {
             "proposal_id": str(proposal_id),
             "decision_at": decision.timestamp.isoformat(),
+            "review_cutoff": parsed.as_of.isoformat(),
             "as_of": as_of.isoformat(),
             "book_state_as_of": as_of.isoformat(),
             "book_state_basis": "Risk uses the recorded book at cutoff, "

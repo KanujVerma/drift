@@ -16,9 +16,11 @@ from drift.manager.service import PortfolioManager
 CUTOFF = datetime(2026, 1, 5, 22, tzinfo=UTC)
 
 
-def _prepared(tmp_path, *, study=True):
+def _prepared(tmp_path, *, study=True, packet=None):
     path = tmp_path / "book.sqlite"
-    PortfolioManager.open(path, _packet(), _study_mandate() if study else _mandate())
+    PortfolioManager.open(
+        path, packet or _packet(), _study_mandate() if study else _mandate()
+    )
     with Store(tmp_path / "research.sqlite") as store:
         review = prepare_review(store, path, BUY_ID, CUTOFF, "daily", symbol="ACME")
     return path, review
@@ -193,7 +195,9 @@ def test_reserved_scripted_decision_is_bound_to_its_saved_review(tmp_path):
     path, review = _prepared(tmp_path)
     attempt = reserve_request(path, CUTOFF + timedelta(seconds=1))
     proposal = _proposal(as_of=CUTOFF)
-    outcome = submit_reserved_scripted_proposal(path, proposal)
+    outcome = submit_reserved_scripted_proposal(
+        path, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
+    )
     assert outcome["request_status"] == "scripted_no_model_call"
     assert outcome["review_hash"] == review["review_hash"]
     assert outcome["attempt_hash"] == attempt["attempt_hash"]
@@ -204,7 +208,9 @@ def test_reserved_scripted_decision_is_bound_to_its_saved_review(tmp_path):
     assert events[-1].event_type == "manager.decision"
     assert thaw(events[-1].payload)["proposal"]["inference"] == "scripted"
     with pytest.raises(ValueError, match="attempt"):
-        submit_reserved_scripted_proposal(path, proposal)
+        submit_reserved_scripted_proposal(
+            path, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
+        )
 
 
 @pytest.mark.parametrize(
@@ -228,7 +234,9 @@ def test_reserved_handoff_rejects_live_native_and_out_of_context(tmp_path, chang
     attempt = reserve_request(path, CUTOFF + timedelta(seconds=1))
     proposal = _proposal(as_of=CUTOFF, **change)
     with pytest.raises(ValueError):
-        submit_reserved_scripted_proposal(path, proposal)
+        submit_reserved_scripted_proposal(
+            path, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
+        )
     assert (
         SQLiteLedger.open_existing(path).verified_events()[-1].event_hash
         == attempt["attempt_hash"]
@@ -268,7 +276,9 @@ def test_reserved_handoff_rejects_unbound_attempt(tmp_path):
         expected_previous_hash=review.event_hash,
     )
     with pytest.raises(ValueError, match="attempt.*match"):
-        submit_reserved_scripted_proposal(path, _proposal(as_of=CUTOFF))
+        submit_reserved_scripted_proposal(
+            path, _proposal(as_of=CUTOFF), recorded_at=CUTOFF + timedelta(seconds=3)
+        )
     assert ledger.verified_events()[-1].event_hash == attempt.event_hash
 
 
@@ -302,8 +312,156 @@ def test_reserved_handoff_refuses_concurrent_head_change(tmp_path, monkeypatch):
 
     monkeypatch.setattr(PortfolioManager, "propose", concurrent)
     with pytest.raises(ValueError, match="review head changed"):
-        submit_reserved_scripted_proposal(path, _proposal(as_of=CUTOFF))
+        submit_reserved_scripted_proposal(
+            path, _proposal(as_of=CUTOFF), recorded_at=CUTOFF + timedelta(seconds=3)
+        )
     assert not any(
         event.event_type == "manager.decision"
         for event in SQLiteLedger.open_existing(path).verified_events()
     )
+
+
+def test_reserved_decision_uses_recording_time_for_cursor_and_replay(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.manager.service import _pending_executions
+
+    path, _ = _prepared(tmp_path)
+    attempted_at = CUTOFF + timedelta(seconds=1)
+    recorded_at = CUTOFF + timedelta(seconds=2)
+    reservation = reserve_request(path, attempted_at)
+    ledger = SQLiteLedger.open_existing(path)
+    attempt_event = ledger.verified_events()[-1]
+    outcome = submit_reserved_scripted_proposal(
+        path, _proposal(as_of=CUTOFF), recorded_at=recorded_at
+    )
+    assert outcome["decision"]["status"] == "accepted"
+    events = ledger.verified_events()
+    assert events[-1].timestamp == recorded_at
+    assert events[-1].event_type == "manager.decision"
+    assert ledger.events_after(attempted_at) == (events[-1],)
+    assert ledger.events_after(attempt_event.event_id) == (events[-1],)
+    assert reservation["attempt_hash"] == attempt_event.event_hash
+    manager = PortfolioManager.recover(path)
+    assert manager.context(CUTOFF)["decisions"] == []
+    assert manager.context(attempted_at)["decisions"] == []
+    assert len(manager.context(recorded_at)["decisions"]) == 1
+    pending, _ = _pending_executions(events, recorded_at)
+    assert len(pending) == 1 and pending[0].as_of == recorded_at
+
+
+@pytest.mark.parametrize(
+    "recorded_at",
+    [CUTOFF, CUTOFF + timedelta(seconds=1), datetime(2026, 1, 6, 14, 30, tzinfo=UTC)],
+)
+def test_reserved_decision_refuses_recording_time_outside_attempt_window(
+    tmp_path, recorded_at
+):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+
+    path, _ = _prepared(tmp_path)
+    attempt = reserve_request(path, CUTOFF + timedelta(seconds=1))
+    with pytest.raises(ValueError, match="record"):
+        submit_reserved_scripted_proposal(
+            path, _proposal(as_of=CUTOFF), recorded_at=recorded_at
+        )
+    assert (
+        SQLiteLedger.open_existing(path).verified_events()[-1].event_hash
+        == attempt["attempt_hash"]
+    )
+
+
+def test_reserved_decision_can_quote_next_session_trade_after_recording(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_costs import quote_recorded_trade
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.manager.models import EvidenceItem
+
+    observed = datetime(2026, 1, 6, 15, tzinfo=UTC)
+    trade = EvidenceItem(
+        evidence_id="synthetic-trade-after-recording",
+        kind="observation",
+        symbol="ACME",
+        observed_at=observed,
+        available_at=observed + timedelta(seconds=1),
+        limitations=("Synthetic, origin is not authenticated.",),
+        summary="Synthetic trade",
+        source_label="fixture",
+        price="99.9",
+        price_role="trade",
+    )
+    packet = _packet()
+    packet = packet.model_copy(update={"evidence": packet.evidence + (trade,)})
+    path, _ = _prepared(tmp_path, packet=packet)
+    reserve_request(path, CUTOFF + timedelta(seconds=1))
+    recorded_at = CUTOFF + timedelta(seconds=2)
+    result = submit_reserved_scripted_proposal(
+        path, _proposal(as_of=CUTOFF), recorded_at=recorded_at
+    )
+    assert result["decision"]["status"] == "accepted"
+    quote = quote_recorded_trade(
+        path, BUY_ID, trade.evidence_id, observed + timedelta(seconds=1), 10
+    )
+    assert quote["quoted_price"] == "99.9"
+    assert quote["decision_at"] == recorded_at.isoformat()
+    assert quote["review_cutoff"] == CUTOFF.isoformat()
+
+
+def test_rejected_recorded_decision_still_consumes_study_cutoff(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    path, _ = _prepared(tmp_path)
+    reserve_request(path, CUTOFF + timedelta(seconds=1))
+    first = submit_reserved_scripted_proposal(
+        path,
+        _proposal(as_of=CUTOFF, evidence_ids=("ev-stale",)),
+        recorded_at=CUTOFF + timedelta(seconds=2),
+    )
+    assert first["decision"]["status"] == "rejected"
+    ledger = SQLiteLedger.open_existing(path)
+    before = ledger.verified_events()[-1].event_hash
+    second = PortfolioManager.recover(path).propose(
+        _proposal(
+            as_of=CUTOFF,
+            proposal_id=deterministic_memory_uuid7("second-study-decision"),
+        )
+    )
+    assert second["status"] == "rejected"
+    assert any(
+        "decision_before_recorded_state" in reason for reason in second["reasons"]
+    )
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_manager_rejects_recorded_time_without_study_reservation(tmp_path):
+    from test_manager_cycle import _proposal
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger.open_existing(path)
+    before = ledger.verified_events()[-1].event_hash
+    with pytest.raises(ValueError, match="attempt|recording time or reservation"):
+        PortfolioManager.recover(path).propose(
+            _proposal(as_of=CUTOFF),
+            recorded_at=CUTOFF + timedelta(seconds=1),
+            expected_review_head=before,
+        )
+    assert ledger.verified_events()[-1].event_hash == before

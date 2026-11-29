@@ -348,6 +348,7 @@ class PortfolioManager:
         *,
         enforce_event_time: bool = False,
         expected_review_head: str | None = None,
+        recorded_at: datetime | None = None,
     ) -> Json:
         """Validate one proposal and simulate it only when it is eligible."""
         events = self._ledger.verified_events()
@@ -355,6 +356,21 @@ class PortfolioManager:
             raise ValueError("review head changed before proposal")
         packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
         _require_study_isolation(mandate, self._ledger.path)
+        if recorded_at is not None:
+            if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+                raise ValueError("recording time must be timezone-aware")
+            recorded_at = recorded_at.astimezone(UTC)
+            if expected_review_head is None or recorded_at <= max(
+                event.timestamp for event in events
+            ):
+                raise ValueError("invalid study decision recording time or reservation")
+            from drift.information.study_model import _validated_reserved_pair
+
+            _review, attempt, next_open = _validated_reserved_pair(
+                events, packet, mandate, self._ledger.path, proposal
+            )
+            if expected_review_head != attempt.event_hash or recorded_at >= next_open:
+                raise ValueError("invalid study decision recording time or reservation")
         packet = packet_through(events, until=proposal.as_of)
         dedup = f"proposal:{proposal.proposal_id}"
         existing = _find(events, dedup)
@@ -372,7 +388,10 @@ class PortfolioManager:
                 inference=proposal.inference,
                 model_identity=proposal.model_identity,
             )
-        if enforce_event_time and proposal.as_of < max(
+        strict_event_time = enforce_event_time or (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements and recorded_at is None
+        )
+        if strict_event_time and proposal.as_of < max(
             event.timestamp for event in events
         ):
             return _result(
@@ -426,7 +445,15 @@ class PortfolioManager:
             INFORMATION_POST_CLOSE in mandate.acknowledgements
             and target is not None
             and any(
-                event.event_type == DECISION and event.timestamp == proposal.as_of
+                event.event_type == DECISION
+                and (
+                    event.timestamp == proposal.as_of
+                    or (
+                        isinstance(stored := thaw(event.payload).get("proposal"), dict)
+                        and isinstance(stamp := stored.get("as_of"), str)
+                        and datetime.fromisoformat(stamp) == proposal.as_of
+                    )
+                )
                 for event in events
             )
         ):
@@ -535,7 +562,7 @@ class PortfolioManager:
                 book_id=book_id,
                 event_type=DECISION,
                 dedup_key=dedup,
-                timestamp=proposal.as_of,
+                timestamp=recorded_at or proposal.as_of,
                 payload=payload,
                 expected_previous_hash=_head(events),
             )
@@ -2409,7 +2436,7 @@ def _pending_executions(
                 symbol=symbol,
                 action=cast(Literal["buy", "sell"], action),
                 quantity=quantity,
-                as_of=datetime.fromisoformat(recorded),
+                as_of=max(datetime.fromisoformat(recorded), event.timestamp),
             )
         )
     return pending, used

@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from drift.domain.events import AuditEvent
 from drift.information.decision import _book, _validate_scripted_proposal
 from drift.manager.book import (
     INFORMATION_REQUEST_ATTEMPT,
@@ -22,7 +23,12 @@ from drift.manager.book import (
     replay,
     thaw,
 )
-from drift.manager.models import INFORMATION_POST_CLOSE, InvestmentProposal
+from drift.manager.models import (
+    INFORMATION_POST_CLOSE,
+    InvestmentProposal,
+    ResearchPacket,
+    SimulationMandate,
+)
 from drift.manager.service import _study_review_session
 from drift.serialization.canonical import content_hash
 
@@ -109,17 +115,14 @@ def reserve_request(book_path: Path, now: datetime) -> dict[str, object]:
     }
 
 
-def submit_reserved_scripted_proposal(
-    book_path: Path, proposal: InvestmentProposal
-) -> dict[str, object]:
-    """Submit a scripted fixture through a matching, current reservation.
-
-    The decision timestamp is its review cutoff; the reservation records the
-    later caller-supplied time. Neither event authenticates a model or source.
-    """
-    ledger, manager = _book(book_path)
-    events = ledger.verified_events()
-    packet, mandate, _, _, _, _ = replay(events)
+def _validated_reserved_pair(
+    events: tuple[AuditEvent, ...],
+    packet: ResearchPacket,
+    mandate: SimulationMandate,
+    book_path: Path,
+    proposal: InvestmentProposal,
+) -> tuple[AuditEvent, AuditEvent, datetime]:
+    """Check an adjacent review/attempt pair without authenticating its origin."""
     if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
         raise ValueError("isolated study mandate required")
     if (
@@ -159,8 +162,33 @@ def submit_reserved_scripted_proposal(
         != 1
     ):
         raise ValueError("reserved attempt does not match the saved review")
+    return review, attempt, next_open
+
+
+def submit_reserved_scripted_proposal(
+    book_path: Path, proposal: InvestmentProposal, *, recorded_at: datetime
+) -> dict[str, object]:
+    """Submit a scripted fixture through a matching, current reservation.
+
+    The proposal retains its review cutoff; the decision event records the
+    later caller-supplied time. Neither event authenticates a model or source.
+    """
+    if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+        raise ValueError("recording time must be timezone-aware")
+    recorded_at = recorded_at.astimezone(UTC)
+    ledger, manager = _book(book_path)
+    events = ledger.verified_events()
+    packet, mandate, _, _, _, _ = replay(events)
+    review, attempt, next_open = _validated_reserved_pair(
+        events, packet, mandate, book_path, proposal
+    )
+    if not attempt.timestamp < recorded_at < next_open:
+        raise ValueError("recording time must follow the attempt and precede next open")
     result = manager.propose(
-        proposal, enforce_event_time=False, expected_review_head=attempt.event_hash
+        proposal,
+        enforce_event_time=False,
+        expected_review_head=attempt.event_hash,
+        recorded_at=recorded_at,
     )
     return {
         "request_status": "scripted_no_model_call",
@@ -169,7 +197,7 @@ def submit_reserved_scripted_proposal(
         "decision": result,
         "limitations": [
             "Scripted fixture; no model call or authentication.",
-            "Decision time is the review cutoff; reservation time is caller-supplied.",
+            "Review cutoff and later reservation/recording times are caller-supplied.",
             "Review origin is not authenticated; budget is per ledger copy.",
         ],
     }
