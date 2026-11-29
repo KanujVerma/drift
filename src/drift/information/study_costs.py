@@ -198,6 +198,9 @@ def quote_recorded_trade(
             "proposal_id": str(proposal_id),
             "decision_at": decision.timestamp.isoformat(),
             "as_of": as_of.isoformat(),
+            "book_state_as_of": as_of.isoformat(),
+            "book_state_basis": "Risk uses the recorded book at cutoff, "
+            "not necessarily at observation time.",
             "evidence_id": item.evidence_id,
             "evidence_sha256": evidence_hash(item),
             "observed_at": item.observed_at.isoformat(),
@@ -208,6 +211,7 @@ def quote_recorded_trade(
                 "executability are unverified.",
                 "No fill or ledger change; earliest-trade selection, pending "
                 "orders, actions and matching are not checked.",
+                "Intervening book effects through the cutoff affect this quote.",
             ],
         }
     )

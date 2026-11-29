@@ -91,5 +91,7 @@ against a later trade observation in the next declared session, checking its
 symbol, availability and evidence hash. It remains non-executing and does not
 prove provider origin, a retained source receipt, executable liquidity, the
 earliest trade, corporate-action coverage, pending-order interactions or matched
-study readiness. The manager's current decision entry point requires a declared
+study readiness. The risk quote uses the book at the supplied cutoff, including
+any intervening fills; it is not a reconstruction of the book at the trade's
+observation time. The manager's current decision entry point requires a declared
 session, so it does not yet implement the proposed 22:00 UTC post-close review.

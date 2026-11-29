@@ -248,3 +248,72 @@ def test_recorded_trade_quote_rejects_wrong_or_noncausal_evidence(tmp_path, case
         quote_recorded_trade(
             path, BUY_ID, "candidate", datetime(2026, 1, 6, 22, tzinfo=UTC), 10
         )
+
+
+def test_recorded_trade_quote_reports_cutoff_state_after_intervening_fill(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from test_manager_cycle import BUY_AT, BUY_ID
+
+    from drift.information.study_costs import quote_recorded_trade
+    from drift.manager.models import EvidenceItem
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    observed = datetime(2026, 1, 6, 15, tzinfo=UTC)
+    later = observed + timedelta(minutes=15)
+
+    def trade(identity, when, price):
+        return EvidenceItem(
+            evidence_id=identity,
+            kind="observation",
+            symbol="ACME",
+            observed_at=when,
+            available_at=when + timedelta(seconds=1),
+            limitations=("synthetic",),
+            summary="Synthetic trade",
+            source_label="fixture",
+            price=price,
+            price_role="trade",
+        )
+
+    packet = _packet()
+    packet = packet.model_copy(
+        update={
+            "evidence": packet.evidence
+            + (
+                trade("target-trade", observed, "99.9"),
+                trade("other-trade", later, "100"),
+            )
+        }
+    )
+    mandate = _mandate().model_copy(
+        update={
+            "min_cash_after": "2000",
+            "fill_price_source": "post_decision_execution",
+        }
+    )
+    path = tmp_path / "study.sqlite"
+    manager, _ = PortfolioManager.open(path, packet, mandate)
+    assert manager.propose(_proposal(quantity=15))["status"] == "accepted"
+    other_id = deterministic_memory_uuid7("intervening-proposal")
+    assert (
+        manager.propose(
+            _proposal(proposal_id=other_id, as_of=BUY_AT + timedelta(minutes=1))
+        )["status"]
+        == "accepted"
+    )
+    early = quote_recorded_trade(
+        path, BUY_ID, "target-trade", observed + timedelta(seconds=1), 10
+    )
+    assert early["passes_quoted_limits"] is True
+    filled_at = later + timedelta(seconds=1)
+    assert (
+        manager.execute_pending(
+            filled_at, execution_after={str(other_id): observed + timedelta(minutes=10)}
+        )["status"]
+        == "filled"
+    )
+    after = quote_recorded_trade(path, BUY_ID, "target-trade", filled_at, 10)
+    assert after["passes_quoted_limits"] is False
+    assert after["book_state_as_of"] == filled_at.isoformat()
+    assert "cutoff" in after["book_state_basis"]
