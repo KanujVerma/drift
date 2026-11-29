@@ -28,6 +28,7 @@ from drift.manager.models import (
     money_text,
     parse_money,
 )
+from drift.manager.service import _study_review_session
 
 
 def quote_study_fill(
@@ -155,7 +156,12 @@ def quote_recorded_trade(
     ):
         raise ValueError("decision already has a settlement outcome")
     packet = packet_through(events, until=as_of)
-    if session_for(packet, decision.timestamp) is None:
+    _, mandate, *_ = replay(events)
+    if (
+        session_for(packet, decision.timestamp) is None
+        and _study_review_session(packet, mandate, decision.timestamp, ledger.path)
+        is None
+    ):
         raise ValueError("decision is outside a declared session")
     next_sessions = [
         session for session in packet.sessions if session.opened_at > decision.timestamp

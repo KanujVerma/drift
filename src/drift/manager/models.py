@@ -30,6 +30,7 @@ PROSPECTIVE_SEAL_REQUIRED = (
     "prospective pilot decisions require a durable execution seal"
 )
 PROSPECTIVE_READINESS = "prospective readiness drill; not an observation"
+INFORMATION_POST_CLOSE = "isolated information study; 22:00 UTC post-close review"
 CENT_BASIS_ALLOCATION = (
     "partial-sale basis allocated to cents half-even; residual stays in the holding"
 )

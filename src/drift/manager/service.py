@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Callable, Mapping
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from fractions import Fraction
 from functools import wraps
@@ -60,6 +60,7 @@ from drift.manager.decide import (
     fill_limit_reasons,
 )
 from drift.manager.models import (
+    INFORMATION_POST_CLOSE,
     PROSPECTIVE_READINESS,
     PROSPECTIVE_SEAL_REQUIRED,
     EvidenceItem,
@@ -116,6 +117,41 @@ def _pilot_book(mandate: SimulationMandate) -> bool:
     )
 
 
+def _require_study_isolation(mandate: SimulationMandate, path: Path) -> None:
+    if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
+        return
+    if _pilot_book(mandate) or mandate.fill_price_source != "post_decision_execution":
+        raise ValueError("pilot or immediate-fill books cannot use study review")
+    from drift.historical.replay import assert_isolated
+
+    resolved = path.resolve()
+    assert_isolated(resolved.parent)
+    if resolved.is_relative_to(Path(__file__).resolve().parents[3]):
+        raise ValueError("study book must be outside the source tree")
+
+
+def _study_review_session(
+    packet: ResearchPacket, mandate: SimulationMandate, as_of: datetime, path: Path
+) -> date | None:
+    """Map the explicit study cutoff to its prior declared session only."""
+    if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
+        return None
+    _require_study_isolation(mandate, path)
+    stamp = as_of.astimezone(UTC)
+    if stamp.time() != time(22):
+        return None
+    matches = [
+        session
+        for session in packet.sessions
+        if session.local_date == stamp.date() and session.closed_at < stamp
+    ]
+    if len(matches) != 1 or not any(
+        session.opened_at > stamp for session in packet.sessions
+    ):
+        return None
+    return matches[0].local_date
+
+
 def _require_window_binding(packet: ResearchPacket, mandate: SimulationMandate) -> None:
     if PROSPECTIVE_SEAL_REQUIRED not in mandate.acknowledgements:
         return
@@ -147,8 +183,11 @@ def _serialize_pilot_book[**P, R](
         }:
             from drift.prospective.locking import pilot_lock
 
+            _, before_mandate, *_ = replay(self._ledger.verified_events())
+            _require_study_isolation(before_mandate, path)
             with pilot_lock(path.parent.parent):
                 packet, mandate, *_ = replay(self._ledger.verified_events())
+                _require_study_isolation(mandate, path)
                 _require_window_binding(packet, mandate)
                 if (
                     path.parent.name == "observation"
@@ -183,6 +222,7 @@ class PortfolioManager:
         cls, path: Path, packet: ResearchPacket, mandate: SimulationMandate
     ) -> tuple[PortfolioManager, Json]:
         """Create a book or reopen the same packet and mandate."""
+        _require_study_isolation(mandate, path)
         resolved = path.resolve()
         if (
             _pilot_book(mandate)
@@ -199,6 +239,7 @@ class PortfolioManager:
     def _open_locked(
         cls, path: Path, packet: ResearchPacket, mandate: SimulationMandate
     ) -> tuple[PortfolioManager, Json]:
+        _require_study_isolation(mandate, path)
         _require_window_binding(packet, mandate)
         _require_mandate_alignment(packet, mandate)
         if path.exists():
@@ -255,6 +296,7 @@ class PortfolioManager:
         if expected_review_head is not None and _head(events) != expected_review_head:
             raise ValueError("review head changed before proposal")
         packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
+        _require_study_isolation(mandate, self._ledger.path)
         packet = packet_through(events, until=proposal.as_of)
         dedup = f"proposal:{proposal.proposal_id}"
         existing = _find(events, dedup)
@@ -300,7 +342,12 @@ class PortfolioManager:
                 inference=proposal.inference,
                 model_identity=proposal.model_identity,
             )
-        target = session_for(packet, proposal.as_of)
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            target = _study_review_session(
+                packet, mandate, proposal.as_of, self._ledger.path
+            )
+        else:
+            target = session_for(packet, proposal.as_of)
         current = kernel.state.session_key.local_date
         session_ok = target is not None and target >= current
         defer_execution = mandate.fill_price_source == "post_decision_execution"
@@ -317,6 +364,25 @@ class PortfolioManager:
             session_in_future=target is None and proposal.as_of > clock,
             defer_execution=defer_execution,
         )
+        if (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements
+            and target is not None
+            and any(
+                event.event_type == DECISION and event.timestamp == proposal.as_of
+                for event in events
+            )
+        ):
+            reasons = tuple(
+                reason
+                for reason in decision.reasons
+                if not reason.startswith(("accepted:", "pending_execution:"))
+            )
+            decision = Decision(
+                status="escalated" if decision.status == "escalated" else "rejected",
+                reasons=reasons + ("one study decision is permitted per cutoff",),
+                fill_price=None,
+                price_evidence_id=None,
+            )
         if target is not None and target in packet.settlement_only_dates:
             kept = tuple(
                 reason
@@ -451,6 +517,15 @@ class PortfolioManager:
         """
         events = self._ledger.verified_events()
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
+        _require_study_isolation(mandate, self._ledger.path)
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            return {
+                "results": [],
+                "reasons": [
+                    "study cost accounting is not implemented; no fill attempted"
+                ],
+                "status": "rejected",
+            }
         packet = packet_through(events, until=as_of)
         if mandate.fill_price_source != "post_decision_execution":
             return {
@@ -1418,6 +1493,12 @@ def _fresh(
 def _require_mandate_alignment(
     packet: ResearchPacket, mandate: SimulationMandate
 ) -> None:
+    if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+        if (
+            _pilot_book(mandate)
+            or mandate.fill_price_source != "post_decision_execution"
+        ):
+            raise ValueError("pilot or immediate-fill books cannot use study review")
     known = {item.symbol for item in packet.instruments}
     extra = sorted(set(mandate.allowed_symbols) - known)
     if extra:

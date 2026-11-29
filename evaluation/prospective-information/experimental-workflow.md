@@ -100,5 +100,17 @@ prove provider origin, a retained source receipt, executable liquidity, the
 earliest trade, corporate-action coverage, pending-order interactions or matched
 study readiness. The risk quote uses the book at the supplied cutoff, including
 any intervening fills; it is not a reconstruction of the book at the trade's
-observation time. The manager's current decision entry point requires a declared
-session, so it does not yet implement the proposed 22:00 UTC post-close review.
+observation time.
+
+An isolated simulation mandate may explicitly acknowledge
+`isolated information study; 22:00 UTC post-close review` and require deferred
+execution. It can then record a pending scripted decision at exactly 22:00 UTC
+after a declared session and before a later declared session, without extending
+the session itself. Pilot-marked mandates, pilot-shaped state, source-tree state
+and immediate fills are refused. Study-marked books refuse intraday decisions
+and more than one distinct decision at a cutoff; this is not a model-request
+budget. `execute_pending` for this study marker fails
+closed because the 10-bp execution accounting is not yet implemented. The
+post-close context can report valuation unavailable rather than carrying a close
+forward, and the study-wide call cap, matched arms and Sol authorization are not
+implemented. This opt-in is not study readiness or permission to start a run.
