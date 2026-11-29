@@ -507,3 +507,95 @@ def test_unparseable_visible_notice_cannot_be_assumed_unrelated(tmp_path):
     with pytest.raises(ValueError, match="invalidat"):
         quote_recorded_trade(path, BUY_ID, source_id, notice_at, 10)
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before
+
+
+@pytest.mark.parametrize("embedded_symbol", ["", "aapl", "A-B", "123"])
+@pytest.mark.parametrize("status", ["canceled", "incorrect", "corrected"])
+def test_notice_without_valid_embedded_ticker_blocks_both_quotes(
+    tmp_path, embedded_symbol, status
+):
+    from drift.information.study_costs import quote_recorded_trade
+    from drift.information.study_receipts import quote_from_trade_receipt
+
+    bad_id = canonical_trade_id("iex", embedded_symbol, STAMP, "V", 42)
+    notice_at = RECEIVED + timedelta(seconds=1)
+    notice = EvidenceItem(
+        evidence_id=f"alpaca:trade-invalid:{bad_id}:{status}",
+        kind="news",
+        symbol="BETA",
+        observed_at=notice_at,
+        available_at=notice_at,
+        summary="Synthetic invalid identity",
+        source_label="alpaca-trade-invalidation",
+        limitations=("Synthetic, origin unauthenticated.",),
+    )
+    path, source_id, payload = _case(tmp_path, notices=(notice,))
+    ledger = SQLiteLedger.open_existing(path)
+    before = ledger.verified_events()[-1].event_hash
+    assert (
+        quote_recorded_trade(path, BUY_ID, source_id, RECEIVED, 10)["quoted_price"]
+        == "99.9"
+    )
+    with pytest.raises(ValueError, match="invalidat"):
+        quote_recorded_trade(path, BUY_ID, source_id, notice_at, 10)
+    with pytest.raises(ValueError, match="invalidat"):
+        quote_from_trade_receipt(
+            path,
+            BUY_ID,
+            source_id,
+            notice_at,
+            10,
+            body=_bytes(payload),
+            received_at=RECEIVED,
+            feed="iex",
+        )
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+@pytest.mark.parametrize("embedded_feed", ["", "unknown"])
+def test_notice_with_unknown_feed_cannot_be_assumed_unrelated(tmp_path, embedded_feed):
+    from drift.information.study_costs import quote_recorded_trade
+    from drift.information.study_receipts import quote_from_trade_receipt
+
+    bad_id = canonical_trade_id(embedded_feed, "ACME", STAMP, "V", 42)
+    notice_at = RECEIVED + timedelta(seconds=1)
+    notice = EvidenceItem(
+        evidence_id=f"alpaca:trade-invalid:{bad_id}:canceled",
+        kind="news",
+        symbol="ACME",
+        observed_at=notice_at,
+        available_at=notice_at,
+        summary="Synthetic unknown feed notice",
+        source_label="alpaca-trade-invalidation",
+        limitations=("Synthetic, origin unauthenticated.",),
+    )
+    path, source_id, payload = _case(tmp_path, notices=(notice,))
+    ledger = SQLiteLedger.open_existing(path)
+    before = ledger.verified_events()[-1].event_hash
+    with pytest.raises(ValueError, match="invalidat"):
+        quote_recorded_trade(path, BUY_ID, source_id, notice_at, 10)
+    with pytest.raises(ValueError, match="invalidat"):
+        quote_from_trade_receipt(
+            path,
+            BUY_ID,
+            source_id,
+            notice_at,
+            10,
+            body=_bytes(payload),
+            received_at=RECEIVED,
+            feed="iex",
+        )
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_recorded_quote_refuses_unsupported_canonical_feed(tmp_path):
+    from drift.information.study_costs import quote_recorded_trade
+
+    identity = canonical_trade_id("unknown", "ACME", STAMP, "V", 42)
+    path, source_id, _ = _case(
+        tmp_path, source_id_override=identity, source_label="alpaca-trades-v2-unknown"
+    )
+    before = SQLiteLedger.open_existing(path).verified_events()[-1].event_hash
+    with pytest.raises(ValueError, match="trade identity.*feed"):
+        quote_recorded_trade(path, BUY_ID, source_id, RECEIVED, 10)
+    assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before

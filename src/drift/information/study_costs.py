@@ -26,6 +26,7 @@ from drift.manager.decide import fill_limit_reasons
 from drift.manager.models import (
     INFORMATION_POST_CLOSE,
     EvidenceItem,
+    Instrument,
     InvestmentProposal,
     ResearchPacket,
     SimulationMandate,
@@ -33,6 +34,8 @@ from drift.manager.models import (
     parse_money,
 )
 from drift.manager.service import _study_review_session
+
+_SUPPORTED_TRADE_LABELS = frozenset({"alpaca-trades-v2-iex", "alpaca-trades-v2-sip"})
 
 
 def _canonical_trade_time(identity: str) -> tuple[datetime, int]:
@@ -59,8 +62,11 @@ def _require_no_visible_trade_invalidation(
     if target is not None and target.split(":", 2)[1] != item.symbol:
         raise ValueError("trade identity symbol does not match the observation")
     if target is not None:
-        if target.split(":", 2)[0] != item.source_label:
-            raise ValueError("trade identity feed does not match the observation")
+        if (
+            target.split(":", 2)[0] not in _SUPPORTED_TRADE_LABELS
+            or target.split(":", 2)[0] != item.source_label
+        ):
+            raise ValueError("trade identity feed is unsupported or does not match")
         observed, submicroseconds = _canonical_trade_time(target)
         if (
             observed != item.observed_at
@@ -86,14 +92,17 @@ def _require_no_visible_trade_invalidation(
         )
         if not separator or canonical is None:
             raise ValueError("malformed trade invalidation notice")
+        if canonical.split(":", 2)[0] not in _SUPPORTED_TRADE_LABELS:
+            raise ValueError("unsupported trade invalidation feed")
+        notice_symbol = canonical.split(":", 2)[1]
+        try:
+            Instrument.require_symbol_shape(notice_symbol)
+        except ValueError:
+            raise ValueError("malformed trade invalidation ticker") from None
         if status not in {"canceled", "incorrect"}:
-            if (
-                notice.symbol == item.symbol
-                or canonical.split(":", 2)[1] == item.symbol
-            ):
+            if notice.symbol == item.symbol or notice_symbol == item.symbol:
                 raise ValueError("malformed trade invalidation notice")
             continue
-        notice_symbol = canonical.split(":", 2)[1]
         if notice_symbol != notice.symbol and (
             notice.symbol == item.symbol or notice_symbol == item.symbol
         ):
