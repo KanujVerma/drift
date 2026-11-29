@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+import json
+from datetime import datetime
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 from drift.domain.evaluator_portfolio import decimal_context
 from drift.information.decision import _book
-from drift.manager.book import replay
+from drift.manager.book import (
+    DECISION,
+    FILL,
+    evidence_hash,
+    packet_through,
+    replay,
+    session_for,
+    thaw,
+)
 from drift.manager.decide import fill_limit_reasons
-from drift.manager.models import SimulationMandate, money_text, parse_money
+from drift.manager.models import (
+    InvestmentProposal,
+    SimulationMandate,
+    money_text,
+    parse_money,
+)
 
 
 def quote_study_fill(
@@ -93,3 +109,106 @@ def quote_study_fill(
             "This quote does not certify matched-study readiness.",
         ],
     }
+
+
+def quote_recorded_trade(
+    book_path: Path,
+    proposal_id: UUID,
+    evidence_id: str,
+    as_of: datetime,
+    basis_points: int,
+) -> dict[str, object]:
+    """Quote a pending decision against a later recorded trade, without filling it."""
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("timezone-aware cutoff required")
+    ledger, _ = _book(book_path)
+    events = ledger.verified_events()
+    if any(event.timestamp > as_of for event in events):
+        raise ValueError("book contains events after the cutoff")
+    matches = []
+    for event in events:
+        candidate = thaw(event.payload).get("proposal")
+        if (
+            event.event_type == DECISION
+            and isinstance(candidate, dict)
+            and candidate.get("proposal_id") == str(proposal_id)
+        ):
+            matches.append(event)
+    if len(matches) != 1:
+        raise ValueError("one recorded decision is required")
+    decision = matches[0]
+    data = thaw(decision.payload)
+    proposal = data["proposal"]
+    if (
+        not isinstance(proposal, dict)
+        or data.get("status") != "accepted"
+        or data.get("fill_state") != "pending"
+    ):
+        raise ValueError("accepted pending decision required")
+    parsed = InvestmentProposal.model_validate_json(json.dumps(proposal))
+    if parsed.as_of != decision.timestamp:
+        raise ValueError("decision timestamp does not match its proposal")
+    if any(
+        event.event_type == FILL
+        and thaw(event.payload).get("proposal_id") == str(proposal_id)
+        for event in events
+    ):
+        raise ValueError("decision already has a settlement outcome")
+    packet = packet_through(events, until=as_of)
+    if session_for(packet, decision.timestamp) is None:
+        raise ValueError("decision is outside a declared session")
+    next_sessions = [
+        session for session in packet.sessions if session.opened_at > decision.timestamp
+    ]
+    if not next_sessions:
+        raise ValueError("next declared session is unavailable")
+    session = next_sessions[0]
+    items = [item for item in packet.evidence if item.evidence_id == evidence_id]
+    if len(items) != 1:
+        raise ValueError("trade observation is unavailable")
+    item = items[0]
+    if (
+        item.kind != "observation"
+        or item.price_role != "trade"
+        or item.price is None
+        or item.symbol != parsed.symbol
+        or item.observed_at <= decision.timestamp
+        or item.available_at <= decision.timestamp
+        or item.available_at > as_of
+        or not session.opened_at <= item.observed_at <= session.closed_at
+        or item.available_at > session.closed_at
+    ):
+        raise ValueError(
+            "trade observation is not causally available in the next session"
+        )
+    if parsed.action == "hold":
+        raise ValueError("recorded decision is not a valid trade")
+    result = quote_study_fill(
+        book_path,
+        parsed.action,
+        parsed.symbol,
+        parsed.quantity,
+        item.price,
+        basis_points,
+    )
+    if result["book_head"] != events[-1].event_hash:
+        raise ValueError("book changed while quoting trade")
+    result.update(
+        {
+            "proposal_id": str(proposal_id),
+            "decision_at": decision.timestamp.isoformat(),
+            "as_of": as_of.isoformat(),
+            "evidence_id": item.evidence_id,
+            "evidence_sha256": evidence_hash(item),
+            "observed_at": item.observed_at.isoformat(),
+            "available_at": item.available_at.isoformat(),
+            "source_label": item.source_label,
+            "limitations": [
+                "Source-attributed observation; receipt, origin and "
+                "executability are unverified.",
+                "No fill or ledger change; earliest-trade selection, pending "
+                "orders, actions and matching are not checked.",
+            ],
+        }
+    )
+    return result

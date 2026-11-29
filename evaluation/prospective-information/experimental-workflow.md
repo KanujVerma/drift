@@ -86,3 +86,10 @@ cost-basis-denominator limits. It returns the inspected book head but does not
 bind its price to a source or cutoff, execute a fill, record a ledger event, or
 establish that arms are matched. The production simulation manager still uses
 its fixed `fill_fee`; this quote is not yet the study's execution accounting.
+`quote_recorded_trade` can instead quote a pending, recorded simulated decision
+against a later trade observation in the next declared session, checking its
+symbol, availability and evidence hash. It remains non-executing and does not
+prove provider origin, a retained source receipt, executable liquidity, the
+earliest trade, corporate-action coverage, pending-order interactions or matched
+study readiness. The manager's current decision entry point requires a declared
+session, so it does not yet implement the proposed 22:00 UTC post-close review.
