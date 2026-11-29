@@ -2,7 +2,7 @@
 
 The full series stays available for a later lookup. The prompt keeps
 anchor closes, the current statement, a superseded predecessor when one
-exists, the latest filing, and a few fresh headlines.
+exists, the latest filing, recent filing text, and a few fresh headlines.
 """
 
 from __future__ import annotations
@@ -48,6 +48,9 @@ def compact_evidence(
         filing = _latest_filing(visible, symbol)
         if filing is not None:
             _keep(kept, filing)
+        filing_text = _recent_filing_text(visible, symbol, as_of)
+        if filing_text is not None:
+            _keep(kept, filing_text)
         for item in _headlines(visible, symbol, as_of):
             _keep(kept, item)
         contradicted = _contradictions(visible, symbol, as_of)
@@ -237,6 +240,25 @@ def _latest_filing(
         return None
     rows.sort(key=lambda item: str(item.get("observed_at")))
     return rows[-1]
+
+
+def _recent_filing_text(
+    evidence: Sequence[Mapping[str, object]], symbol: str, as_of: datetime
+) -> dict[str, object] | None:
+    """Keep one recent excerpt even when newer filing metadata displaces it."""
+    rows: list[tuple[datetime, str, dict[str, object]]] = []
+    for item in evidence:
+        observed = _time(item.get("observed_at"))
+        if (
+            item.get("symbol") != symbol
+            or item.get("kind") != "news"
+            or item.get("source_label") != "sec-filing-text"
+            or observed is None
+            or as_of - observed > timedelta(hours=NEWS_AGE_HOURS)
+        ):
+            continue
+        rows.append((observed, str(item.get("evidence_id")), dict(item)))
+    return max(rows, key=lambda row: (row[0], row[1]))[2] if rows else None
 
 
 def _headlines(
