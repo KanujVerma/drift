@@ -125,6 +125,11 @@ def _require_study_isolation(mandate: SimulationMandate, path: Path) -> None:
     from drift.historical.replay import assert_isolated
 
     resolved = path.resolve()
+    if resolved.name in {"sol.sqlite", "terra.sqlite"} and resolved.parent.name in {
+        "observation",
+        "readiness",
+    }:
+        raise ValueError("study book cannot use a pilot path")
     assert_isolated(resolved.parent)
     if resolved.is_relative_to(Path(__file__).resolve().parents[3]):
         raise ValueError("study book must be outside the source tree")

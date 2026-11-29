@@ -118,6 +118,37 @@ def test_study_marker_cannot_open_a_pilot_shaped_path(tmp_path):
     assert not path.exists()
 
 
+@pytest.mark.parametrize("name", ["sol.sqlite", "terra.sqlite"])
+def test_study_marker_refuses_standalone_readiness_path_before_writes(tmp_path, name):
+    directory = tmp_path / "readiness"
+    directory.mkdir()
+    path = directory / name
+    with pytest.raises(ValueError, match="pilot"):
+        PortfolioManager.open(path, _packet(), _study_mandate())
+    assert not path.exists()
+    assert not (tmp_path / ".pilot.lock").exists()
+
+
+@pytest.mark.parametrize("name", ["sol.sqlite", "terra.sqlite"])
+def test_recovered_study_in_standalone_readiness_refuses_before_lock(tmp_path, name):
+    import shutil
+
+    from drift.ledger.sqlite import SQLiteLedger
+
+    outside = tmp_path / "study.sqlite"
+    PortfolioManager.open(outside, _packet(), _study_mandate())
+    directory = tmp_path / "readiness"
+    directory.mkdir()
+    copied = directory / name
+    shutil.copy2(outside, copied)
+    before = SQLiteLedger.open_existing(copied).verified_events()[-1].event_hash
+    manager = PortfolioManager.recover(copied)
+    with pytest.raises(ValueError, match="pilot"):
+        manager.propose(_proposal(as_of=datetime(2026, 1, 5, 22, tzinfo=UTC)))
+    assert not (tmp_path / ".pilot.lock").exists()
+    assert SQLiteLedger.open_existing(copied).verified_events()[-1].event_hash == before
+
+
 def test_study_marker_with_pilot_mandate_fails_before_pilot_lock_creation(tmp_path):
     from drift.manager.models import PROSPECTIVE_READINESS
 
