@@ -15,6 +15,10 @@ from drift.information.workflow import Store
 
 def _reserved_books(tmp_path):
     a, b = _books(tmp_path)
+    a.parent.rename(tmp_path / "research")
+    b.parent.rename(tmp_path / "price")
+    a = tmp_path / "research" / "book.sqlite"
+    b = tmp_path / "price" / "book.sqlite"
     for index, path in enumerate((a, b)):
         with Store(tmp_path / f"research-{index}.sqlite") as store:
             prepare_review(store, path, BUY_ID, CUTOFF, "daily", symbol="ACME")
@@ -215,3 +219,57 @@ def test_shared_attempt_cannot_be_replaced_by_insert(tmp_path):
             "INSERT OR REPLACE INTO attempts VALUES (?, ?, ?, ?, ?)",
             (CUTOFF.date().isoformat(), "price", "fake", "fake", "fake"),
         )
+
+
+def test_reservation_recovers_from_process_exit_before_and_after_commit(tmp_path):
+    import subprocess
+    import sys
+
+    from drift.information.paired_budget import create_budget, reserve_pair_attempt
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    script = """
+import os, sys
+from datetime import datetime
+from pathlib import Path
+from drift.information import paired_budget
+original = paired_budget._book_identity
+calls = 0
+def interrupted(path):
+    global calls
+    calls += 1
+    result = original(path)
+    if calls == 3 and sys.argv[2] == "before":
+        os._exit(23)
+    return result
+paired_budget._book_identity = interrupted
+paired_budget.reserve_pair_attempt(
+    Path(sys.argv[1]), "price", datetime.fromisoformat(sys.argv[3])
+)
+os._exit(24)
+"""
+    before = subprocess.run(
+        [sys.executable, "-c", script, str(budget), "before", CUTOFF.isoformat()],
+        check=False,
+        timeout=15,
+    )
+    assert before.returncode == 23
+    after = subprocess.run(
+        [sys.executable, "-c", script, str(budget), "after", CUTOFF.isoformat()],
+        check=False,
+        timeout=15,
+    )
+    assert after.returncode == 24
+    with pytest.raises(ValueError, match="already"):
+        reserve_pair_attempt(budget, "price", CUTOFF)
+
+
+def test_shared_budget_rejects_a_second_authority_for_the_same_pair(tmp_path):
+    from drift.information.paired_budget import create_budget
+
+    a, b = _reserved_books(tmp_path)
+    create_budget(tmp_path / "budget.sqlite", research_book=a, price_book=b)
+    with pytest.raises(ValueError, match="authority location"):
+        create_budget(tmp_path / "another.sqlite", research_book=a, price_book=b)

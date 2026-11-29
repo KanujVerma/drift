@@ -109,3 +109,30 @@ def test_equivalent_timestamp_offsets_are_duplicate_prices(tmp_path):
     _, book = _books(tmp_path, extra=(first, second))
     with pytest.raises(ValueError, match="duplicate"):
         price_context(book, CUTOFF)
+
+
+def test_price_view_includes_own_book_and_structured_decisions_without_narrative(
+    tmp_path,
+):
+    from test_manager_cycle import _proposal
+
+    from drift.information.price_context import price_context
+    from drift.manager.service import PortfolioManager
+
+    _, book = _books(tmp_path)
+    secret = "SECRET_research_story"
+    manager = PortfolioManager.recover(book)
+    result = manager.propose(_proposal(thesis=secret, uncertainty=secret))
+    assert result["status"] == "rejected"
+    view = price_context(book, CUTOFF)
+    assert secret not in json.dumps(view)
+    assert view["book"]["cash"] == "10000"
+    assert view["book"]["holdings"] == []
+    assert view["decisions"] == [
+        {
+            "action": "buy",
+            "symbol": "ACME",
+            "as_of": _proposal().as_of.isoformat(),
+            "status": "rejected",
+        }
+    ]

@@ -1,10 +1,11 @@
 """Offline shared attempt authority for two study books, not a live adapter.
 
-The authority is local to this database: another separately created database
-creates a separate budget, and restoration on the same inode is not detected.
-A future live adapter must bind its frozen protocol to one authority, prevent bypass,
-revalidate both ledger heads before a request, and preserve the billing gate.
-An interrupted reservation is consumed even when no model request follows.
+The authority is local to one fixed study directory; restoration on the same
+inode is not detected. A future live adapter must bind its frozen protocol to
+that directory, prevent bypass, revalidate both ledger heads before a request,
+and preserve the billing gate.
+An interruption before commit can roll back. After commit, an attempt remains
+consumed even if no result reaches the caller; inspect the authority before retrying.
 """
 
 from __future__ import annotations
@@ -83,8 +84,8 @@ def _book_identity(path: Path) -> tuple[str, int, int, str]:
     if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
         raise ValueError("isolated study mandate required")
     info = path.stat()
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("study book must be a regular file")
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("study book must be a singly linked regular file")
     return str(path), info.st_dev, info.st_ino, events[0].event_hash
 
 
@@ -112,6 +113,13 @@ def create_budget(path: Path, *, research_book: Path, price_book: Path) -> None:
     price = _book_identity(price_book)
     if research[1:3] == price[1:3]:
         raise ValueError("distinct study books required")
+    root = path.parent.resolve()
+    if (
+        path.name != "budget.sqlite"
+        or Path(research[0]) != root / "research" / "book.sqlite"
+        or Path(price[0]) != root / "price" / "book.sqlite"
+    ):
+        raise ValueError("invalid study authority location or book layout")
     descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(descriptor)
     info = path.stat()
