@@ -191,11 +191,19 @@ def validate_first_price_review(events: tuple[AuditEvent, ...]) -> dict[str, str
     if len(events) < 2 or events[-1].event_type != INFORMATION_REVIEW:
         raise ValueError("first price-only review required")
     review = events[-1]
-    prior = events[:-1]
-    cutoff = review.timestamp
+    return _validate_first_price_payload(
+        events[:-1], review.timestamp, thaw(review.payload)
+    )
+
+
+def _validate_first_price_payload(
+    prior: tuple[AuditEvent, ...], cutoff: datetime, payload: dict[str, Json]
+) -> dict[str, str]:
+    """Validate an unsaved or retained first review against its ledger prefix."""
     if any(
         event.event_type not in (OPENED, INGEST, MARK, INFORMATION_COST_CONFIG)
         or event.timestamp > cutoff
+        or (event.event_type == MARK and thaw(event.payload).get("fill") is not None)
         for event in prior
     ):
         raise ValueError("first price-only review has unverified prior activity")
@@ -205,7 +213,6 @@ def validate_first_price_review(events: tuple[AuditEvent, ...]) -> dict[str, str
         or prior[0].timestamp != packet.sessions[0].opened_at
     ):
         raise ValueError("first price-only review has invalid opening state")
-    payload = thaw(review.payload)
     context = payload.get("context")
     if (
         payload.get("arm") != "price"
@@ -269,6 +276,7 @@ def prepare_price_review(
         raise ValueError("review precedes recorded book state")
     if any(
         event.event_type not in (OPENED, INGEST, MARK, INFORMATION_COST_CONFIG)
+        or (event.event_type == MARK and thaw(event.payload).get("fill") is not None)
         for event in events
     ):
         raise ValueError("first price-only review requires an unused study book")
@@ -290,6 +298,7 @@ def prepare_price_review(
         "citation_map": citation_map,
         "limitations": ["Offline first review; no model or source authentication."],
     }
+    _validate_first_price_payload(events, cutoff, cast(dict[str, Json], payload))
     event = append_manager_event(
         ledger,
         book_id=book_id,

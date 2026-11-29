@@ -13,7 +13,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -36,6 +37,11 @@ _TABLES = {
         "review_hash TEXT NOT NULL, attempt_hash TEXT NOT NULL, "
         "context_hash TEXT NOT NULL, PRIMARY KEY (day, arm))"
     ),
+    "dispatches": (
+        "CREATE TABLE dispatches (day TEXT NOT NULL, arm TEXT NOT NULL, "
+        "review_hash TEXT NOT NULL, attempt_hash TEXT NOT NULL, "
+        "context_hash TEXT NOT NULL, PRIMARY KEY (day, arm))"
+    ),
     "authority": (
         "CREATE TABLE authority (path TEXT NOT NULL, device INTEGER NOT NULL, "
         "inode INTEGER NOT NULL)"
@@ -52,6 +58,7 @@ _TRIGGERS = {
         "books": ("INSERT", "UPDATE", "DELETE"),
         "authority": ("INSERT", "UPDATE", "DELETE"),
         "attempts": ("UPDATE", "DELETE"),
+        "dispatches": ("UPDATE", "DELETE"),
     }.items()
     for operation in operations
 }
@@ -59,6 +66,12 @@ _TRIGGERS["attempts_no_replace"] = (
     "attempts",
     "CREATE TRIGGER attempts_no_replace BEFORE INSERT ON attempts "
     "WHEN EXISTS (SELECT 1 FROM attempts WHERE day = NEW.day AND arm = NEW.arm) "
+    "BEGIN SELECT RAISE(ABORT, 'budget is append-only'); END",
+)
+_TRIGGERS["dispatches_no_replace"] = (
+    "dispatches",
+    "CREATE TRIGGER dispatches_no_replace BEFORE INSERT ON dispatches "
+    "WHEN EXISTS (SELECT 1 FROM dispatches WHERE day = NEW.day AND arm = NEW.arm) "
     "BEGIN SELECT RAISE(ABORT, 'budget is append-only'); END",
 )
 
@@ -220,3 +233,151 @@ def reserve_pair_attempt(path: Path, arm: Arm, cutoff: datetime) -> dict[str, st
         "attempt_hash": attempt.event_hash,
         "context_sha256": context_hash,
     }
+
+
+def _paired_state(
+    db: sqlite3.Connection,
+    path: Path,
+    rows: list[tuple[object, ...]],
+    books: dict[str, tuple[object, ...]],
+    cutoff: datetime,
+) -> dict[str, dict[str, object]]:
+    """Validate both book heads and review contexts while SQLite locks are held."""
+    from drift.information.price_context import validate_first_price_review
+    from drift.information.study_matching import compare_price_inputs
+
+    _verify_budget_schema(db)
+    info = path.stat()
+    if db.execute("SELECT path, device, inode FROM authority").fetchall() != [
+        (str(path.resolve()), info.st_dev, info.st_ino)
+    ]:
+        raise ValueError("budget authority changed")
+    if (
+        db.execute(
+            "SELECT arm, path, device, inode, opening FROM books ORDER BY arm"
+        ).fetchall()
+        != rows
+    ):
+        raise ValueError("registered study books changed")
+    day = cutoff.date().isoformat()
+    attempts = db.execute(
+        "SELECT arm, review_hash, attempt_hash, context_hash "
+        "FROM attempts WHERE day = ?",
+        (day,),
+    ).fetchall()
+    reserved = {row[0]: tuple(row[1:]) for row in attempts}
+    if len(attempts) != 2 or set(reserved) != {"price", "research"}:
+        raise ValueError("both study arms require shared attempts")
+    reviews: dict[str, dict[str, object]] = {}
+    for name in ("price", "research"):
+        identity = books[name]
+        book_path = Path(str(identity[0]))
+        if _book_identity(book_path) != identity:
+            raise ValueError("registered study book changed")
+        ledger, _ = _book(book_path)
+        events = ledger.verified_events()
+        if events[-1].event_hash != reserved[name][1]:
+            raise ValueError("study ledger head changed after reservation")
+        packet, mandate, *_ = replay(events)
+        if day not in _study_attempt_days(events, packet, mandate, book_path):
+            raise ValueError("invalid study attempt")
+        review, attempt = events[-2:]
+        payload = thaw(review.payload)
+        context = payload.get("context")
+        if (
+            review.timestamp != cutoff
+            or review.event_hash != reserved[name][0]
+            or attempt.event_hash != reserved[name][1]
+            or payload.get("context_sha256") != reserved[name][2]
+            or not isinstance(context, dict)
+        ):
+            raise ValueError("reserved study review changed")
+        if name == "price":
+            validate_first_price_review(events[:-1])
+        elif payload.get("arm") == "price" or not isinstance(
+            context.get("research_information"), dict
+        ):
+            raise ValueError("research review required for research arm")
+        reviews[name] = {
+            "context": context,
+            "review_hash": review.event_hash,
+            "attempt_hash": attempt.event_hash,
+            "context_sha256": reserved[name][2],
+        }
+    match = compare_price_inputs(
+        Path(str(books["research"][0])), Path(str(books["price"][0])), cutoff
+    )
+    if match.get("status") != "matched_provisional":
+        raise ValueError("paired price inputs are not provisionally matched")
+    return reviews
+
+
+@contextmanager
+def paired_request_snapshot(
+    path: Path, arm: Arm, cutoff: datetime
+) -> Iterator[dict[str, object]]:
+    """Consume one offline dispatch and hold both books during snapshot use.
+
+    No model is called. A dispatch is spent before the context is yielded, even
+    if a later check or caller fails. This is not evidence of source rights,
+    origin, actual time, or a later model request using this snapshot.
+    """
+    if arm not in ("research", "price"):
+        raise ValueError("invalid study arm")
+    if cutoff.tzinfo is None or cutoff.utcoffset() is None:
+        raise ValueError("timezone-aware study cutoff required")
+    cutoff = cutoff.astimezone(UTC)
+    with closing(_open_budget(path)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        _verify_budget_schema(db)
+        rows = db.execute(
+            "SELECT arm, path, device, inode, opening FROM books ORDER BY arm"
+        ).fetchall()
+        books = {row[0]: tuple(row[1:]) for row in rows}
+        if len(rows) != 2 or set(books) != {"price", "research"}:
+            raise ValueError("invalid paired study books")
+        root = path.parent.resolve()
+        for name in ("price", "research"):
+            identity = books[name]
+            book_path = Path(identity[0])
+            if (
+                book_path != root / name / "book.sqlite"
+                or _book_identity(book_path) != identity
+            ):
+                raise ValueError("registered study book changed")
+            db.execute(
+                f"ATTACH DATABASE ? AS {name}_book",
+                (book_path.as_uri() + "?mode=rw",),
+            )
+        db.execute("BEGIN IMMEDIATE")
+        reviews = _paired_state(db, path, rows, books, cutoff)
+        selected = reviews[arm]
+        try:
+            db.execute(
+                "INSERT INTO dispatches VALUES (?, ?, ?, ?, ?)",
+                (
+                    cutoff.date().isoformat(),
+                    arm,
+                    selected["review_hash"],
+                    selected["attempt_hash"],
+                    selected["context_sha256"],
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError("study arm already dispatched for this session") from None
+        db.commit()
+        db.execute("BEGIN IMMEDIATE")
+        reviews = _paired_state(db, path, rows, books, cutoff)
+        selected = reviews[arm]
+        dispatch = db.execute(
+            "SELECT review_hash, attempt_hash, context_hash FROM dispatches "
+            "WHERE day = ? AND arm = ?",
+            (cutoff.date().isoformat(), arm),
+        ).fetchone()
+        if dispatch != (
+            selected["review_hash"],
+            selected["attempt_hash"],
+            selected["context_sha256"],
+        ):
+            raise ValueError("study dispatch changed")
+        yield {"arm": arm, **selected}

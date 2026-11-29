@@ -64,7 +64,11 @@ def test_distinct_offline_reviews_share_a_reservation_authority(tmp_path):
     from test_information_decision import _feed
 
     from drift.information.decision import prepare_review
-    from drift.information.paired_budget import create_budget, reserve_pair_attempt
+    from drift.information.paired_budget import (
+        create_budget,
+        paired_request_snapshot,
+        reserve_pair_attempt,
+    )
     from drift.information.price_context import prepare_price_review
     from drift.information.study_model import submit_reserved_scripted_proposal
     from drift.information.workflow import Store
@@ -98,6 +102,10 @@ def test_distinct_offline_reviews_share_a_reservation_authority(tmp_path):
     )
     with pytest.raises(ValueError, match="already"):
         reserve_pair_attempt(budget, "price", CUTOFF)
+    with paired_request_snapshot(budget, "price", CUTOFF) as snapshot:
+        assert "SECRET_RESEARCH_TEXT" not in json.dumps(snapshot["context"])
+    with paired_request_snapshot(budget, "research", CUTOFF) as snapshot:
+        assert "SECRET_RESEARCH_TEXT" in json.dumps(snapshot["context"])
     for book in (research, price):
         proposal = _proposal(
             as_of=CUTOFF, action="hold", quantity=0, evidence_ids=(), exit_conditions=()
@@ -300,3 +308,68 @@ def test_cited_price_decision_reaches_provisional_execution(tmp_path):
     )
     assert fill["status"] == "filled_provisional"
     assert fill["total_fee"] == "1.999"
+
+
+def test_first_price_review_refuses_fill_hidden_in_mark(tmp_path):
+    from datetime import timedelta
+
+    from test_manager_cycle import ACME, OPEN
+
+    from drift.information.price_context import prepare_price_review
+    from drift.manager.book import (
+        MARK,
+        append_manager_event,
+        apply_fill_json,
+        replay,
+        take_snapshot,
+    )
+
+    _, book = _books(tmp_path)
+    ledger = SQLiteLedger(book, create_schema=False)
+    events = ledger.verified_events()
+    packet, _, _, _, book_id, kernel = replay(events)
+    fill = {
+        "fill_price": "100",
+        "quantity": 10,
+        "security_id": str(ACME),
+        "side": "buy",
+        "transaction_costs": "1",
+    }
+    apply_fill_json(kernel, fill)
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=MARK,
+        dedup_key="malformed-mark-fill",
+        timestamp=OPEN + timedelta(seconds=2),
+        payload={
+            "advances": [],
+            "fill": fill,
+            "mark": None,
+            "snapshot": take_snapshot(kernel, packet),
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    before = ledger.verified_events()[-1].event_hash
+    with pytest.raises(ValueError, match="first price-only"):
+        prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_first_review_can_start_on_a_later_declared_session(tmp_path):
+    from datetime import UTC, date, datetime
+
+    from test_information_postclose import _study_mandate
+    from test_manager_cycle import _packet, _session
+
+    from drift.information.price_context import prepare_price_review
+
+    packet = _packet()
+    packet = packet.model_copy(
+        update={"sessions": packet.sessions + (_session(date(2026, 1, 7)),)}
+    )
+    book = tmp_path / "book.sqlite"
+    PortfolioManager.open(book, packet, _study_mandate())
+    later_cutoff = datetime(2026, 1, 6, 22, tzinfo=UTC)
+    review = prepare_price_review(book, BUY_ID, later_cutoff, symbol="ACME")
+    assert review["context"]["as_of"] == later_cutoff.isoformat()

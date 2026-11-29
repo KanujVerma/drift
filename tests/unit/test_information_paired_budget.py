@@ -277,3 +277,196 @@ def test_shared_budget_rejects_a_second_authority_for_the_same_pair(tmp_path):
     create_budget(tmp_path / "budget.sqlite", research_book=a, price_book=b)
     with pytest.raises(ValueError, match="authority location"):
         create_budget(tmp_path / "another.sqlite", research_book=a, price_book=b)
+
+
+def test_paired_snapshot_requires_both_attempts_and_hides_research(tmp_path):
+    import json
+
+    from drift.information.paired_budget import (
+        create_budget,
+        paired_request_snapshot,
+        reserve_pair_attempt,
+    )
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    reserve_pair_attempt(budget, "price", CUTOFF)
+    with pytest.raises(ValueError, match="both.*attempt"):
+        with paired_request_snapshot(budget, "price", CUTOFF):
+            pass
+    reserve_pair_attempt(budget, "research", CUTOFF)
+    with paired_request_snapshot(budget, "price", CUTOFF) as snapshot:
+        assert snapshot["arm"] == "price"
+        assert "Filing excerpt" not in json.dumps(snapshot["context"])
+        assert "research_information" not in snapshot["context"]
+        assert snapshot["review_hash"]
+    with paired_request_snapshot(budget, "research", CUTOFF) as snapshot:
+        assert "research_information" in snapshot["context"]
+
+
+def test_paired_snapshot_holds_both_books_until_release(tmp_path):
+    import threading
+
+    from drift.information.paired_budget import (
+        create_budget,
+        paired_request_snapshot,
+        reserve_pair_attempt,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import REFLECTION, append_manager_event
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    for arm in ("research", "price"):
+        reserve_pair_attempt(budget, arm, CUTOFF)
+    completed = threading.Event()
+    errors = []
+
+    def write_other_book():
+        try:
+            ledger = SQLiteLedger(a, create_schema=False)
+            events = ledger.verified_events()
+            append_manager_event(
+                ledger,
+                book_id=events[0].entity_id,
+                event_type=REFLECTION,
+                dedup_key="other-arm-concurrent-test",
+                timestamp=CUTOFF + timedelta(seconds=2),
+                payload={},
+                expected_previous_hash=events[-1].event_hash,
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    writer = None
+    try:
+        with paired_request_snapshot(budget, "price", CUTOFF):
+            writer = threading.Thread(target=write_other_book)
+            writer.start()
+            assert not completed.wait(0.3)
+    finally:
+        if writer is not None:
+            writer.join(timeout=10)
+    assert completed.is_set()
+    assert not errors
+    with pytest.raises(ValueError, match="head.*changed"):
+        with paired_request_snapshot(budget, "research", CUTOFF):
+            pass
+
+
+def test_paired_snapshot_cannot_dispatch_same_arm_twice(tmp_path):
+    from drift.information.paired_budget import (
+        create_budget,
+        paired_request_snapshot,
+        reserve_pair_attempt,
+    )
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    for arm in ("research", "price"):
+        reserve_pair_attempt(budget, arm, CUTOFF)
+    with paired_request_snapshot(budget, "price", CUTOFF):
+        pass
+    with pytest.raises(ValueError, match="already dispatched"):
+        with paired_request_snapshot(budget, "price", CUTOFF):
+            pass
+
+
+def test_paired_dispatch_stays_spent_after_process_exit(tmp_path):
+    import subprocess
+    import sys
+
+    from drift.information.paired_budget import (
+        create_budget,
+        paired_request_snapshot,
+        reserve_pair_attempt,
+    )
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    for arm in ("research", "price"):
+        reserve_pair_attempt(budget, arm, CUTOFF)
+    script = """
+import os, sys
+from datetime import datetime
+from pathlib import Path
+from drift.information.paired_budget import paired_request_snapshot
+with paired_request_snapshot(
+    Path(sys.argv[1]), "price", datetime.fromisoformat(sys.argv[2])
+):
+    os._exit(33)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(budget), CUTOFF.isoformat()],
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 33
+    with pytest.raises(ValueError, match="already dispatched"):
+        with paired_request_snapshot(budget, "price", CUTOFF):
+            pass
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DELETE FROM dispatches",
+        "UPDATE dispatches SET arm = 'research'",
+        "INSERT OR REPLACE INTO dispatches SELECT * FROM dispatches",
+    ],
+)
+def test_paired_dispatch_cannot_be_removed_or_replaced(tmp_path, sql):
+    import sqlite3
+
+    from drift.information.paired_budget import (
+        create_budget,
+        paired_request_snapshot,
+        reserve_pair_attempt,
+    )
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    for arm in ("research", "price"):
+        reserve_pair_attempt(budget, arm, CUTOFF)
+    with paired_request_snapshot(budget, "price", CUTOFF):
+        pass
+    with sqlite3.connect(budget) as db, pytest.raises(sqlite3.IntegrityError):
+        db.execute(sql)
+    with pytest.raises(ValueError, match="already dispatched"):
+        with paired_request_snapshot(budget, "price", CUTOFF):
+            pass
+
+
+def test_failed_post_commit_recheck_keeps_dispatch_spent(tmp_path, monkeypatch):
+    from drift.information import paired_budget
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    paired_budget.create_budget(budget, research_book=a, price_book=b)
+    for arm in ("research", "price"):
+        paired_budget.reserve_pair_attempt(budget, arm, CUTOFF)
+    original = paired_budget._paired_state
+    calls = 0
+
+    def fail_on_recheck(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ValueError("synthetic post-commit failure")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(paired_budget, "_paired_state", fail_on_recheck)
+        with pytest.raises(ValueError, match="post-commit"):
+            with paired_budget.paired_request_snapshot(budget, "price", CUTOFF):
+                pass
+    with pytest.raises(ValueError, match="already dispatched"):
+        with paired_budget.paired_request_snapshot(budget, "price", CUTOFF):
+            pass
