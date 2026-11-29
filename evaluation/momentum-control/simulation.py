@@ -241,6 +241,7 @@ def simulate(
                 day not in raw.get(symbol, {}) for symbol in needed
             ):
                 warnings.add(f"missing required open on {day}; rebalance skipped")
+                indeterminate = True
             else:
                 equity_at_open = cash + receivable + held_value
                 desired = {

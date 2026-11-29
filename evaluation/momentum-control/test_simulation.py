@@ -155,6 +155,46 @@ def test_insufficient_ranking_marks_held_book_indeterminate() -> None:
     assert any("2022-01-31" in warning for warning in result["warnings"])
 
 
+def test_basket_with_missing_initial_open_is_indeterminate() -> None:
+    bars = {
+        symbol: {"2023-01-03": ("100", "100")} for symbol in ("SPY", "AAPL", "MSFT")
+    }
+    result = simulate(bars, bars, [], 2023, "basket", 0)
+    assert result["fills"] == 0
+    assert (
+        "missing required open on 2023-01-03; rebalance skipped" in result["warnings"]
+    )
+    assert result["indeterminate"]
+
+
+@pytest.mark.parametrize("missing_day", ["2023-01-03", "2023-02-01"])
+def test_momentum_with_missing_initial_or_held_open_is_indeterminate(
+    missing_day: str,
+) -> None:
+    cohort = ("AAPL", "CAT", "JPM", "MSFT", "SPY")
+    rows = {
+        "2021-12-30": ("10", "10"),
+        "2022-01-31": ("10", "10"),
+        "2022-11-30": ("12", "12"),
+        "2022-12-30": ("13", "13"),
+        "2023-01-03": ("13", "13"),
+        "2023-01-31": ("13", "13"),
+        "2023-02-01": ("13", "13"),
+    }
+    adjusted = {symbol: dict(rows) for symbol in cohort}
+    bars = {symbol: dict(rows) for symbol in cohort}
+    del bars["AAPL"][missing_day]
+    result = simulate(bars, adjusted, [], 2023, "momentum", 0, cohort)
+    if missing_day == "2023-02-01":
+        assert result["shares"]["AAPL"] > 0
+    assert all(fill["day"] != missing_day for fill in result["transactions"])
+    assert (
+        f"missing required open on {missing_day}; rebalance skipped"
+        in result["warnings"]
+    )
+    assert result["indeterminate"]
+
+
 @pytest.mark.parametrize("kind", ["stock_mergers", "cash_mergers"])
 def test_identified_acquirer_merger_for_cohort_is_reported(
     tmp_path: Path, kind: str
