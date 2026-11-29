@@ -19,6 +19,8 @@ from zoneinfo import ZoneInfo
 from drift.domain.evaluator_portfolio import decimal_context
 from drift.historical.select import Window
 from drift.historical.sources import (
+    NEXT_SESSION_NOTE,
+    SEC_METADATA_NOTE,
     PriceBar,
     TextInput,
     has_excerpt_receipt,
@@ -766,14 +768,15 @@ def _text_item(item: TextInput, available: datetime | None = None) -> EvidenceIt
         item.available_at or item.observed_at,
         available or item.observed_at,
     )
-    limitations = item.limitations
+    limitations = (
+        (SEC_METADATA_NOTE,)
+        if item.source_label == "sec-submissions"
+        else item.limitations
+    )
     if when != item.observed_at and (
         item.available_at is None or when != item.available_at
     ):
-        limitations = limitations + (
-            "available at the next session open; "
-            "the source time is after that day's decision",
-        )
+        limitations = limitations + (NEXT_SESSION_NOTE,)
     return EvidenceItem.model_validate(
         {
             "evidence_id": item.evidence_id,

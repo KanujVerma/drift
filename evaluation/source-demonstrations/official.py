@@ -36,7 +36,7 @@ def main() -> None:
         observed_at=datetime(2024, 4, 25, 10, 31, 31, tzinfo=UTC),
         summary="8-K accession 0000018230-24-000016 report 2024-04-25.",
         source_label="sec-submissions",
-        limitations=("acceptance is not proof of historical exhibit availability",),
+        limitations=(),
         document_name="ex991toformcat1q2024earnin.htm",
     )
     start = monotonic()

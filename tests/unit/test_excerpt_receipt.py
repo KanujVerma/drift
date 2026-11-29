@@ -21,6 +21,7 @@ from drift.historical.replay import (
 from drift.historical.select import Window
 from drift.historical.sources import TextInput, received_filing_excerpt
 from drift.manager.evidence_validity import CitationRow, citation_refusal
+from drift.research.book import _text_row
 from drift.research.collect import collect_excerpts
 from drift.research.compact import compact_evidence
 
@@ -37,7 +38,7 @@ def test_collected_excerpt_requires_its_own_receipt_before_compaction(
         observed_at=observed,
         summary="8-K accession 0000018230-24-000016 report 2024-04-25.",
         source_label="sec-submissions",
-        limitations=("fixture",),
+        limitations=(),
         document_name="cat.htm",
     )
     monkeypatch.setattr(
@@ -282,6 +283,64 @@ def test_metadata_cannot_smuggle_excerpt_through_limitations() -> None:
         as_of=stamp + timedelta(hours=1),
         require_filing_receipt=True,
     )
+
+
+def test_unmarked_metadata_narrative_cannot_reach_historical_prompt(
+    tmp_path: Path,
+) -> None:
+    stamp = datetime(2024, 4, 25, 10, tzinfo=UTC)
+    narrative = "Quarterly revenue was $15.8bn"
+    filing = TextInput(
+        evidence_id="sec:filing:abc",
+        symbol="AAPL",
+        kind="news",
+        observed_at=stamp,
+        summary="8-K accession abc report 2024-04-25.",
+        source_label="sec-submissions",
+        limitations=(narrative,),
+    )
+    rows, gaps = collect_excerpts(tmp_path, (filing,), frozenset({"AAPL"}))
+    assert not rows and gaps
+    with pytest.raises(ValueError, match="receipt|metadata"):
+        _text_item(filing)
+    with pytest.raises(ValueError, match="receipt|metadata"):
+        _text_row(filing, stamp)
+    with pytest.raises(ValueError, match="receipt|metadata"):
+        received_filing_excerpt(filing, "Receipted text", stamp)
+    with pytest.raises(ValueError, match="receipt|metadata"):
+        _text_item(replace(filing, limitations=("withdrawn",)))
+    clean = replace(filing, limitations=())
+    metadata = _text_item(clean).model_dump(mode="json")
+    text = received_filing_excerpt(clean, "Receipted text", stamp)
+    good_text = _text_item(text).model_dump(mode="json")
+    bad_text = dict(good_text)
+    bad_text["limitations"] = [*good_text["limitations"], narrative]
+    forged = dict(metadata)
+    forged["limitations"] = [narrative]
+    window = Window(
+        regime="fixture",
+        warmup_day=date(2024, 4, 24),
+        decision_days=(date(2024, 4, 25),),
+        settlement_day=date(2024, 4, 26),
+        threshold_index=0,
+        total_return=Decimal(0),
+        max_drawdown=Decimal(0),
+        max_runup=Decimal(0),
+    )
+    _write_prompt(
+        tmp_path,
+        window,
+        "nomemory",
+        "sol",
+        date(2024, 4, 25),
+        {"evidence": [metadata, good_text, forged, bad_text]},
+    )
+    context = (tmp_path / "context.json").read_text(encoding="utf-8")
+    prompt = (tmp_path / "prompt.txt").read_text(encoding="utf-8")
+    assert narrative not in context and narrative not in prompt
+    assert "sec:filing:abc" in prompt
+    assert "Receipted text" in prompt
+    assert json.loads(context)["unsafe_evidence_omitted"] == 2
 
 
 def test_historical_prompt_filters_forged_and_legacy_text_but_keeps_receipted(

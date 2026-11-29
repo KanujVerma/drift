@@ -34,6 +34,20 @@ _SEC_METADATA = re.compile(
 )
 _EXCERPT_MARKER = re.compile(r"\bexcerpt(?:\s+from\s+[^:]{1,80})?\s*:", re.I)
 _RECEIPT = re.compile(r"^excerpt received (\S+); sha256 ([0-9a-f]{64})$")
+SEC_INPUT_METADATA_NOTE = (
+    "SEC submissions row; not the full filing text; not origin authentication"
+)
+SEC_METADATA_NOTE = (
+    "SEC metadata only; origin and historical availability are not authenticated; "
+    "original free-text limitations omitted and further caveats may exist"
+)
+SEC_EXCERPT_NOTE = (
+    "excerpt is not the full filing; receipt does not authenticate origin "
+    "or earlier availability"
+)
+NEXT_SESSION_NOTE = (
+    "available at the next session open; the source time is after that day's decision"
+)
 
 
 @dataclass(frozen=True)
@@ -121,7 +135,16 @@ def has_excerpt_receipt(item: TextInput) -> bool:
         ):
             return False
     if item.source_label in {"sec-submissions", "sec-filing-text"} and any(
-        _EXCERPT_MARKER.search(value) for value in item.limitations
+        not isinstance(value, str) or _EXCERPT_MARKER.search(value)
+        for value in item.limitations
+    ):
+        return False
+    if item.source_label == "sec-submissions" and item.limitations not in (
+        (),
+        (SEC_INPUT_METADATA_NOTE,),
+        ("SEC submissions row",),
+        (SEC_METADATA_NOTE,),
+        (SEC_METADATA_NOTE, NEXT_SESSION_NOTE),
     ):
         return False
     if item.source_label.startswith("sec-") and item.kind != "news":
@@ -144,6 +167,14 @@ def has_excerpt_receipt(item: TextInput) -> bool:
     if not safe_filing_identity("sec-submissions", parent, prefix):
         return False
     if item.evidence_id not in {parent, f"sec:excerpt:{item.symbol}:{parent}"}:
+        return False
+    expected = (
+        SEC_METADATA_NOTE,
+        SEC_EXCERPT_NOTE,
+        f"excerpt received {item.excerpt_received_at.isoformat()}; "
+        f"sha256 {item.excerpt_sha256}",
+    )
+    if item.limitations != expected:
         return False
     return bool(separator and excerpt and item.excerpt_sha256) and (
         hashlib.sha256(excerpt.encode()).hexdigest() == item.excerpt_sha256
@@ -168,6 +199,11 @@ def safe_filing_row(item: Mapping[str, object], *, require_receipt: bool) -> boo
             for value in limitations
         ):
             return False
+        if source == "sec-submissions" and tuple(limitations) not in {
+            (SEC_METADATA_NOTE,),
+            (SEC_METADATA_NOTE, NEXT_SESSION_NOTE),
+        }:
+            return False
     if source in {"sec-submissions", "sec-filing-text"}:
         try:
             observed = datetime.fromisoformat(str(item.get("observed_at")))
@@ -187,6 +223,9 @@ def safe_filing_row(item: Mapping[str, object], *, require_receipt: bool) -> boo
         if isinstance(value, str) and (match := _RECEIPT.fullmatch(value)) is not None
     ]
     if len(matches) != 1:
+        return False
+    expected = (SEC_METADATA_NOTE, SEC_EXCERPT_NOTE, matches[0].group(0))
+    if tuple(limitations) not in {expected, (*expected, NEXT_SESSION_NOTE)}:
         return False
     try:
         received = datetime.fromisoformat(matches[0].group(1))
@@ -212,7 +251,7 @@ def safe_filing_row(item: Mapping[str, object], *, require_receipt: bool) -> boo
             available_at=available,
             summary=summary,
             source_label=source,
-            limitations=(),
+            limitations=expected,
             excerpt_received_at=received,
             excerpt_sha256=matches[0].group(2),
         )
@@ -238,9 +277,9 @@ def received_filing_excerpt(
         available_at=max(
             item.observed_at, item.available_at or item.observed_at, received
         ),
-        limitations=item.limitations
-        + (
-            "excerpt is not the full filing; receipt is not proof of origin",
+        limitations=(
+            SEC_METADATA_NOTE,
+            SEC_EXCERPT_NOTE,
             f"excerpt received {received.isoformat()}; sha256 {digest}",
         ),
     )
@@ -514,10 +553,7 @@ def parse_submission_filings(symbol: str, payload: object) -> tuple[TextInput, .
                 observed_at=observed,
                 summary=f"{form} accession {accession}{report_text}.",
                 source_label="sec-submissions",
-                limitations=(
-                    "SEC submissions row; not the full filing text; "
-                    "not origin authentication",
-                ),
+                limitations=(SEC_INPUT_METADATA_NOTE,),
                 document_name=document,
                 report_date=report,
             )

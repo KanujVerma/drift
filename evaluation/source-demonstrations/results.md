@@ -39,6 +39,12 @@ No paid subscription was created; any existing service billing is unknown.
 
 Historical replay prompts and isolated research views now reject malformed
 SEC metadata and require a receipt and matching text digest for filing text.
+Metadata carrying unrecognized free-text limitations is rejected with a gap;
+serialized historical metadata and filing-text limitations must match a small
+set of fixed, conservative notices and the bound receipt. This prevents
+unreceipted narrative, including text without an excerpt marker, from being
+passed through that field. Historical legacy rows with other limitation text
+are omitted rather than silently stripped of their caveats.
 The receipt is a local record, not authenticated historical provenance. The
 general-purpose compact and brief helpers keep a compatibility mode for the
 prospective workflow, which was not changed or deployed in this work. A

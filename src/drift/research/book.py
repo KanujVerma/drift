@@ -22,7 +22,12 @@ from drift.historical.replay import (
     render_decision_prompt,
     research_brief,
 )
-from drift.historical.sources import PriceBar, TextInput, has_excerpt_receipt
+from drift.historical.sources import (
+    SEC_METADATA_NOTE,
+    PriceBar,
+    TextInput,
+    has_excerpt_receipt,
+)
 from drift.manager.models import (
     REQUIRED_CONTEXT_LIMITATIONS,
     REQUIRED_PACKET_LIMITATIONS,
@@ -633,11 +638,18 @@ def _bar_row(bar: PriceBar, price_limitation: str) -> dict[str, object]:
 
 
 def _text_row(text: TextInput, available: datetime) -> dict[str, object]:
+    if not has_excerpt_receipt(text):
+        raise ValueError("filing evidence lacks valid receipt or metadata")
+    limitations = (
+        (SEC_METADATA_NOTE,)
+        if text.source_label == "sec-submissions"
+        else text.limitations
+    )
     return {
         "available_at": available.isoformat(),
         "evidence_id": text.evidence_id,
         "kind": text.kind,
-        "limitations": list(text.limitations),
+        "limitations": list(limitations),
         "observed_at": text.observed_at.isoformat(),
         "price": None,
         "price_role": None,
