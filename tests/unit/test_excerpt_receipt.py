@@ -146,6 +146,43 @@ def test_receipt_cannot_override_a_later_source_availability_time() -> None:
         assert bool(compact) is visible
 
 
+def test_conflicting_acceptance_times_for_same_accession_remain_ambiguous() -> None:
+    observed = datetime(2024, 4, 25, 10, tzinfo=UTC)
+    first = CitationRow(
+        evidence_id="sec:filing:one",
+        kind="news",
+        symbol="CAT",
+        source_label="sec-submissions",
+        summary="10-Q accession one report 2024-03-31.",
+        limitations=(),
+        observed_at=observed,
+        available_at=observed,
+    )
+    disputed = replace(
+        first,
+        evidence_id="sec:filing:conflict",
+        observed_at=observed + timedelta(hours=1),
+        available_at=observed + timedelta(hours=1),
+    )
+    amendment = replace(
+        first,
+        evidence_id="sec:filing:amended",
+        summary="10-Q/A accession amended report 2024-03-31.",
+        observed_at=observed + timedelta(days=1),
+        available_at=observed + timedelta(days=1),
+    )
+    assert (
+        citation_refusal(
+            first,
+            amendment.observed_at,
+            (first, disputed, amendment),
+            policy="research",
+            max_age_hours=336,
+        )
+        is None
+    )
+
+
 def test_excerpt_content_tampering_invalidates_the_receipt() -> None:
     stamp = datetime(2024, 4, 25, 10, tzinfo=UTC)
     filing = TextInput(

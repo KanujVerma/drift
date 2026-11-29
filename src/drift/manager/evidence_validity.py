@@ -216,16 +216,16 @@ def _amended_filing(
             and candidate.observed_at <= as_of
             and candidate.available_at <= as_of
         ]
-        accessions = {
-            match.group("accession")
+        sources = {
+            (match.group("accession"), candidate.observed_at)
             for candidate in targets
             if (match := _FILING.match(candidate.summary)) is not None
         }
         own = _FILING.match(row.summary)
         if (
-            len(accessions) == 1
+            len(sources) == 1
             and own is not None
-            and own.group("accession") in accessions
+            and (own.group("accession"), row.observed_at) in sources
         ):
             return True
     return False
