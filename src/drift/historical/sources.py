@@ -99,6 +99,20 @@ class TextInput:
     excerpt_sha256: str | None = None
 
 
+def news_cutoff_gap(rows: tuple[TextInput, ...], cutoff: datetime) -> str | None:
+    """Flag headlines whose historical availability cannot be established."""
+    if any(
+        item.observed_at <= cutoff
+        and (item.available_at is None or item.available_at > cutoff)
+        for item in rows
+    ):
+        return (
+            "News coverage at the decision cutoff is unverified; "
+            "some headlines lack timely receipts."
+        )
+    return None
+
+
 def safe_filing_identity(source: object, identity: object, summary: object) -> bool:
     """Do not accept narrative under metadata or a relabelled SEC identity."""
     if not all(isinstance(value, str) for value in (source, identity, summary)):
