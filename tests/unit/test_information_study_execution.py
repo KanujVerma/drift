@@ -1250,3 +1250,139 @@ def test_malformed_settlement_metadata_is_reported_as_unknown(tmp_path):
     assert view["settlement_metadata_status"] == "invalid"
     assert view["settlement_limitations"] == ["Synthetic limitation."]
     assert ledger.verified_events()[-1].event_hash == settlement.event_hash
+
+
+@pytest.mark.parametrize("status", ["rejected", "expired"])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "reasons",
+        "limitations",
+        "both",
+        "empty_reasons",
+        "empty_limitations",
+        "blank_reasons",
+        "blank_limitations",
+        "malformed_and_missing",
+    ],
+)
+def test_missing_study_settlement_qualifications_are_unknown_in_later_review(
+    tmp_path, status, missing
+):
+    from drift.manager.book import FILL, append_manager_event, replay, thaw
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    path, _, _ = _setup(tmp_path, next_close=True)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    settled_at = (
+        RECORDED if status == "rejected" else datetime(2026, 1, 6, 21, 0, 1, tzinfo=UTC)
+    )
+    payload = {
+        "proposal_id": str(BUY_ID),
+        "status": status,
+        "fill": None,
+        "reasons": ["Synthetic settlement reason."],
+        "limitations": ["Synthetic coverage unknown."],
+    }
+    if missing in ("reasons", "both"):
+        payload.pop("reasons")
+    if missing in ("limitations", "both"):
+        payload.pop("limitations")
+    if missing == "empty_reasons":
+        payload["reasons"] = []
+    if missing == "empty_limitations":
+        payload["limitations"] = []
+    if missing == "blank_reasons":
+        payload["reasons"] = ["  "]
+    if missing == "blank_limitations":
+        payload["limitations"] = ["  "]
+    if missing == "malformed_and_missing":
+        payload["reasons"] = "not a list"
+        payload.pop("limitations")
+    settlement = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=FILL,
+        dedup_key=f"fill:{BUY_ID}",
+        timestamp=settled_at,
+        payload=payload,
+        expected_previous_hash=events[-1].event_hash,
+    )
+    before_view = PortfolioManager.recover(path).context(
+        settled_at - timedelta(microseconds=1)
+    )["decisions"][0]
+    assert "settlement_metadata_status" not in before_view
+    next_id = deterministic_memory_uuid7(f"after-missing-{status}-{missing}")
+    with Store(tmp_path / "research.sqlite") as store:
+        review = prepare_review(
+            store,
+            path,
+            next_id,
+            datetime(2026, 1, 6, 22, tzinfo=UTC),
+            "daily",
+            symbol="ACME",
+        )
+    prior = next(
+        item
+        for item in review["context"]["decisions"]
+        if item["outcome_id"] == f"outcome:{BUY_ID}"
+    )
+    assert prior["settlement_metadata_status"] == (
+        "invalid"
+        if missing.startswith("blank_") or missing == "malformed_and_missing"
+        else "incomplete"
+    )
+    if missing in (
+        "reasons",
+        "both",
+        "empty_reasons",
+        "blank_reasons",
+        "malformed_and_missing",
+    ):
+        assert prior["settlement_reasons"] is None
+    else:
+        assert prior["settlement_reasons"] == ["Synthetic settlement reason."]
+    if missing in (
+        "limitations",
+        "both",
+        "empty_limitations",
+        "blank_limitations",
+        "malformed_and_missing",
+    ):
+        assert prior["settlement_limitations"] is None
+    else:
+        assert prior["settlement_limitations"] == ["Synthetic coverage unknown."]
+    assert thaw(ledger.verified_events()[-2].payload)["status"] == status
+    assert ledger.verified_events()[-2].event_hash == settlement.event_hash
+
+
+def test_nonstudy_settlement_without_qualifications_retains_existing_shape(tmp_path):
+    from test_manager_cycle import BUY_AT, _mandate
+
+    from drift.manager.book import FILL, append_manager_event, replay
+
+    path = tmp_path / "ordinary.sqlite"
+    mandate = _mandate().model_copy(
+        update={"fill_price_source": "post_decision_execution"}
+    )
+    manager, _ = PortfolioManager.open(path, _packet(), mandate)
+    assert manager.propose(_proposal())["status"] == "accepted"
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    at = BUY_AT + timedelta(seconds=1)
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=FILL,
+        dedup_key=f"fill:{BUY_ID}",
+        timestamp=at,
+        payload={"proposal_id": str(BUY_ID), "status": "rejected", "fill": None},
+        expected_previous_hash=events[-1].event_hash,
+    )
+    view = manager.context(at)["decisions"][0]
+    assert view["settlement_status"] == "rejected"
+    assert "settlement_metadata_status" not in view
+    assert "settlement_reasons" not in view and "settlement_limitations" not in view

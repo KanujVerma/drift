@@ -1365,7 +1365,16 @@ class PortfolioManager:
                     proposal.get("proposal_id") if isinstance(proposal, dict) else None
                 )
                 if isinstance(proposal_id, str) and proposal_id in settlements:
-                    view = _with_settlement(view, settlements[proposal_id])
+                    settlement = settlements[proposal_id]
+                    require_qualifications = study_book and settlement.get(
+                        "status"
+                    ) in (
+                        "rejected",
+                        "expired",
+                    )
+                    view = _with_settlement(
+                        view, settlement, require_qualifications=require_qualifications
+                    )
                 if (
                     isinstance(proposal_id, str)
                     and proposal_id in expired
@@ -2381,7 +2390,9 @@ def _settlements(
     return found
 
 
-def _with_settlement(view: Json, settlement: dict[str, Json]) -> Json:
+def _with_settlement(
+    view: Json, settlement: dict[str, Json], *, require_qualifications: bool = False
+) -> Json:
     if not isinstance(view, dict):
         return view
     updated = dict(view)
@@ -2389,10 +2400,17 @@ def _with_settlement(view: Json, settlement: dict[str, Json]) -> Json:
     status = settlement.get("status")
     updated["settlement_status"] = status if isinstance(status, str) else None
     for key in ("reasons", "limitations"):
-        if key not in settlement:
+        if key not in settlement or (require_qualifications and settlement[key] == []):
+            if require_qualifications:
+                updated[f"settlement_{key}"] = None
+                if updated.get("settlement_metadata_status") != "invalid":
+                    updated["settlement_metadata_status"] = "incomplete"
             continue
         value = settlement[key]
-        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        if isinstance(value, list) and all(
+            isinstance(item, str) and (not require_qualifications or bool(item.strip()))
+            for item in value
+        ):
             updated[f"settlement_{key}"] = value
         else:
             updated[f"settlement_{key}"] = None
