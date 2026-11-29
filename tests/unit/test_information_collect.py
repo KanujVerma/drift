@@ -26,8 +26,12 @@ https://www.federalreserve.gov/newsevents/pressreleases/monetary20261118a.htm
         Store(tmp_path / "research.sqlite") as store,
         httpx.Client(transport=transport) as client,
     ):
-        first = collect(store, "fed", client=client, clock=lambda: when)
-        second = collect(store, "fed", client=client, clock=lambda: when)
+        first = collect(
+            store, "fed", client=client, contact="qa@university.edu", clock=lambda: when
+        )
+        second = collect(
+            store, "fed", client=client, contact="qa@university.edu", clock=lambda: when
+        )
         context = review(store, when, "daily")
     assert first["events"] == second["events"] == 1
     assert len(context["evidence"]) == 1
@@ -43,6 +47,71 @@ def test_http_failure_does_not_fabricate_a_receipt(tmp_path):
         with pytest.raises(httpx.HTTPStatusError):
             collect(store, "bls", client=client)
         assert not review(store, datetime.now(UTC), "daily")["evidence"]
+
+
+@pytest.mark.parametrize(
+    "contact",
+    [
+        None,
+        "research@example.com",
+        "ops@sub.example.org",
+        "bad\nheader",
+        "qa@a..edu",
+        "qa@-bad.edu",
+        "qa..name@university.edu",
+    ],
+)
+def test_sec_collection_requires_a_real_contact_before_network(tmp_path, contact):
+    requests = []
+
+    def response(request):
+        requests.append(request)
+        return httpx.Response(500)
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        with pytest.raises(ValueError, match="contact"):
+            collect(store, "sec", symbol="AAPL", client=client, contact=contact)
+        assert requests == []
+        assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
+
+
+def test_sec_collection_sends_supplied_contact_without_storing_it(tmp_path):
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    root = {"cik": "0000320193", "tickers": ["AAPL"], "filings": {"recent": empty}}
+    seen = []
+
+    def response(request):
+        seen.append(request.headers["User-Agent"])
+        return httpx.Response(200, json=root)
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        result = collect(
+            store,
+            "sec",
+            symbol="AAPL",
+            client=client,
+            clock=lambda: now,
+            contact="qa@university.edu",
+        )
+        body = store.db.execute("SELECT body FROM receipts").fetchone()[0]
+    assert result["events"] == 0
+    assert seen == ["Drift research qa@university.edu"]
+    assert b"qa@university.edu" not in body
+    assert "qa@university.edu" not in str(result)
+    assert b"qa@university.edu" not in (tmp_path / "research.sqlite").read_bytes()
 
 
 def test_sec_primary_text_becomes_available_only_after_its_own_receipt(tmp_path):
@@ -80,7 +149,13 @@ def test_sec_primary_text_becomes_available_only_after_its_own_receipt(tmp_path)
     ):
         events = sec_events("AAPL", "0000320193", payload, when)
         store.record("sec", raw, when, events)
-        collect_sec_text(store, events[0].event_id, client=client, clock=lambda: later)
+        collect_sec_text(
+            store,
+            events[0].event_id,
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: later,
+        )
         before = review(store, when, "reassessment", event_id=events[0].event_id)
         after = review(store, later, "reassessment", event_id=events[0].event_id)
     assert "Excerpt:" not in before["evidence"][0]["summary"]
@@ -134,14 +209,30 @@ def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path, identical_b
         store.record("sec", json.dumps(payload).encode(), when, events)
         first = when + timedelta(minutes=1)
         second = when + timedelta(minutes=2)
-        collect_sec_text(store, events[0].event_id, client=client, clock=lambda: first)
+        collect_sec_text(
+            store,
+            events[0].event_id,
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: first,
+        )
         before = review(store, first, "reassessment", event_id=events[0].event_id)
         collect_sec_exhibit(
-            store, events[0].event_id, client=client, clock=lambda: second
+            store,
+            events[0].event_id,
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: second,
         )
         after = review(store, second, "reassessment", event_id=events[0].event_id)
         third = when + timedelta(minutes=3)
-        collect_sec_text(store, events[0].event_id, client=client, clock=lambda: third)
+        collect_sec_text(
+            store,
+            events[0].event_id,
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: third,
+        )
         revisited = review(store, third, "reassessment", event_id=events[0].event_id)
     parent = before["evidence"][0]["receipt_key_sha256"]
     result = after["evidence"][0]
@@ -208,15 +299,30 @@ def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path):
         httpx.Client(transport=httpx.MockTransport(response)) as client,
     ):
         first = collect_sec_history(
-            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+            store,
+            "AAPL",
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: now,
+            max_pages=1,
         )
         assert first["complete"] is False and first["next_index"] == 1
         second = collect_sec_history(
-            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+            store,
+            "AAPL",
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: now,
+            max_pages=1,
         )
         assert second["complete"] is True and second["next_index"] == 2
         again = collect_sec_history(
-            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+            store,
+            "AAPL",
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: now,
+            max_pages=1,
         )
         assert again["complete"] is True
         context = review(store, now, "daily")
@@ -271,9 +377,17 @@ def test_sec_history_retries_only_failed_page_after_interruption(tmp_path):
         httpx.Client(transport=httpx.MockTransport(response)) as client,
     ):
         with pytest.raises(httpx.HTTPStatusError):
-            collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+            collect_sec_history(
+                store,
+                "AAPL",
+                client=client,
+                contact="qa@university.edu",
+                clock=lambda: now,
+            )
         assert store.db.execute("SELECT next_index FROM sec_history").fetchone() == (1,)
-        result = collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        result = collect_sec_history(
+            store, "AAPL", client=client, contact="qa@university.edu", clock=lambda: now
+        )
         assert result["complete"] is True
     assert calls == [
         "/submissions/CIK0000320193.json",
@@ -301,7 +415,9 @@ def test_sec_history_rejects_untrusted_page_names_before_following_them(tmp_path
         httpx.Client(transport=httpx.MockTransport(response)) as client,
     ):
         with pytest.raises(ValueError, match="page names"):
-            collect_sec_history(store, "AAPL", client=client)
+            collect_sec_history(
+                store, "AAPL", client=client, contact="qa@university.edu"
+            )
         assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
     assert len(calls) == 1
 
@@ -330,7 +446,9 @@ def test_sec_history_rejects_another_issuers_manifest_without_recording(tmp_path
         ) as client,
     ):
         with pytest.raises(ValueError, match="issuer"):
-            collect_sec_history(store, "AAPL", client=client)
+            collect_sec_history(
+                store, "AAPL", client=client, contact="qa@university.edu"
+            )
         assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
         assert store.db.execute("SELECT COUNT(*) FROM sec_history").fetchone() == (0,)
 
@@ -380,8 +498,12 @@ def test_sec_archive_cannot_borrow_another_issuers_manifest(tmp_path):
         Store(tmp_path / "research.sqlite") as store,
         httpx.Client(transport=httpx.MockTransport(response)) as client,
     ):
-        collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
-        other = collect_sec_history(store, "MSFT", client=client, clock=lambda: now)
+        collect_sec_history(
+            store, "AAPL", client=client, contact="qa@university.edu", clock=lambda: now
+        )
+        other = collect_sec_history(
+            store, "MSFT", client=client, contact="qa@university.edu", clock=lambda: now
+        )
         (event,) = sec_events(
             "AAPL",
             "0000320193",
@@ -443,7 +565,9 @@ def test_archived_sec_filing_and_exhibit_remain_bound_to_issuer_manifest(tmp_pat
         Store(tmp_path / "research.sqlite") as store,
         httpx.Client(transport=httpx.MockTransport(response)) as client,
     ):
-        result = collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        result = collect_sec_history(
+            store, "AAPL", client=client, contact="qa@university.edu", clock=lambda: now
+        )
         event_id = "sec:AAPL:0000320193-26-000001"
         metadata = review(store, now, "reassessment", event_id=event_id)["evidence"][0]
         assert (
@@ -451,8 +575,20 @@ def test_archived_sec_filing_and_exhibit_remain_bound_to_issuer_manifest(tmp_pat
         )
         first = now + timedelta(minutes=1)
         second = now + timedelta(minutes=2)
-        collect_sec_text(store, event_id, client=client, clock=lambda: first)
-        collect_sec_exhibit(store, event_id, client=client, clock=lambda: second)
+        collect_sec_text(
+            store,
+            event_id,
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: first,
+        )
+        collect_sec_exhibit(
+            store,
+            event_id,
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: second,
+        )
         item = review(store, second, "reassessment", event_id=event_id)["evidence"][0]
         assert "Issuer revenue $10" in item["summary"]
 
@@ -484,13 +620,23 @@ def test_sec_history_refuses_cursor_without_page_receipt(tmp_path):
         httpx.Client(transport=httpx.MockTransport(response)) as client,
     ):
         collect_sec_history(
-            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+            store,
+            "AAPL",
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: now,
+            max_pages=1,
         )
         store.db.execute("DELETE FROM sec_history_pages")
         store.db.commit()
         with pytest.raises(ValueError, match="page receipt"):
             collect_sec_history(
-                store, "AAPL", client=client, clock=lambda: now, max_pages=1
+                store,
+                "AAPL",
+                client=client,
+                contact="qa@university.edu",
+                clock=lambda: now,
+                max_pages=1,
             )
 
 
@@ -520,13 +666,19 @@ def test_new_history_generation_cannot_reuse_previous_generation_receipts(tmp_pa
         Store(tmp_path / "research.sqlite") as store,
         httpx.Client(transport=httpx.MockTransport(response)) as client,
     ):
-        assert collect_sec_history(store, "AAPL", client=client, clock=lambda: now)[
-            "complete"
-        ]
+        assert collect_sec_history(
+            store, "AAPL", client=client, contact="qa@university.edu", clock=lambda: now
+        )["complete"]
         store.db.execute("UPDATE sec_history SET generation = 'forged'")
         store.db.commit()
         with pytest.raises(ValueError, match="receipt"):
-            collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+            collect_sec_history(
+                store,
+                "AAPL",
+                client=client,
+                contact="qa@university.edu",
+                clock=lambda: now,
+            )
 
 
 def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
@@ -566,7 +718,12 @@ def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
         httpx.Client(transport=httpx.MockTransport(first)) as client,
     ):
         collect_sec_history(
-            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+            store,
+            "AAPL",
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: now,
+            max_pages=1,
         )
 
     def loser(request):
@@ -578,7 +735,13 @@ def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
                 )
             ) as winner,
         ):
-            collect_sec_history(other, "AAPL", client=winner, clock=lambda: now)
+            collect_sec_history(
+                other,
+                "AAPL",
+                client=winner,
+                contact="qa@university.edu",
+                clock=lambda: now,
+            )
         return httpx.Response(200, json=page(2))
 
     with (
@@ -586,7 +749,13 @@ def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
         httpx.Client(transport=httpx.MockTransport(loser)) as client,
     ):
         with pytest.raises(ValueError, match="state changed"):
-            collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+            collect_sec_history(
+                store,
+                "AAPL",
+                client=client,
+                contact="qa@university.edu",
+                clock=lambda: now,
+            )
         ids = {e["event_id"] for e in review(store, now, "daily")["evidence"]}
     assert ids == {"sec:AAPL:0000320193-26-000001"}
 
@@ -613,10 +782,17 @@ def test_identical_sec_manifest_restart_records_new_generation_receipt(tmp_path)
             )
         ) as client,
     ):
-        first = collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        first = collect_sec_history(
+            store, "AAPL", client=client, contact="qa@university.edu", clock=lambda: now
+        )
         later = now + timedelta(minutes=5)
         restarted = collect_sec_history(
-            store, "AAPL", client=client, clock=lambda: later, restart=True
+            store,
+            "AAPL",
+            client=client,
+            contact="qa@university.edu",
+            clock=lambda: later,
+            restart=True,
         )
         assert first["manifest_received_at"] == now.isoformat()
         assert restarted["manifest_received_at"] == later.isoformat()
@@ -656,7 +832,13 @@ def test_losing_concurrent_sec_manifest_does_not_publish_events(tmp_path):
                 )
             ) as winner,
         ):
-            collect_sec_history(other, "AAPL", client=winner, clock=lambda: now)
+            collect_sec_history(
+                other,
+                "AAPL",
+                client=winner,
+                contact="qa@university.edu",
+                clock=lambda: now,
+            )
         return httpx.Response(200, json=root(2))
 
     with (
@@ -664,6 +846,12 @@ def test_losing_concurrent_sec_manifest_does_not_publish_events(tmp_path):
         httpx.Client(transport=httpx.MockTransport(loser)) as client,
     ):
         with pytest.raises(sqlite3.IntegrityError):
-            collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+            collect_sec_history(
+                store,
+                "AAPL",
+                client=client,
+                contact="qa@university.edu",
+                clock=lambda: now,
+            )
         ids = {e["event_id"] for e in review(store, now, "daily")["evidence"]}
     assert ids == {"sec:AAPL:0000320193-26-000001"}

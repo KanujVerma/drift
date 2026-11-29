@@ -80,6 +80,13 @@ automatic orchestration, model-authenticated decisions, matched controls and
 prospective measurement remain open. Output content is untrusted, has not been
 independently reviewed, and is not proof of investment value.
 
+For SEC collection, supply the owner's monitored contact address via the
+`DRIFT_SEC_CONTACT` environment variable. SEC requests fail before network use
+when it is absent, malformed, or a common example-domain placeholder. The check
+validates format only; it cannot establish that the address is monitored. The
+contact is sent in the SEC User-Agent and is not stored in the research cache.
+Fed/BLS collection does not require this setting.
+
 `drift.information.study_costs.quote_study_fill` can quote the proposed $1 plus
 0, 10, or 25 basis-point scenarios against an isolated book's settled cash and
 cost-basis-denominator limits. It returns the inspected book head but does not

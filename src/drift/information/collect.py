@@ -26,9 +26,45 @@ FEEDS = {
 MAX_BYTES = 2_000_000
 
 
-def _fetch_bytes(client: httpx.Client, url: str) -> bytes:
+def _sec_headers(contact: str | None) -> dict[str, str]:
+    if (
+        not isinstance(contact, str)
+        or len(contact) > 254
+        or not re.fullmatch(
+            r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", contact
+        )
+    ):
+        raise ValueError("SEC collection requires a real contact email")
+    local, domain = contact.rsplit("@", 1)
+    domain = domain.lower()
+    labels = domain.split(".")
+    if (
+        len(local) > 64
+        or local.startswith(".")
+        or local.endswith(".")
+        or ".." in local
+        or any(
+            not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+            for label in labels
+        )
+    ):
+        raise ValueError("SEC collection requires a real contact email")
+    reserved = (
+        "example.com",
+        "example.org",
+        "example.net",
+        "invalid",
+        "test",
+        "localhost",
+    )
+    if any(domain == value or domain.endswith("." + value) for value in reserved):
+        raise ValueError("SEC collection requires a real contact email")
+    return {"User-Agent": f"Drift research {contact}"}
+
+
+def _fetch_bytes(client: httpx.Client, url: str, *, contact: str | None) -> bytes:
     body = bytearray()
-    with client.stream("GET", url, headers={"User-Agent": USER_AGENT}) as response:
+    with client.stream("GET", url, headers=_sec_headers(contact)) as response:
         response.raise_for_status()
         for chunk in response.iter_bytes():
             body.extend(chunk)
@@ -93,11 +129,13 @@ def collect_sec_history(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     max_pages: int = 5,
     restart: bool = False,
+    contact: str | None = None,
 ) -> dict[str, object]:
     """Fetch bounded SEC submission pages; resume only the pinned manifest."""
     names = universe_by_symbol()
     if symbol not in names or not 1 <= max_pages <= 20:
         raise ValueError("configured symbol and 1–20 pages required")
+    _sec_headers(contact)
     cik = names[symbol].cik
     state = store.db.execute(
         "SELECT manifest_receipt, next_index, generation "
@@ -133,7 +171,7 @@ def collect_sec_history(
                 state[1],
             )
         url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-        body = _fetch_bytes(client, url)
+        body = _fetch_bytes(client, url, contact=contact)
         received = clock()
         payload = json.loads(body)
         _sec_file_names(payload, cik)
@@ -190,7 +228,7 @@ def collect_sec_history(
     fetched = 0
     while index < len(pages) and fetched < max_pages:
         url = f"https://data.sec.gov/submissions/{pages[index]}"
-        body = _fetch_bytes(client, url)
+        body = _fetch_bytes(client, url, contact=contact)
         received = clock()
         raw_page = json.loads(body)
         events = tuple(
@@ -247,8 +285,10 @@ def collect(
     symbol: str | None = None,
     client: httpx.Client,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    contact: str | None = None,
 ) -> dict[str, object]:
     if source == "sec":
+        headers = _sec_headers(contact)
         names = universe_by_symbol()
         if symbol not in names:
             raise ValueError("SEC collection requires a configured symbol")
@@ -256,11 +296,12 @@ def collect(
         cik = names[symbol].cik
         url = f"https://data.sec.gov/submissions/CIK{cik}.json"
     elif source in FEEDS and symbol is None:
+        headers = {"User-Agent": USER_AGENT}
         url = FEEDS[source]
     else:
         raise ValueError("unknown source or unexpected symbol")
     body = bytearray()
-    with client.stream("GET", url, headers={"User-Agent": USER_AGENT}) as response:
+    with client.stream("GET", url, headers=headers) as response:
         response.raise_for_status()
         for chunk in response.iter_bytes():
             body.extend(chunk)
@@ -298,8 +339,10 @@ def collect_sec_text(
     *,
     client: httpx.Client,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    contact: str | None = None,
 ) -> dict[str, object]:
     """Fetch one known filing's primary text; no exhibit is assumed."""
+    headers = _sec_headers(contact)
     selected = review(store, clock(), "reassessment", event_id=event_id)["evidence"]
     if not isinstance(selected, list) or len(selected) != 1:
         raise ValueError("SEC event is not available")
@@ -321,7 +364,7 @@ def collect_sec_text(
     ):
         raise ValueError("filing document URL does not match SEC identity")
     body = bytearray()
-    with client.stream("GET", url, headers={"User-Agent": USER_AGENT}) as response:
+    with client.stream("GET", url, headers=headers) as response:
         response.raise_for_status()
         for chunk in response.iter_bytes():
             body.extend(chunk)
@@ -413,8 +456,10 @@ def collect_sec_exhibit(
     *,
     client: httpx.Client,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    contact: str | None = None,
 ) -> dict[str, object]:
     """Fetch a uniquely linked press release from a retained primary filing."""
+    headers = _sec_headers(contact)
     rows = review(store, clock(), "reassessment", event_id=event_id)["evidence"]
     if not isinstance(rows, list) or len(rows) != 1:
         raise ValueError("primary SEC filing is not available")
@@ -443,7 +488,7 @@ def collect_sec_exhibit(
         universe_by_symbol()[symbol].cik, accession, links.links[0]
     )
     body = bytearray()
-    with client.stream("GET", url, headers={"User-Agent": USER_AGENT}) as response:
+    with client.stream("GET", url, headers=headers) as response:
         response.raise_for_status()
         for chunk in response.iter_bytes():
             body.extend(chunk)

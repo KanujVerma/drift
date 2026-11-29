@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -55,6 +56,7 @@ def main() -> None:
     updates.add_argument("--since", required=True)
     updates.add_argument("--as-of")
     args = parser.parse_args()
+    contact = os.environ.get("DRIFT_SEC_CONTACT")
     if args.command == "submit-decision":
         proposal = InvestmentProposal.model_validate_json(args.proposal.read_bytes())
         print(json.dumps(submit_reviewed_proposal(args.book, proposal), indent=2))
@@ -71,7 +73,11 @@ def main() -> None:
             ) as client:
                 if args.command == "collect":
                     result = collect(
-                        store, args.source, symbol=args.symbol, client=client
+                        store,
+                        args.source,
+                        symbol=args.symbol,
+                        client=client,
+                        contact=contact,
                     )
                 elif args.command == "collect-sec-history":
                     result = collect_sec_history(
@@ -80,11 +86,16 @@ def main() -> None:
                         client=client,
                         max_pages=args.max_pages,
                         restart=args.restart,
+                        contact=contact,
                     )
                 elif args.command == "collect-filing":
-                    result = collect_sec_text(store, args.event_id, client=client)
+                    result = collect_sec_text(
+                        store, args.event_id, client=client, contact=contact
+                    )
                 else:
-                    result = collect_sec_exhibit(store, args.event_id, client=client)
+                    result = collect_sec_exhibit(
+                        store, args.event_id, client=client, contact=contact
+                    )
         elif args.command == "prepare-decision":
             result = prepare_review(
                 store,
