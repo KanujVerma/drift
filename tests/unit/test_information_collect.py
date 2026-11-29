@@ -148,3 +148,197 @@ def test_exhibit_selection_requires_99_1_row():
         "Press release</a></td></tr></table>"
     )
     assert parser.links == []
+
+
+def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path):
+    from drift.information.collect import collect_sec_history
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    names = ["CIK0000320193-submissions-001.json", "CIK0000320193-submissions-002.json"]
+    root = {"filings": {"recent": empty, "files": [{"name": n} for n in names]}}
+
+    def page(n):
+        return {
+            "form": ["8-K"],
+            "accessionNumber": [f"0000320193-26-00000{n}"],
+            "acceptanceDateTime": ["2026-11-27T12:00:00Z"],
+            "items": ["2.02"],
+            "primaryDocument": [f"filing{n}.htm"],
+        }
+
+    calls = []
+
+    def response(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("CIK0000320193.json"):
+            return httpx.Response(200, json=root)
+        if request.url.path.endswith(names[0]):
+            return httpx.Response(200, json=page(1))
+        if request.url.path.endswith(names[1]):
+            return httpx.Response(200, json=page(2))
+        raise AssertionError("unexpected URL")
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        first = collect_sec_history(
+            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+        )
+        assert first["complete"] is False and first["next_index"] == 1
+        second = collect_sec_history(
+            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+        )
+        assert second["complete"] is True and second["next_index"] == 2
+        again = collect_sec_history(
+            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+        )
+        assert again["complete"] is True
+        context = review(store, now, "daily")
+        page_receipts = store.db.execute(
+            "SELECT page_name, received_at, receipt_hash FROM sec_history_pages "
+            "ORDER BY page_index"
+        ).fetchall()
+    assert len(context["evidence"]) == 2
+    assert [row[0] for row in page_receipts] == names
+    assert all(row[1] == now.isoformat() and len(row[2]) == 64 for row in page_receipts)
+    assert calls == [
+        "/submissions/CIK0000320193.json",
+        f"/submissions/{names[0]}",
+        f"/submissions/{names[1]}",
+    ]
+    assert all(row["received_at"] == now.isoformat() for row in context["evidence"])
+
+
+def test_sec_history_retries_only_failed_page_after_interruption(tmp_path):
+    from drift.information.collect import collect_sec_history
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    pages = ["CIK0000320193-submissions-001.json", "CIK0000320193-submissions-002.json"]
+    root = {"filings": {"recent": empty, "files": [{"name": p} for p in pages]}}
+    calls = []
+
+    def response(request):
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("CIK0000320193.json"):
+            return httpx.Response(200, json=root)
+        if path.endswith(pages[1]) and sum(p.endswith(pages[1]) for p in calls) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json=empty)
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        with pytest.raises(httpx.HTTPStatusError):
+            collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        assert store.db.execute("SELECT next_index FROM sec_history").fetchone() == (1,)
+        result = collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        assert result["complete"] is True
+    assert calls == [
+        "/submissions/CIK0000320193.json",
+        f"/submissions/{pages[0]}",
+        f"/submissions/{pages[1]}",
+        f"/submissions/{pages[1]}",
+    ]
+
+
+def test_sec_history_rejects_untrusted_page_names_before_following_them(tmp_path):
+    from drift.information.collect import collect_sec_history
+
+    root = {"filings": {"recent": {}, "files": [{"name": "../../elsewhere"}]}}
+    calls = []
+
+    def response(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json=root)
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        with pytest.raises(ValueError, match="page names"):
+            collect_sec_history(store, "AAPL", client=client)
+        assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
+    assert len(calls) == 1
+
+
+def test_sec_history_refuses_cursor_without_page_receipt(tmp_path):
+    from drift.information.collect import collect_sec_history
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    names = ["CIK0000320193-submissions-001.json", "CIK0000320193-submissions-002.json"]
+    root = {"filings": {"recent": empty, "files": [{"name": n} for n in names]}}
+
+    def response(request):
+        return httpx.Response(
+            200, json=root if request.url.path.endswith("CIK0000320193.json") else empty
+        )
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        collect_sec_history(
+            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+        )
+        store.db.execute("DELETE FROM sec_history_pages")
+        store.db.commit()
+        with pytest.raises(ValueError, match="page receipt"):
+            collect_sec_history(
+                store, "AAPL", client=client, clock=lambda: now, max_pages=1
+            )
+
+
+def test_new_history_generation_cannot_reuse_previous_generation_receipts(tmp_path):
+    from drift.information.collect import collect_sec_history
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    page = "CIK0000320193-submissions-001.json"
+    root = {"filings": {"recent": empty, "files": [{"name": page}]}}
+
+    def response(request):
+        return httpx.Response(
+            200, json=root if request.url.path.endswith("CIK0000320193.json") else empty
+        )
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        assert collect_sec_history(store, "AAPL", client=client, clock=lambda: now)[
+            "complete"
+        ]
+        store.db.execute("UPDATE sec_history SET generation = 'forged'")
+        store.db.commit()
+        with pytest.raises(ValueError, match="page receipt"):
+            collect_sec_history(store, "AAPL", client=client, clock=lambda: now)

@@ -233,6 +233,17 @@ class Store:
                 PRIMARY KEY (event_id, revision),
                 FOREIGN KEY(receipt_hash) REFERENCES receipts(hash)
             );
+            CREATE TABLE IF NOT EXISTS sec_history (
+                symbol TEXT PRIMARY KEY, manifest_receipt TEXT NOT NULL,
+                next_index INTEGER NOT NULL, generation TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sec_history_pages (
+                sequence INTEGER PRIMARY KEY, symbol TEXT NOT NULL,
+                manifest_receipt TEXT NOT NULL, generation TEXT NOT NULL,
+                page_index INTEGER NOT NULL,
+                page_name TEXT NOT NULL, receipt_hash TEXT NOT NULL,
+                received_at TEXT NOT NULL
+            );
         """)
 
     def __enter__(self) -> Store:
@@ -307,27 +318,65 @@ def review(
     ):
         raise ValueError("reassessment requires an event id")
     rows = store.db.execute(
-        "SELECT event_id, receipt_hash, payload FROM versions "
+        "SELECT event_id, revision, received_at, available_at, receipt_hash, "
+        "payload FROM versions "
         "WHERE available_at <= ? ORDER BY received_at, revision",
         (as_of.isoformat(),),
     ).fetchall()
     latest: dict[str, dict[str, object]] = {}
     body_hashes: dict[str, str] = {}
-    for identity, receipt, payload in rows:
+    receipt_sources: dict[str, str] = {}
+    receipt_times: dict[str, datetime] = {}
+    for identity, revision, received, available, receipt, payload in rows:
         if event_id is not None and identity != event_id:
             continue
         value = json.loads(payload)
+        if not isinstance(value, dict):
+            raise ValueError("invalid event revision")
+        revision_fields = {
+            k: v for k, v in value.items() if k not in {"received_at", "available_at"}
+        }
+        actual_revision = hashlib.sha256(
+            json.dumps(revision_fields, sort_keys=True).encode()
+        ).hexdigest()
+        if (
+            revision != actual_revision
+            or value.get("event_id") != identity
+            or value.get("received_at") != received
+            or value.get("available_at") != available
+        ):
+            raise ValueError("event revision mismatch")
+        try:
+            earliest = max(
+                _aware(datetime.fromisoformat(value["source_at"])),
+                _aware(datetime.fromisoformat(received)),
+            )
+            if value.get("source_updated_at") is not None:
+                earliest = max(
+                    earliest, _aware(datetime.fromisoformat(value["source_updated_at"]))
+                )
+            if _aware(datetime.fromisoformat(available)) < earliest:
+                raise ValueError("event availability precedes source or receipt")
+        except (KeyError, TypeError) as error:
+            raise ValueError("invalid event availability") from error
         value["receipt_key_sha256"] = receipt
         if receipt not in body_hashes:
             found = store.db.execute(
-                "SELECT source, body FROM receipts WHERE hash = ?", (receipt,)
+                "SELECT source, body, received_at FROM receipts WHERE hash = ?",
+                (receipt,),
             ).fetchone()
             if found is None:
                 raise ValueError("event receipt missing")
-            source, body = found
+            source, body, first_received = found
             if hashlib.sha256(source.encode() + b"\0" + body).hexdigest() != receipt:
                 raise ValueError("event receipt hash mismatch")
             body_hashes[receipt] = hashlib.sha256(body).hexdigest()
+            receipt_sources[receipt] = source
+            receipt_times[receipt] = _aware(datetime.fromisoformat(first_received))
+        if receipt_sources[receipt] != value.get("source"):
+            raise ValueError("event receipt source mismatch")
+        if _aware(datetime.fromisoformat(received)) < receipt_times[receipt]:
+            raise ValueError("event precedes its stored receipt")
         value["body_sha256"] = body_hashes[receipt]
         latest[identity] = value
     return {

@@ -129,6 +129,13 @@ def test_store_refuses_an_existing_unrelated_database(tmp_path):
         )
 
 
+def test_news_without_retention_rights_is_not_stored(tmp_path):
+    with Store(tmp_path / "research.sqlite") as store:
+        with pytest.raises(ValueError, match="not authorized"):
+            store.record("alpaca", b"unlicensed news content", NOW, ())
+        assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
+
+
 def test_bls_atom_uses_published_and_revision_times():
     body = b"""<feed xmlns="http://www.w3.org/2005/Atom">
 <entry>
@@ -233,3 +240,91 @@ def test_feed_rejects_dtd_in_untrusted_xml():
     body = b'<!DOCTYPE rss [<!ENTITY x "expanded">]><rss><channel/></rss>'
     with pytest.raises(ValueError, match="DTD"):
         feed_events("fed", body, NOW)
+
+
+def test_review_rejects_a_changed_normalized_payload_even_with_valid_receipt(tmp_path):
+    import json
+
+    from drift.information.workflow import Event
+
+    event = Event(
+        event_id="fed:tamper",
+        source="fed",
+        symbol=None,
+        source_at=NOW,
+        received_at=NOW,
+        available_at=NOW,
+        url="https://www.federalreserve.gov/example",
+        summary="Original announcement",
+        classification="announcement",
+        limitations="fixture",
+    )
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", b"original bytes", NOW, (event,))
+        raw = json.loads(store.db.execute("SELECT payload FROM versions").fetchone()[0])
+        raw["summary"] = "Invented announcement"
+        store.db.execute("UPDATE versions SET payload = ?", (json.dumps(raw),))
+        store.db.commit()
+        with pytest.raises(ValueError, match="revision"):
+            review(store, NOW, "daily")
+
+
+def test_review_refuses_tampered_availability_before_receipt(tmp_path):
+    import json
+
+    from drift.information.workflow import Event
+
+    event = Event(
+        event_id="fed:early",
+        source="fed",
+        symbol=None,
+        source_at=NOW,
+        received_at=NOW,
+        available_at=NOW,
+        url="https://www.federalreserve.gov/example",
+        summary="Announcement",
+        classification="announcement",
+        limitations="fixture",
+    )
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", b"original bytes", NOW, (event,))
+        raw = json.loads(store.db.execute("SELECT payload FROM versions").fetchone()[0])
+        raw["available_at"] = (NOW - timedelta(hours=1)).isoformat()
+        store.db.execute(
+            "UPDATE versions SET payload = ?, available_at = ?",
+            (json.dumps(raw), raw["available_at"]),
+        )
+        store.db.commit()
+        with pytest.raises(ValueError, match="availability"):
+            review(store, NOW, "daily")
+
+
+def test_review_refuses_backdated_receipt_against_original_receipt(tmp_path):
+    import json
+
+    from drift.information.workflow import Event
+
+    event = Event(
+        event_id="fed:backdated",
+        source="fed",
+        symbol=None,
+        source_at=NOW - timedelta(hours=2),
+        received_at=NOW,
+        available_at=NOW,
+        url="https://www.federalreserve.gov/example",
+        summary="Announcement",
+        classification="announcement",
+        limitations="fixture",
+    )
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", b"original bytes", NOW, (event,))
+        raw = json.loads(store.db.execute("SELECT payload FROM versions").fetchone()[0])
+        earlier = (NOW - timedelta(hours=1)).isoformat()
+        raw["received_at"] = raw["available_at"] = earlier
+        store.db.execute(
+            "UPDATE versions SET payload = ?, received_at = ?, available_at = ?",
+            (json.dumps(raw), earlier, earlier),
+        )
+        store.db.commit()
+        with pytest.raises(ValueError, match="receipt"):
+            review(store, NOW, "daily")

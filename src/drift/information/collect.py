@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -22,6 +23,191 @@ FEEDS = {
     "bls": "https://www.bls.gov/feed/cpi.rss",
 }
 MAX_BYTES = 2_000_000
+
+
+def _fetch_bytes(client: httpx.Client, url: str) -> bytes:
+    body = bytearray()
+    with client.stream("GET", url, headers={"User-Agent": USER_AGENT}) as response:
+        response.raise_for_status()
+        for chunk in response.iter_bytes():
+            body.extend(chunk)
+            if len(body) > MAX_BYTES:
+                raise ValueError("source response exceeded size bound")
+    return bytes(body)
+
+
+def _sec_file_names(payload: object, cik: str) -> list[str]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("filings"), dict):
+        raise ValueError("SEC submissions manifest missing")
+    entries = payload["filings"].get("files")
+    if not isinstance(entries, list) or len(entries) > 1000:
+        raise ValueError("SEC submissions page list missing or too large")
+    names = [item.get("name") if isinstance(item, dict) else None for item in entries]
+    if any(
+        not isinstance(name, str)
+        or not re.fullmatch(rf"CIK{cik}-submissions-\d+\.json", name)
+        for name in names
+    ) or len(set(names)) != len(names):
+        raise ValueError("invalid SEC submissions page names")
+    return [name for name in names if isinstance(name, str)]
+
+
+def _verify_sec_progress(
+    store: Store,
+    symbol: str,
+    digest: str,
+    generation: str,
+    pages: list[str],
+    index: int,
+) -> None:
+    for position in range(index):
+        rows = store.db.execute(
+            "SELECT p.page_name, p.received_at, p.receipt_hash, r.source, r.body, "
+            "r.received_at FROM sec_history_pages p LEFT JOIN receipts r "
+            "ON p.receipt_hash = r.hash WHERE p.symbol = ? "
+            "AND p.manifest_receipt = ? AND p.generation = ? AND p.page_index = ?",
+            (symbol, digest, generation, position),
+        ).fetchall()
+        valid = False
+        for name, received, receipt, source, body, first_received in rows:
+            try:
+                valid |= (
+                    name == pages[position]
+                    and source == "sec"
+                    and hashlib.sha256(b"sec\0" + body).hexdigest() == receipt
+                    and datetime.fromisoformat(received)
+                    >= datetime.fromisoformat(first_received)
+                )
+            except TypeError, ValueError:
+                continue
+        if not valid:
+            raise ValueError("SEC history page receipt missing or invalid")
+
+
+def collect_sec_history(
+    store: Store,
+    symbol: str,
+    *,
+    client: httpx.Client,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    max_pages: int = 5,
+    restart: bool = False,
+) -> dict[str, object]:
+    """Fetch bounded SEC submission pages; resume only the pinned manifest."""
+    names = universe_by_symbol()
+    if symbol not in names or not 1 <= max_pages <= 20:
+        raise ValueError("configured symbol and 1–20 pages required")
+    cik = names[symbol].cik
+    state = store.db.execute(
+        "SELECT manifest_receipt, next_index, generation "
+        "FROM sec_history WHERE symbol = ?",
+        (symbol,),
+    ).fetchone()
+    if state is None or restart:
+        if state is not None:
+            old = store.db.execute(
+                "SELECT source, body FROM receipts WHERE hash = ?", (state[0],)
+            ).fetchone()
+            if (
+                old is None
+                or old[0] != "sec"
+                or hashlib.sha256(b"sec\0" + old[1]).hexdigest() != state[0]
+                or state[1] != len(_sec_file_names(json.loads(old[1]), cik))
+            ):
+                raise ValueError("cannot restart incomplete SEC history")
+            _verify_sec_progress(
+                store,
+                symbol,
+                state[0],
+                state[2],
+                _sec_file_names(json.loads(old[1]), cik),
+                state[1],
+            )
+        url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+        body = _fetch_bytes(client, url)
+        received = clock()
+        payload = json.loads(body)
+        _sec_file_names(payload, cik)
+        events = sec_events(symbol, cik, payload, received)
+        store.record("sec", body, received, events)
+        digest = hashlib.sha256(b"sec\0" + body).hexdigest()
+        generation = uuid4().hex
+        with store.db:
+            if state is None:
+                store.db.execute(
+                    "INSERT INTO sec_history VALUES (?, ?, 0, ?)",
+                    (symbol, digest, generation),
+                )
+            else:
+                cursor = store.db.execute(
+                    "UPDATE sec_history SET manifest_receipt = ?, next_index = 0, "
+                    "generation = ? WHERE symbol = ? AND manifest_receipt = ? "
+                    "AND next_index = ? AND generation = ?",
+                    (digest, generation, symbol, state[0], state[1], state[2]),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("SEC history state changed")
+        state = (digest, 0, generation)
+    digest, index, generation = state
+    manifest = store.db.execute(
+        "SELECT source, received_at, body FROM receipts WHERE hash = ?", (digest,)
+    ).fetchone()
+    if (
+        manifest is None
+        or manifest[0] != "sec"
+        or hashlib.sha256(b"sec\0" + manifest[2]).hexdigest() != digest
+    ):
+        raise ValueError("SEC history manifest receipt invalid")
+    pages = _sec_file_names(json.loads(manifest[2]), cik)
+    if not isinstance(index, int) or not 0 <= index <= len(pages):
+        raise ValueError("SEC history cursor invalid")
+    _verify_sec_progress(store, symbol, digest, generation, pages, index)
+    fetched = 0
+    while index < len(pages) and fetched < max_pages:
+        url = f"https://data.sec.gov/submissions/{pages[index]}"
+        body = _fetch_bytes(client, url)
+        received = clock()
+        raw_page = json.loads(body)
+        events = sec_events(symbol, cik, {"filings": {"recent": raw_page}}, received)
+        store.record("sec", body, received, events)
+        with store.db:
+            page_receipt = hashlib.sha256(b"sec\0" + body).hexdigest()
+            store.db.execute(
+                "INSERT INTO sec_history_pages "
+                "(symbol, manifest_receipt, generation, page_index, page_name, "
+                "receipt_hash, received_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    symbol,
+                    digest,
+                    generation,
+                    index,
+                    pages[index],
+                    page_receipt,
+                    received.astimezone(UTC).isoformat(),
+                ),
+            )
+            cursor = store.db.execute(
+                "UPDATE sec_history SET next_index = ? "
+                "WHERE symbol = ? AND manifest_receipt = ? AND next_index = ? "
+                "AND generation = ?",
+                (index + 1, symbol, digest, index, generation),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("SEC history state changed")
+        index += 1
+        fetched += 1
+    return {
+        "symbol": symbol,
+        "manifest_receipt_sha256": digest,
+        "manifest_received_at": manifest[1],
+        "pages_fetched": fetched,
+        "next_index": index,
+        "total_pages": len(pages),
+        "complete": index == len(pages),
+        "limitations": "Completeness covers only pages in the retained manifest; "
+        "no historical availability or complete filing coverage is established.",
+    }
 
 
 def collect(

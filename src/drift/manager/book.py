@@ -56,6 +56,7 @@ REFLECTION = "manager.reflection"
 FEEDBACK = "manager.feedback"
 INGEST = "manager.ingest"
 FILL = "manager.fill"
+INFORMATION_REVIEW = "information.review"
 PROSPECTIVE_REVIEW = "manager.prospective_review"
 PROSPECTIVE_INTENT = "manager.prospective_intent"
 PROSPECTIVE_SEAL = "manager.prospective_seal"
@@ -505,6 +506,7 @@ def replay(
         if event.event_type in (
             REFLECTION,
             FEEDBACK,
+            INFORMATION_REVIEW,
             PROSPECTIVE_REVIEW,
             PROSPECTIVE_INTENT,
             PROSPECTIVE_SEAL,

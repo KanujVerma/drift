@@ -1,14 +1,16 @@
 # Experimental official-source workflow
 
-This manual, isolated cache is a research prototype. It never starts the pilot,
-updates a portfolio, calls a model, schedules collection, or submits orders. It
-is not a substitute for the current pilot's daily review. The caller must provide
-a new state directory outside the source tree and all prospective state.
+This manual, isolated workflow can attach official research to a scripted
+simulated portfolio decision. It does not start the pilot, call a model, schedule
+collection, or submit broker orders. It is not a substitute for the current
+pilot's daily review. The caller must provide a new state directory and separate
+simulation book outside the source tree and all prospective state.
 
 ```sh
 uv run python -m drift.information --state /path/to/new-research-state collect fed
 uv run python -m drift.information --state /path/to/new-research-state collect bls
 uv run python -m drift.information --state /path/to/new-research-state collect sec --symbol AAPL
+uv run python -m drift.information --state /path/to/new-research-state collect-sec-history --symbol AAPL --max-pages 5
 uv run python -m drift.information --state /path/to/new-research-state collect-filing --event-id sec:AAPL:ACCESSION
 uv run python -m drift.information --state /path/to/new-research-state collect-exhibit --event-id sec:AAPL:ACCESSION
 uv run python -m drift.information --state /path/to/new-research-state changes --since 2026-11-29T10:00:00+00:00
@@ -26,7 +28,12 @@ bytes; `body_sha256` hashes only the response bytes. These hashes detect
 changes in retained bytes; they do not authenticate their provider.
 
 The SEC collector reads current submissions for one configured company and
-detects 8-K Item 2.02 metadata. It does not fetch older SEC submission pages.
+detects 8-K Item 2.02 metadata. The separate history command pins a received
+submissions manifest and resumes its bounded older-page list after failures.
+Its `complete` flag applies only to that manifest's pages; `--restart` may
+capture a new manifest only after the previous one completes. Each page keeps
+its own receipt. The SEC user agent requires a real operational contact before
+unattended requests.
 The separate filing and exhibit commands require an already received event and
 an unambiguous Exhibit 99.1 press-release link in the primary filing. They
 record separate receipts and use bounded excerpts, which may omit important
@@ -38,14 +45,21 @@ records; downloaded current bytes cannot authenticate prior vintages. Duplicate
 content is retained once; changed normalized event content gets a new version.
 Changes can also reflect parser changes, not solely provider revisions. `changes`
 reports versions whose availability is in `(since, as_of]`; it does not create
-or schedule a reassessment. The context path is an explicit demonstration
-adapter, not integration into the pilot decision or evidence ledger. It keeps at
-most three recent items per source and symbol and reports the omitted count.
+or schedule a reassessment. The context adapter keeps at most three recent
+items per source and symbol and reports the omitted count.
 
-Only SEC, Fed and BLS sources are implemented here. Alpaca News rights for
-retention and hosted-model use are not established; no news is stored by this
-prototype. Pagination and incremental overlap for news, historical SEC pages,
-full macro release context, automatic orchestration, hardened recovery and a
-complete source-to-actual-decision integration remain open. Output content is
-untrusted, has not been independently reviewed, and must not be treated as a
-recommendation or proof of investment value.
+For a deliberately synthetic book, `prepare-decision --book BOOK --proposal-id
+UUID --as-of TIME --mode daily --symbol SYMBOL` records the exact untrusted
+research context in the simulation ledger and ingests its receipt-bound evidence.
+Use `--mode reassessment --event-id EVENT` for one available event. A matching
+`submit-decision --book BOOK --proposal PROPOSAL.json` accepts only a scripted,
+simulated proposal tied to the unchanged review head. It does not run a model,
+authenticate a model response, or prove that an external decision-maker read
+the exported context. Both commands still require the top-level `--state`.
+
+Only SEC, Fed and BLS sources are accepted in this cache. Alpaca News rights for
+retention and hosted-model use are not established; the cache rejects it. News
+pagination and revision recovery, complete macro release and vintage coverage,
+automatic orchestration, model-authenticated decisions, matched controls and
+prospective measurement remain open. Output content is untrusted, has not been
+independently reviewed, and is not proof of investment value.
