@@ -1163,3 +1163,42 @@ def test_direct_submission_refuses_review_event_at_different_instant(tmp_path, d
     with pytest.raises(ValueError, match="review.*event.*time"):
         submit_reviewed_proposal(path, _proposal(as_of=CUTOFF))
     assert ledger.verified_events()[-1].event_hash == review.event_hash
+
+
+def test_direct_scripted_submission_accepts_equivalent_aware_offsets(tmp_path):
+    from datetime import timezone
+
+    from test_manager_cycle import _proposal
+
+    from drift.information.decision import submit_reviewed_proposal
+    from drift.manager.book import INFORMATION_REVIEW, append_manager_event, replay
+    from drift.serialization.canonical import content_hash
+
+    path = tmp_path / "book.sqlite"
+    manager, _ = PortfolioManager.open(path, _packet(), _study_mandate())
+    local_cutoff = CUTOFF.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    context = manager.context(local_cutoff)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key=f"information-review:{BUY_ID}",
+        timestamp=local_cutoff,
+        payload={
+            "proposal_id": str(BUY_ID),
+            "as_of": local_cutoff.isoformat(),
+            "symbol": "ACME",
+            "context": context,
+            "context_sha256": content_hash(context),
+            "limitations": ["Synthetic offset fixture."],
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    result = submit_reviewed_proposal(path, _proposal(as_of=local_cutoff))
+    assert result["status"] == "accepted" and result["fill"] is None
+    events = ledger.verified_events()
+    assert events[-2].event_hash == review.event_hash
+    assert events[-1].timestamp == CUTOFF
