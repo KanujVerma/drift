@@ -360,6 +360,18 @@ def test_study_does_not_use_close_available_after_cutoff(tmp_path):
     assert manager.context(cutoff)["book"]["net_asset_value"] is None
 
 
+def test_study_mark_waits_for_evidence_even_when_it_arrives_before_cutoff(tmp_path):
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    available = close + timedelta(minutes=45)
+    manager, ledger = _study_with_synthetic_holding(tmp_path, close, available)
+    before = ledger.verified_events()[-1].event_hash
+    early = manager.mark(close + timedelta(minutes=30))
+    assert early["status"] == "rejected"
+    assert any("no close observation" in reason for reason in early["reasons"])
+    assert ledger.verified_events()[-1].event_hash == before
+    assert manager.mark(available)["status"] == "marked"
+
+
 def test_study_mark_does_not_extend_review_time_or_reuse_the_mark(tmp_path):
     close = datetime(2026, 1, 5, 21, tzinfo=UTC)
     cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
