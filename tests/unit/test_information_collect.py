@@ -87,7 +87,8 @@ def test_sec_primary_text_becomes_available_only_after_its_own_receipt(tmp_path)
     assert after["evidence"][0]["received_at"] == later.isoformat()
 
 
-def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path):
+@pytest.mark.parametrize("identical_bytes", [False, True])
+def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path, identical_bytes):
     import json
     from datetime import timedelta
 
@@ -107,11 +108,16 @@ def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path):
         }
     }
     filing = (
-        b"<html><body>Item 2.02 See Exhibit 99.1. "
+        b"<html><body>Item 2.02 Issuer reports quarterly revenue of $10. "
+        b"See Exhibit 99.1. "
         b'<table><tr><td>99.1</td><td><a href="ex99.htm">'
         b"Press release</a></td></tr></table></body></html>"
     )
-    exhibit = b"<html><body>Issuer reports quarterly revenue of $10.</body></html>"
+    exhibit = (
+        filing
+        if identical_bytes
+        else b"<html><body>Issuer reports quarterly revenue of $10.</body></html>"
+    )
 
     def respond(request):
         return httpx.Response(
@@ -132,11 +138,18 @@ def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path):
             store, events[0].event_id, client=client, clock=lambda: second
         )
         after = review(store, second, "reassessment", event_id=events[0].event_id)
+        third = when + timedelta(minutes=3)
+        collect_sec_text(store, events[0].event_id, client=client, clock=lambda: third)
+        revisited = review(store, third, "reassessment", event_id=events[0].event_id)
     parent = before["evidence"][0]["receipt_key_sha256"]
     result = after["evidence"][0]
     assert result["parent_receipt_key_sha256"] == parent
     assert result["received_at"] == second.isoformat()
     assert "quarterly revenue" in result["summary"]
+    assert revisited["evidence"][0]["limitations"].startswith(
+        "Primary filing excerpt only"
+    )
+    assert revisited["evidence"][0]["received_at"] == third.isoformat()
 
 
 def test_exhibit_selection_requires_99_1_row():
@@ -340,5 +353,141 @@ def test_new_history_generation_cannot_reuse_previous_generation_receipts(tmp_pa
         ]
         store.db.execute("UPDATE sec_history SET generation = 'forged'")
         store.db.commit()
-        with pytest.raises(ValueError, match="page receipt"):
+        with pytest.raises(ValueError, match="receipt"):
             collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+
+
+def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
+    from drift.information.collect import collect_sec_history
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    pages = ["CIK0000320193-submissions-001.json", "CIK0000320193-submissions-002.json"]
+    root = {"filings": {"recent": empty, "files": [{"name": p} for p in pages]}}
+
+    def page(n):
+        return {
+            "form": ["8-K"],
+            "accessionNumber": [f"0000320193-26-00000{n}"],
+            "acceptanceDateTime": ["2026-11-27T12:00:00Z"],
+            "items": ["2.02"],
+            "primaryDocument": [f"filing{n}.htm"],
+        }
+
+    def first(request):
+        return httpx.Response(
+            200, json=root if request.url.path.endswith("CIK0000320193.json") else empty
+        )
+
+    db = tmp_path / "research.sqlite"
+    with (
+        Store(db) as store,
+        httpx.Client(transport=httpx.MockTransport(first)) as client,
+    ):
+        collect_sec_history(
+            store, "AAPL", client=client, clock=lambda: now, max_pages=1
+        )
+
+    def loser(request):
+        with (
+            Store(db) as other,
+            httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(200, json=page(1))
+                )
+            ) as winner,
+        ):
+            collect_sec_history(other, "AAPL", client=winner, clock=lambda: now)
+        return httpx.Response(200, json=page(2))
+
+    with (
+        Store(db) as store,
+        httpx.Client(transport=httpx.MockTransport(loser)) as client,
+    ):
+        with pytest.raises(ValueError, match="state changed"):
+            collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        ids = {e["event_id"] for e in review(store, now, "daily")["evidence"]}
+    assert ids == {"sec:AAPL:0000320193-26-000001"}
+
+
+def test_identical_sec_manifest_restart_records_new_generation_receipt(tmp_path):
+    from datetime import timedelta
+
+    from drift.information.collect import collect_sec_history
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    root = {"filings": {"recent": empty, "files": []}}
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=root)
+            )
+        ) as client,
+    ):
+        first = collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        later = now + timedelta(minutes=5)
+        restarted = collect_sec_history(
+            store, "AAPL", client=client, clock=lambda: later, restart=True
+        )
+        assert first["manifest_received_at"] == now.isoformat()
+        assert restarted["manifest_received_at"] == later.isoformat()
+        assert first["manifest_receipt_sha256"] == restarted["manifest_receipt_sha256"]
+
+
+def test_losing_concurrent_sec_manifest_does_not_publish_events(tmp_path):
+    import sqlite3
+
+    from drift.information.collect import collect_sec_history
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+
+    def root(n):
+        return {
+            "filings": {
+                "recent": {
+                    "form": ["8-K"],
+                    "accessionNumber": [f"0000320193-26-00000{n}"],
+                    "acceptanceDateTime": ["2026-11-27T12:00:00Z"],
+                    "items": ["2.02"],
+                    "primaryDocument": [f"filing{n}.htm"],
+                },
+                "files": [],
+            }
+        }
+
+    db = tmp_path / "research.sqlite"
+
+    def loser(request):
+        with (
+            Store(db) as other,
+            httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(200, json=root(1))
+                )
+            ) as winner,
+        ):
+            collect_sec_history(other, "AAPL", client=winner, clock=lambda: now)
+        return httpx.Response(200, json=root(2))
+
+    with (
+        Store(db) as store,
+        httpx.Client(transport=httpx.MockTransport(loser)) as client,
+    ):
+        with pytest.raises(sqlite3.IntegrityError):
+            collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        ids = {e["event_id"] for e in review(store, now, "daily")["evidence"]}
+    assert ids == {"sec:AAPL:0000320193-26-000001"}

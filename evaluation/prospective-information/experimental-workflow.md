@@ -25,7 +25,12 @@ application marker, a source-tree path, or a known prospective-state path.
 Copies of the government responses and their hashes remain in that state. A
 receipt-key hash is SHA-256 over the source label, a zero byte, and response
 bytes; `body_sha256` hashes only the response bytes. These hashes detect
-changes in retained bytes; they do not authenticate their provider.
+changes in retained bytes; they do not authenticate their provider. Normalized
+events are re-derived from retained response bytes before recording and review;
+SEC filing and exhibit excerpts must also reproduce their linked parent chain.
+Older cache records without the needed parent linkage fail closed. Keep them as
+historical evidence and re-collect into a separate cache rather than inventing
+a past receipt or rewriting the original record.
 
 The SEC collector reads current submissions for one configured company and
 detects 8-K Item 2.02 metadata. The separate history command pins a received
@@ -43,7 +48,8 @@ bounded set of current entries, not complete archives. BLS feed timestamps are
 not verified release times. Revisions to BLS data require retained vintage
 records; downloaded current bytes cannot authenticate prior vintages. Duplicate
 content is retained once; changed normalized event content gets a new version.
-Changes can also reflect parser changes, not solely provider revisions. `changes`
+Each observed transition is retained, including a return to an earlier
+normalized revision. Changes can also reflect parser changes, not solely provider revisions. `changes`
 reports versions whose availability is in `(since, as_of]`; it does not create
 or schedule a reassessment. The context adapter keeps at most three recent
 items per source and symbol and reports the omitted count.
@@ -55,7 +61,9 @@ Use `--mode reassessment --event-id EVENT` for one available event. A matching
 `submit-decision --book BOOK --proposal PROPOSAL.json` accepts only a scripted,
 simulated proposal tied to the unchanged review head. It does not run a model,
 authenticate a model response, or prove that an external decision-maker read
-the exported context. Both commands still require the top-level `--state`.
+the exported context. The proposal must name the symbol selected in the review.
+The gate applies to this bridge, not to direct calls to the portfolio manager.
+Both commands still require the top-level `--state`.
 
 Only SEC, Fed and BLS sources are accepted in this cache. Alpaca News rights for
 retention and hosted-model use are not established; the cache rejects it. News

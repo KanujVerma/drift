@@ -103,6 +103,14 @@ def collect_sec_history(
         "FROM sec_history WHERE symbol = ?",
         (symbol,),
     ).fetchone()
+    if state is not None:
+        generation_receipt = store.db.execute(
+            "SELECT manifest_receipt, received_at FROM sec_history_manifests "
+            "WHERE symbol = ? AND generation = ?",
+            (symbol, state[2]),
+        ).fetchone()
+        if generation_receipt is None or generation_receipt[0] != state[0]:
+            raise ValueError("SEC manifest generation receipt missing")
     if state is None or restart:
         if state is not None:
             old = store.db.execute(
@@ -129,7 +137,6 @@ def collect_sec_history(
         payload = json.loads(body)
         _sec_file_names(payload, cik)
         events = sec_events(symbol, cik, payload, received)
-        store.record("sec", body, received, events)
         digest = hashlib.sha256(b"sec\0" + body).hexdigest()
         generation = uuid4().hex
         with store.db:
@@ -147,6 +154,11 @@ def collect_sec_history(
                 )
                 if cursor.rowcount != 1:
                     raise ValueError("SEC history state changed")
+            store._record("sec", body, received, events)
+            store.db.execute(
+                "INSERT INTO sec_history_manifests VALUES (?, ?, ?, ?)",
+                (generation, symbol, digest, received.astimezone(UTC).isoformat()),
+            )
         state = (digest, 0, generation)
     digest, index, generation = state
     manifest = store.db.execute(
@@ -158,6 +170,18 @@ def collect_sec_history(
         or hashlib.sha256(b"sec\0" + manifest[2]).hexdigest() != digest
     ):
         raise ValueError("SEC history manifest receipt invalid")
+    generation_receipt = store.db.execute(
+        "SELECT manifest_receipt, received_at FROM sec_history_manifests "
+        "WHERE symbol = ? AND generation = ?",
+        (symbol, generation),
+    ).fetchone()
+    if (
+        generation_receipt is None
+        or generation_receipt[0] != digest
+        or datetime.fromisoformat(generation_receipt[1])
+        < datetime.fromisoformat(manifest[1])
+    ):
+        raise ValueError("SEC manifest generation receipt invalid")
     pages = _sec_file_names(json.loads(manifest[2]), cik)
     if not isinstance(index, int) or not 0 <= index <= len(pages):
         raise ValueError("SEC history cursor invalid")
@@ -169,8 +193,16 @@ def collect_sec_history(
         received = clock()
         raw_page = json.loads(body)
         events = sec_events(symbol, cik, {"filings": {"recent": raw_page}}, received)
-        store.record("sec", body, received, events)
         with store.db:
+            cursor = store.db.execute(
+                "UPDATE sec_history SET next_index = ? "
+                "WHERE symbol = ? AND manifest_receipt = ? AND next_index = ? "
+                "AND generation = ?",
+                (index + 1, symbol, digest, index, generation),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("SEC history state changed")
+            store._record("sec", body, received, events)
             page_receipt = hashlib.sha256(b"sec\0" + body).hexdigest()
             store.db.execute(
                 "INSERT INTO sec_history_pages "
@@ -187,20 +219,12 @@ def collect_sec_history(
                     received.astimezone(UTC).isoformat(),
                 ),
             )
-            cursor = store.db.execute(
-                "UPDATE sec_history SET next_index = ? "
-                "WHERE symbol = ? AND manifest_receipt = ? AND next_index = ? "
-                "AND generation = ?",
-                (index + 1, symbol, digest, index, generation),
-            )
-            if cursor.rowcount != 1:
-                raise ValueError("SEC history state changed")
         index += 1
         fetched += 1
     return {
         "symbol": symbol,
         "manifest_receipt_sha256": digest,
-        "manifest_received_at": manifest[1],
+        "manifest_received_at": generation_receipt[1],
         "pages_fetched": fetched,
         "next_index": index,
         "total_pages": len(pages),
@@ -274,6 +298,9 @@ def collect_sec_text(
     if not isinstance(selected, list) or len(selected) != 1:
         raise ValueError("SEC event is not available")
     row = selected[0]
+    from drift.information.binding import sec_metadata_ancestor
+
+    row = sec_metadata_ancestor(store, row)
     match = re.fullmatch(r"sec:([A-Z]{1,5}):(\d{10}-\d{2}-\d{6})", event_id)
     if match is None or match.group(1) not in universe_by_symbol():
         raise ValueError("invalid SEC event identity")
@@ -299,8 +326,19 @@ def collect_sec_text(
     excerpt = filing_excerpt(raw.decode("utf-8", errors="replace"))
     if not excerpt.casefold().startswith("item 2.02"):
         raise ValueError("primary filing did not contain an identifiable item 2.02")
-    source_at = datetime.fromisoformat(row["source_at"])
-    if received < datetime.fromisoformat(row["available_at"]):
+    source_time = row.get("source_at")
+    available_time = row.get("available_at")
+    summary = row.get("summary")
+    parent_receipt = row.get("receipt_key_sha256")
+    if not all(
+        isinstance(x, str)
+        for x in (source_time, available_time, summary, parent_receipt)
+    ):
+        raise ValueError("SEC metadata fields are invalid")
+    assert isinstance(source_time, str) and isinstance(available_time, str)
+    assert isinstance(summary, str) and isinstance(parent_receipt, str)
+    source_at = datetime.fromisoformat(source_time)
+    if received < datetime.fromisoformat(available_time):
         raise ValueError("filing receipt precedes the parent event")
     event = Event(
         event_id=event_id,
@@ -310,8 +348,9 @@ def collect_sec_text(
         received_at=received,
         available_at=max(source_at, received),
         url=url,
-        summary=f"{row['summary'].split(' Excerpt: ')[0]} Excerpt: {excerpt}",
+        summary=f"{summary.split(' Excerpt: ')[0]} Excerpt: {excerpt}",
         classification="announcement",
+        parent_receipt_key_sha256=parent_receipt,
         limitations="Primary filing excerpt only; "
         "not the full filing or attached earnings exhibit. SEC acceptance is "
         "not a verified publication time; source content is untrusted.",

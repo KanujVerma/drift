@@ -12,7 +12,22 @@ from drift.information.workflow import (
 NOW = datetime(2026, 11, 29, 10, tzinfo=UTC)
 
 
+def _fed_fixture(entries):
+    from email.utils import format_datetime
+    from xml.sax.saxutils import escape
+
+    items = "".join(
+        f"<item><guid>{escape(identity)}</guid><title>{escape(title)}</title>"
+        f"<link>https://www.federalreserve.gov/{escape(identity)}</link>"
+        f"<pubDate>{format_datetime(stamp, usegmt=True)}</pubDate></item>"
+        for identity, title, stamp in entries
+    )
+    return f"<rss><channel>{items}</channel></rss>".encode()
+
+
 def test_fed_and_bls_receipt_and_revision_are_visible_only_after_receipt(tmp_path):
+    from drift.information.workflow import changes
+
     fed = b"""<rss>
 <channel>
 <item>
@@ -54,6 +69,7 @@ https://www.federalreserve.gov/newsevents/pressreleases/monetary20261118a.htm
             feed_events("fed", fed, NOW + timedelta(minutes=1)),
         )
         assert len(review(store, NOW + timedelta(minutes=1), "daily")["evidence"]) == 2
+        assert changes(store, NOW, NOW + timedelta(minutes=1)) == []
         revised = fed.replace(b"FOMC statement", b"Revised FOMC statement")
         later = NOW + timedelta(minutes=2)
         store.record("fed", revised, later, feed_events("fed", revised, later))
@@ -77,9 +93,35 @@ https://www.federalreserve.gov/newsevents/pressreleases/monetary20261118a.htm
         assert [row["event_id"] for row in targeted["evidence"]] == ["fed:fed-1"]
 
 
+def test_reverting_a_source_revision_is_visible_and_reported_as_change(tmp_path):
+    from drift.information.workflow import changes
+
+    original = b"""<rss><channel><item><guid>fed-1</guid><title>Original</title>
+    <link>https://www.federalreserve.gov/example</link>
+    <pubDate>Wed, 18 Nov 2026 19:00:00 GMT</pubDate></item></channel></rss>"""
+    revised = original.replace(b"Original", b"Changed")
+    with Store(tmp_path / "research.sqlite") as store:
+        for i, body in enumerate((original, revised, original)):
+            stamp = NOW + timedelta(minutes=i)
+            store.record("fed", body, stamp, feed_events("fed", body, stamp))
+        assert (
+            review(store, NOW + timedelta(minutes=1), "daily")["evidence"][0]["summary"]
+            == "Changed"
+        )
+        assert (
+            review(store, NOW + timedelta(minutes=2), "daily")["evidence"][0]["summary"]
+            == "Original"
+        )
+        assert changes(
+            store, NOW + timedelta(minutes=1), NOW + timedelta(minutes=2)
+        ) == ["fed:fed-1"]
+
+
 def test_sec_earnings_detection_uses_item_and_preserves_acceptance_and_receipt(
     tmp_path,
 ):
+    import json
+
     payload = {
         "filings": {
             "recent": {
@@ -97,10 +139,37 @@ def test_sec_earnings_detection_uses_item_and_preserves_acceptance_and_receipt(
     assert events[0].available_at == NOW
     assert "acceptance" in events[0].limitations
     with Store(tmp_path / "research.sqlite") as store:
-        store.record("sec", b"fixture", NOW, events)
+        store.record("sec", json.dumps(payload).encode(), NOW, events)
         context = review(store, NOW, "reassessment", event_id=events[0].event_id)
         assert context["evidence"][0]["symbol"] == "AAPL"
         assert context["evidence"][0]["classification"] == "announcement"
+
+
+def test_sec_metadata_cannot_claim_a_fact_absent_from_its_receipt(tmp_path):
+    import json
+    from dataclasses import replace
+
+    payload = {
+        "filings": {
+            "recent": {
+                "form": ["8-K"],
+                "accessionNumber": ["0000320193-26-000001"],
+                "acceptanceDateTime": ["2026-11-27T12:00:00Z"],
+                "items": ["2.02"],
+                "primaryDocument": ["release.htm"],
+            }
+        }
+    }
+    (event,) = sec_events("AAPL", "0000320193", payload, NOW)
+    with Store(tmp_path / "research.sqlite") as store:
+        with pytest.raises(ValueError, match="source.*deriv"):
+            store.record(
+                "sec",
+                json.dumps(payload).encode(),
+                NOW,
+                (replace(event, summary="Invented earnings surprise"),),
+            )
+        assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
 
 
 def test_untrusted_feed_links_and_undated_items_fail_closed():
@@ -153,25 +222,13 @@ def test_bls_atom_uses_published_and_revision_times():
 
 
 def test_daily_context_limits_old_events_and_reassessment_selects_one(tmp_path):
-    from drift.information.workflow import Event, decision_context
+    from drift.information.workflow import decision_context
 
     with Store(tmp_path / "research.sqlite") as store:
-        events = tuple(
-            Event(
-                event_id=f"fed:{i}",
-                source="fed",
-                symbol=None,
-                source_at=NOW - timedelta(days=i),
-                received_at=NOW,
-                available_at=NOW,
-                url=f"https://www.federalreserve.gov/{i}",
-                summary=f"announcement {i}",
-                classification="announcement",
-                limitations="fixture",
-            )
-            for i in range(5)
+        body = _fed_fixture(
+            [(str(i), f"announcement {i}", NOW - timedelta(days=i)) for i in range(5)]
         )
-        store.record("fed", b"fixture", NOW, events)
+        store.record("fed", body, NOW, feed_events("fed", body, NOW))
         context = decision_context(store, {"book": {"cash": "10000"}}, NOW, "daily")
         assert context["book"]["cash"] == "10000"
         assert len(context["research_information"]["evidence"]) == 3
@@ -184,23 +241,12 @@ def test_daily_context_limits_old_events_and_reassessment_selects_one(tmp_path):
 
 
 def test_new_event_detection_respects_both_receipt_and_source_clock(tmp_path):
-    from drift.information.workflow import Event, changes
+    from drift.information.workflow import changes
 
     future = NOW + timedelta(minutes=5)
-    event = Event(
-        event_id="fed:future",
-        source="fed",
-        symbol=None,
-        source_at=future,
-        received_at=NOW,
-        available_at=future,
-        url="https://www.federalreserve.gov/example",
-        summary="future",
-        classification="announcement",
-        limitations="fixture",
-    )
+    body = _fed_fixture([("future", "future", future)])
     with Store(tmp_path / "research.sqlite") as store:
-        store.record("fed", b"future", NOW, (event,))
+        store.record("fed", body, NOW, feed_events("fed", body, NOW))
         assert changes(store, NOW - timedelta(seconds=1), NOW) == []
         assert changes(store, NOW, future) == ["fed:future"]
 
@@ -245,22 +291,9 @@ def test_feed_rejects_dtd_in_untrusted_xml():
 def test_review_rejects_a_changed_normalized_payload_even_with_valid_receipt(tmp_path):
     import json
 
-    from drift.information.workflow import Event
-
-    event = Event(
-        event_id="fed:tamper",
-        source="fed",
-        symbol=None,
-        source_at=NOW,
-        received_at=NOW,
-        available_at=NOW,
-        url="https://www.federalreserve.gov/example",
-        summary="Original announcement",
-        classification="announcement",
-        limitations="fixture",
-    )
+    body = _fed_fixture([("tamper", "Original announcement", NOW)])
     with Store(tmp_path / "research.sqlite") as store:
-        store.record("fed", b"original bytes", NOW, (event,))
+        store.record("fed", body, NOW, feed_events("fed", body, NOW))
         raw = json.loads(store.db.execute("SELECT payload FROM versions").fetchone()[0])
         raw["summary"] = "Invented announcement"
         store.db.execute("UPDATE versions SET payload = ?", (json.dumps(raw),))
@@ -269,30 +302,42 @@ def test_review_rejects_a_changed_normalized_payload_even_with_valid_receipt(tmp
             review(store, NOW, "daily")
 
 
-def test_review_refuses_tampered_availability_before_receipt(tmp_path):
+def test_review_rejects_forged_normalized_event_even_if_revision_hash_is_recomputed(
+    tmp_path,
+):
+    import hashlib
     import json
 
-    from drift.information.workflow import Event
-
-    event = Event(
-        event_id="fed:early",
-        source="fed",
-        symbol=None,
-        source_at=NOW,
-        received_at=NOW,
-        available_at=NOW,
-        url="https://www.federalreserve.gov/example",
-        summary="Announcement",
-        classification="announcement",
-        limitations="fixture",
-    )
+    body = _fed_fixture([("forged", "Original announcement", NOW)])
     with Store(tmp_path / "research.sqlite") as store:
-        store.record("fed", b"original bytes", NOW, (event,))
+        store.record("fed", body, NOW, feed_events("fed", body, NOW))
         raw = json.loads(store.db.execute("SELECT payload FROM versions").fetchone()[0])
-        raw["available_at"] = (NOW - timedelta(hours=1)).isoformat()
+        raw["summary"] = "Invented announcement"
+        core = {
+            k: v for k, v in raw.items() if k not in {"received_at", "available_at"}
+        }
+        forged_revision = hashlib.sha256(
+            json.dumps(core, sort_keys=True).encode()
+        ).hexdigest()
         store.db.execute(
-            "UPDATE versions SET payload = ?, available_at = ?",
-            (json.dumps(raw), raw["available_at"]),
+            "UPDATE versions SET payload = ?, revision = ?",
+            (json.dumps(raw), forged_revision),
+        )
+        store.db.execute(
+            "UPDATE version_observations SET revision = ?", (forged_revision,)
+        )
+        store.db.commit()
+        with pytest.raises(ValueError, match="source.*deriv"):
+            review(store, NOW, "daily")
+
+
+def test_review_refuses_tampered_availability_before_receipt(tmp_path):
+    body = _fed_fixture([("early", "Announcement", NOW)])
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", body, NOW, feed_events("fed", body, NOW))
+        store.db.execute(
+            "UPDATE version_observations SET available_at = ?",
+            ((NOW - timedelta(hours=1)).isoformat(),),
         )
         store.db.commit()
         with pytest.raises(ValueError, match="availability"):
@@ -300,30 +345,13 @@ def test_review_refuses_tampered_availability_before_receipt(tmp_path):
 
 
 def test_review_refuses_backdated_receipt_against_original_receipt(tmp_path):
-    import json
-
-    from drift.information.workflow import Event
-
-    event = Event(
-        event_id="fed:backdated",
-        source="fed",
-        symbol=None,
-        source_at=NOW - timedelta(hours=2),
-        received_at=NOW,
-        available_at=NOW,
-        url="https://www.federalreserve.gov/example",
-        summary="Announcement",
-        classification="announcement",
-        limitations="fixture",
-    )
+    body = _fed_fixture([("backdated", "Announcement", NOW - timedelta(hours=2))])
     with Store(tmp_path / "research.sqlite") as store:
-        store.record("fed", b"original bytes", NOW, (event,))
-        raw = json.loads(store.db.execute("SELECT payload FROM versions").fetchone()[0])
+        store.record("fed", body, NOW, feed_events("fed", body, NOW))
         earlier = (NOW - timedelta(hours=1)).isoformat()
-        raw["received_at"] = raw["available_at"] = earlier
         store.db.execute(
-            "UPDATE versions SET payload = ?, received_at = ?, available_at = ?",
-            (json.dumps(raw), earlier, earlier),
+            "UPDATE version_observations SET received_at = ?, available_at = ?",
+            (earlier, earlier),
         )
         store.db.commit()
         with pytest.raises(ValueError, match="receipt"):

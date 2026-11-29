@@ -233,6 +233,12 @@ class Store:
                 PRIMARY KEY (event_id, revision),
                 FOREIGN KEY(receipt_hash) REFERENCES receipts(hash)
             );
+            CREATE TABLE IF NOT EXISTS version_observations (
+                sequence INTEGER PRIMARY KEY, event_id TEXT NOT NULL,
+                revision TEXT NOT NULL, received_at TEXT NOT NULL,
+                available_at TEXT NOT NULL, receipt_hash TEXT NOT NULL,
+                UNIQUE(event_id, revision, received_at, available_at, receipt_hash)
+            );
             CREATE TABLE IF NOT EXISTS sec_history (
                 symbol TEXT PRIMARY KEY, manifest_receipt TEXT NOT NULL,
                 next_index INTEGER NOT NULL, generation TEXT NOT NULL
@@ -244,7 +250,18 @@ class Store:
                 page_name TEXT NOT NULL, receipt_hash TEXT NOT NULL,
                 received_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sec_history_manifests (
+                generation TEXT PRIMARY KEY, symbol TEXT NOT NULL,
+                manifest_receipt TEXT NOT NULL, received_at TEXT NOT NULL
+            );
         """)
+        self.db.execute(
+            "INSERT OR IGNORE INTO version_observations "
+            "(event_id, revision, received_at, available_at, receipt_hash) "
+            "SELECT event_id, revision, received_at, available_at, receipt_hash "
+            "FROM versions"
+        )
+        self.db.commit()
 
     def __enter__(self) -> Store:
         return self
@@ -253,6 +270,12 @@ class Store:
         self.db.close()
 
     def record(
+        self, source: str, body: bytes, received: datetime, events: tuple[Event, ...]
+    ) -> None:
+        with self.db:
+            self._record(source, body, received, events)
+
+    def _record(
         self, source: str, body: bytes, received: datetime, events: tuple[Event, ...]
     ) -> None:
         received = _aware(received)
@@ -272,39 +295,61 @@ class Store:
                 raise ValueError("event availability precedes its source or receipt")
             if not event.event_id.startswith(source + ":"):
                 raise ValueError("event identity does not match source")
+            from drift.information.binding import verify_source_event
+
+            verify_source_event(self, body, event)
         digest = hashlib.sha256(source.encode() + b"\0" + body).hexdigest()
-        with self.db:
+        self.db.execute(
+            "INSERT OR IGNORE INTO receipts VALUES (?, ?, ?, ?)",
+            (digest, source, received.isoformat(), body),
+        )
+        for event in events:
+            raw = asdict(event)
+            for key in (
+                "source_at",
+                "source_updated_at",
+                "received_at",
+                "available_at",
+            ):
+                if raw[key] is not None:
+                    raw[key] = _aware(raw[key]).isoformat()
+            revision_fields = {
+                k: v for k, v in raw.items() if k not in {"received_at", "available_at"}
+            }
+            revision = hashlib.sha256(
+                json.dumps(revision_fields, sort_keys=True).encode()
+            ).hexdigest()
             self.db.execute(
-                "INSERT OR IGNORE INTO receipts VALUES (?, ?, ?, ?)",
-                (digest, source, received.isoformat(), body),
+                "INSERT OR IGNORE INTO versions VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    event.event_id,
+                    revision,
+                    received.isoformat(),
+                    _aware(event.available_at).isoformat(),
+                    digest,
+                    json.dumps(raw, sort_keys=True),
+                ),
             )
-            for event in events:
-                raw = asdict(event)
-                for key in (
-                    "source_at",
-                    "source_updated_at",
-                    "received_at",
-                    "available_at",
-                ):
-                    if raw[key] is not None:
-                        raw[key] = _aware(raw[key]).isoformat()
-                revision_fields = {
-                    k: v
-                    for k, v in raw.items()
-                    if k not in {"received_at", "available_at"}
-                }
-                revision = hashlib.sha256(
-                    json.dumps(revision_fields, sort_keys=True).encode()
-                ).hexdigest()
+            prior = self.db.execute(
+                "SELECT revision, received_at FROM version_observations "
+                "WHERE event_id = ? ORDER BY received_at DESC, sequence DESC LIMIT 1",
+                (event.event_id,),
+            ).fetchone()
+            if prior is not None and received < _aware(
+                datetime.fromisoformat(prior[1])
+            ):
+                raise ValueError("event receipt precedes a later recorded observation")
+            if prior is None or prior[0] != revision:
                 self.db.execute(
-                    "INSERT OR IGNORE INTO versions VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO version_observations "
+                    "(event_id, revision, received_at, available_at, receipt_hash) "
+                    "VALUES (?, ?, ?, ?, ?)",
                     (
                         event.event_id,
                         revision,
                         received.isoformat(),
                         _aware(event.available_at).isoformat(),
                         digest,
-                        json.dumps(raw, sort_keys=True),
                     ),
                 )
 
@@ -318,16 +363,27 @@ def review(
     ):
         raise ValueError("reassessment requires an event id")
     rows = store.db.execute(
-        "SELECT event_id, revision, received_at, available_at, receipt_hash, "
-        "payload FROM versions "
-        "WHERE available_at <= ? ORDER BY received_at, revision",
+        "SELECT o.event_id, o.revision, o.received_at, o.available_at, o.receipt_hash, "
+        "v.payload, v.received_at, v.available_at FROM version_observations o "
+        "JOIN versions v ON v.event_id = o.event_id AND v.revision = o.revision "
+        "WHERE o.available_at <= ? ORDER BY o.received_at, o.sequence",
         (as_of.isoformat(),),
     ).fetchall()
     latest: dict[str, dict[str, object]] = {}
     body_hashes: dict[str, str] = {}
     receipt_sources: dict[str, str] = {}
     receipt_times: dict[str, datetime] = {}
-    for identity, revision, received, available, receipt, payload in rows:
+    receipt_bodies: dict[str, bytes] = {}
+    for (
+        identity,
+        revision,
+        received,
+        available,
+        receipt,
+        payload,
+        original_received,
+        original_available,
+    ) in rows:
         if event_id is not None and identity != event_id:
             continue
         value = json.loads(payload)
@@ -342,8 +398,8 @@ def review(
         if (
             revision != actual_revision
             or value.get("event_id") != identity
-            or value.get("received_at") != received
-            or value.get("available_at") != available
+            or value.get("received_at") != original_received
+            or value.get("available_at") != original_available
         ):
             raise ValueError("event revision mismatch")
         try:
@@ -359,6 +415,8 @@ def review(
                 raise ValueError("event availability precedes source or receipt")
         except (KeyError, TypeError) as error:
             raise ValueError("invalid event availability") from error
+        value["received_at"] = received
+        value["available_at"] = available
         value["receipt_key_sha256"] = receipt
         if receipt not in body_hashes:
             found = store.db.execute(
@@ -373,10 +431,16 @@ def review(
             body_hashes[receipt] = hashlib.sha256(body).hexdigest()
             receipt_sources[receipt] = source
             receipt_times[receipt] = _aware(datetime.fromisoformat(first_received))
+            receipt_bodies[receipt] = body
         if receipt_sources[receipt] != value.get("source"):
             raise ValueError("event receipt source mismatch")
         if _aware(datetime.fromisoformat(received)) < receipt_times[receipt]:
             raise ValueError("event precedes its stored receipt")
+        from drift.information.binding import _event, verify_source_event
+
+        source_value = dict(value)
+        source_value.pop("receipt_key_sha256")
+        verify_source_event(store, receipt_bodies[receipt], _event(source_value))
         value["body_sha256"] = body_hashes[receipt]
         latest[identity] = value
     return {
@@ -426,7 +490,7 @@ def changes(store: Store, since: datetime, as_of: datetime) -> list[str]:
     if since > as_of:
         raise ValueError("change window is inverted")
     rows = store.db.execute(
-        "SELECT DISTINCT event_id FROM versions WHERE available_at > ? "
+        "SELECT DISTINCT event_id FROM version_observations WHERE available_at > ? "
         "AND available_at <= ? ORDER BY event_id",
         (since.isoformat(), as_of.isoformat()),
     ).fetchall()

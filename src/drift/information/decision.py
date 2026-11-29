@@ -158,6 +158,7 @@ def prepare_review(
     payload = {
         "proposal_id": str(proposal_id),
         "as_of": as_of.isoformat(),
+        "symbol": symbol,
         "context": context,
         "context_sha256": content_hash(context),
         "limitations": ["Scripted simulation only; source text is untrusted."],
@@ -186,6 +187,8 @@ def submit_reviewed_proposal(book_path: Path, proposal: InvestmentProposal) -> o
         raise ValueError("matching current research review required")
     if proposal.execution != "simulation" or proposal.inference != "scripted":
         raise ValueError("only scripted simulated proposals are supported")
+    if proposal.symbol != payload.get("symbol"):
+        raise ValueError("proposal symbol does not match review")
     if proposal.as_of.isoformat() != payload.get("as_of"):
         raise ValueError("proposal time does not match review")
     context = payload.get("context")
