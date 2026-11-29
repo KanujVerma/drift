@@ -1,6 +1,8 @@
 """A first price-only review binds citations without exposing source text."""
 
 import json
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from test_information_request_budget import CUTOFF
@@ -13,7 +15,18 @@ from drift.manager.book import thaw
 from drift.manager.service import PortfolioManager
 
 
-def test_first_price_review_isolated_and_reservable(tmp_path):
+def _mapping(value: object) -> dict[str, Any]:
+    assert isinstance(value, dict)
+    assert all(isinstance(key, str) for key in value)
+    return cast(dict[str, Any], value)
+
+
+def _rows(value: object) -> list[dict[str, Any]]:
+    assert isinstance(value, list)
+    return [_mapping(row) for row in value]
+
+
+def test_first_price_review_isolated_and_reservable(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from drift.information.price_context import prepare_price_review
@@ -36,10 +49,12 @@ def test_first_price_review_isolated_and_reservable(tmp_path):
     event = SQLiteLedger.open_existing(book).verified_events()[-1]
     payload = thaw(event.payload)
     assert payload["arm"] == "price"
-    assert secret in payload["citation_map"].values()
+    citation_map = _mapping(payload["citation_map"])
+    context = _mapping(payload["context"])
+    assert secret in citation_map.values()
     assert secret not in json.dumps(payload["context"])
-    assert {row["evidence_id"] for row in payload["context"]["evidence"]} == set(
-        payload["citation_map"]
+    assert {row["evidence_id"] for row in _rows(context["evidence"])} == set(
+        citation_map
     )
     assert (
         reserve_request(book, CUTOFF + timedelta(seconds=1))["review_hash"]
@@ -47,7 +62,7 @@ def test_first_price_review_isolated_and_reservable(tmp_path):
     )
 
 
-def test_price_review_refuses_unverified_prior_decisions(tmp_path):
+def test_price_review_refuses_unverified_prior_decisions(tmp_path: Path) -> None:
     from drift.information.price_context import prepare_price_review
 
     _, book = _books(tmp_path)
@@ -58,7 +73,7 @@ def test_price_review_refuses_unverified_prior_decisions(tmp_path):
     assert SQLiteLedger.open_existing(book).verified_events()[-1].event_hash == before
 
 
-def test_distinct_offline_reviews_share_a_reservation_authority(tmp_path):
+def test_distinct_offline_reviews_share_a_reservation_authority(tmp_path: Path) -> None:
     from datetime import UTC, datetime, timedelta
 
     from test_information_decision import _feed
@@ -114,10 +129,10 @@ def test_distinct_offline_reviews_share_a_reservation_authority(tmp_path):
             book, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
         )
         assert decision["request_status"] == "scripted_no_model_call"
-        assert decision["decision"]["status"] == "accepted"
+        assert _mapping(decision["decision"])["status"] == "accepted"
 
 
-def test_price_review_rejects_other_request_history(tmp_path):
+def test_price_review_rejects_other_request_history(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from test_manager_cycle import OPEN
@@ -141,7 +156,7 @@ def test_price_review_rejects_other_request_history(tmp_path):
         prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
 
 
-def test_price_reservation_refuses_a_research_review(tmp_path):
+def test_price_reservation_refuses_a_research_review(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from drift.information.decision import prepare_review
@@ -162,7 +177,7 @@ def test_price_reservation_refuses_a_research_review(tmp_path):
         reserve_pair_attempt(budget, "price", CUTOFF)
 
 
-def test_scripted_price_trade_translates_citation_to_its_source(tmp_path):
+def test_scripted_price_trade_translates_citation_to_its_source(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from drift.information.price_context import prepare_price_review
@@ -173,7 +188,7 @@ def test_scripted_price_trade_translates_citation_to_its_source(tmp_path):
     review = prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
     citation = next(
         row["evidence_id"]
-        for row in review["context"]["evidence"]
+        for row in _rows(_mapping(review["context"])["evidence"])
         if row["symbol"] == "ACME" and row["price"] == "100"
     )
     reserve_request(book, CUTOFF + timedelta(seconds=1))
@@ -186,25 +201,26 @@ def test_scripted_price_trade_translates_citation_to_its_source(tmp_path):
     result = submit_reserved_scripted_proposal(
         book, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
     )
-    assert result["decision"]["status"] == "accepted"
+    assert _mapping(result["decision"])["status"] == "accepted"
     event = SQLiteLedger.open_existing(book).verified_events()[-1]
-    assert thaw(event.payload)["proposal"]["evidence_ids"] == ["ev-close"]
+    assert _mapping(thaw(event.payload)["proposal"])["evidence_ids"] == ["ev-close"]
 
 
 @pytest.mark.parametrize("bad_source", ["ev-fund", "ev-stale"])
 def test_price_citation_map_cannot_be_changed_to_another_source(
-    tmp_path, monkeypatch, bad_source
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_source: str
+) -> None:
     from datetime import timedelta
 
     from drift.information import price_context
     from drift.information.study_model import submit_reserved_scripted_proposal
+    from drift.manager.book import append_manager_event
     from drift.manager.models import ExitCondition
 
     _, book = _books(tmp_path)
-    append = price_context.append_manager_event
+    append = append_manager_event
 
-    def altered_append(*args, **kwargs):
+    def altered_append(*args: Any, **kwargs: Any) -> Any:
         payload = kwargs["payload"]
         alias = next(
             k for k, source in payload["citation_map"].items() if source == "ev-close"
@@ -216,7 +232,7 @@ def test_price_citation_map_cannot_be_changed_to_another_source(
     review = price_context.prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
     citation = next(
         row["evidence_id"]
-        for row in review["context"]["evidence"]
+        for row in _rows(_mapping(review["context"])["evidence"])
         if row["symbol"] == "ACME" and row["price"] == "100"
     )
     reserve_request(book, CUTOFF + timedelta(seconds=1))
@@ -233,7 +249,7 @@ def test_price_citation_map_cannot_be_changed_to_another_source(
     assert SQLiteLedger.open_existing(book).verified_events()[-1].event_hash == head
 
 
-def test_research_reservation_refuses_a_price_review(tmp_path):
+def test_research_reservation_refuses_a_price_review(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
@@ -252,7 +268,7 @@ def test_research_reservation_refuses_a_price_review(tmp_path):
         reserve_pair_attempt(budget, "research", CUTOFF)
 
 
-def test_cited_price_decision_reaches_provisional_execution(tmp_path):
+def test_cited_price_decision_reaches_provisional_execution(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from test_information_study_execution import OBSERVED, RECEIVED, RECORDED, STAMP
@@ -280,7 +296,7 @@ def test_cited_price_decision_reaches_provisional_execution(tmp_path):
     review = prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
     alias = next(
         item["evidence_id"]
-        for item in review["context"]["evidence"]
+        for item in _rows(_mapping(review["context"])["evidence"])
         if item["symbol"] == "ACME" and item["price"] == "100"
     )
     reserve_request(book, CUTOFF + timedelta(seconds=1))
@@ -292,7 +308,7 @@ def test_cited_price_decision_reaches_provisional_execution(tmp_path):
     decision = submit_reserved_scripted_proposal(
         book, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
     )
-    assert decision["decision"]["status"] == "accepted"
+    assert _mapping(decision["decision"])["status"] == "accepted"
     body = json.dumps(
         {
             "trades": {
@@ -310,7 +326,7 @@ def test_cited_price_decision_reaches_provisional_execution(tmp_path):
     assert fill["total_fee"] == "1.999"
 
 
-def test_first_price_review_refuses_fill_hidden_in_mark(tmp_path):
+def test_first_price_review_refuses_fill_hidden_in_mark(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from test_manager_cycle import ACME, OPEN
@@ -318,6 +334,7 @@ def test_first_price_review_refuses_fill_hidden_in_mark(tmp_path):
     from drift.information.price_context import prepare_price_review
     from drift.manager.book import (
         MARK,
+        Json,
         append_manager_event,
         apply_fill_json,
         replay,
@@ -328,7 +345,7 @@ def test_first_price_review_refuses_fill_hidden_in_mark(tmp_path):
     ledger = SQLiteLedger(book, create_schema=False)
     events = ledger.verified_events()
     packet, _, _, _, book_id, kernel = replay(events)
-    fill = {
+    fill: dict[str, Json] = {
         "fill_price": "100",
         "quantity": 10,
         "security_id": str(ACME),
@@ -356,7 +373,7 @@ def test_first_price_review_refuses_fill_hidden_in_mark(tmp_path):
     assert ledger.verified_events()[-1].event_hash == before
 
 
-def test_first_review_can_start_on_a_later_declared_session(tmp_path):
+def test_first_review_can_start_on_a_later_declared_session(tmp_path: Path) -> None:
     from datetime import UTC, date, datetime
 
     from test_information_postclose import _study_mandate
@@ -372,4 +389,4 @@ def test_first_review_can_start_on_a_later_declared_session(tmp_path):
     PortfolioManager.open(book, packet, _study_mandate())
     later_cutoff = datetime(2026, 1, 6, 22, tzinfo=UTC)
     review = prepare_price_review(book, BUY_ID, later_cutoff, symbol="ACME")
-    assert review["context"]["as_of"] == later_cutoff.isoformat()
+    assert _mapping(review["context"])["as_of"] == later_cutoff.isoformat()

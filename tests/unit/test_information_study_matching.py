@@ -1,6 +1,8 @@
 """Read-only comparisons of synthetic, untrusted study inputs."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Literal
 
 import pytest
 from test_information_postclose import _study_mandate
@@ -14,15 +16,15 @@ from drift.manager.service import PortfolioManager
 
 
 def _books(
-    tmp_path,
+    tmp_path: Path,
     *,
-    extra=(),
-    bps=10,
-    no_prices=False,
-    benchmark=(),
-    left_cent=False,
-    right_cent=False,
-):
+    extra: tuple[EvidenceItem, ...] = (),
+    bps: int = 10,
+    no_prices: bool = False,
+    benchmark: tuple[BenchmarkPoint, ...] = (),
+    left_cent: bool = False,
+    right_cent: bool = False,
+) -> tuple[Path, Path]:
     left = tmp_path / "left"
     right = tmp_path / "right"
     left.mkdir()
@@ -66,7 +68,12 @@ def _books(
     return a, b
 
 
-def _extra(*, kind="observation", source="fixture", at=CUTOFF):
+def _extra(
+    *,
+    kind: Literal["fundamental", "observation", "news", "suggestion"] = "observation",
+    source: str = "fixture",
+    at: datetime = CUTOFF,
+) -> EvidenceItem:
     return EvidenceItem(
         evidence_id="additional-input",
         kind=kind,
@@ -81,7 +88,7 @@ def _extra(*, kind="observation", source="fixture", at=CUTOFF):
     )
 
 
-def test_identical_visible_inputs_match_without_mutation(tmp_path):
+def test_identical_visible_inputs_match_without_mutation(tmp_path: Path) -> None:
     from drift.information.study_matching import compare_price_inputs
 
     left, right = _books(tmp_path)
@@ -91,9 +98,12 @@ def test_identical_visible_inputs_match_without_mutation(tmp_path):
     ]
     result = compare_price_inputs(left, right, CUTOFF)
     assert result["status"] == "matched_provisional"
-    assert result["price_count"] > 0
+    count = result["price_count"]
+    assert isinstance(count, int) and count > 0
     assert result["heads"] == heads
-    assert any("unauthenticated" in value for value in result["limitations"])
+    limitations = result["limitations"]
+    assert isinstance(limitations, list)
+    assert any("unauthenticated" in value for value in limitations)
     assert heads == [
         SQLiteLedger.open_existing(p).verified_events()[-1].event_hash
         for p in (left, right)
@@ -103,17 +113,21 @@ def test_identical_visible_inputs_match_without_mutation(tmp_path):
 @pytest.mark.parametrize(
     "source", ["fixture", "alpaca-trade-invalidation", "alpaca-corporate-action"]
 )
-def test_visible_price_or_quality_difference_is_reported(tmp_path, source):
+def test_visible_price_or_quality_difference_is_reported(
+    tmp_path: Path, source: str
+) -> None:
     from drift.information.study_matching import compare_price_inputs
 
-    kind = "observation" if source == "fixture" else "news"
+    kind: Literal["observation", "news"] = (
+        "observation" if source == "fixture" else "news"
+    )
     left, right = _books(tmp_path, extra=(_extra(kind=kind, source=source),))
     result = compare_price_inputs(left, right, CUTOFF)
     assert result["status"] == "mismatch"
     assert result["matched"] is False
 
 
-def test_future_or_unrelated_research_is_not_a_price_difference(tmp_path):
+def test_future_or_unrelated_research_is_not_a_price_difference(tmp_path: Path) -> None:
     from drift.information.study_matching import compare_price_inputs
 
     left, right = _books(
@@ -128,14 +142,14 @@ def test_future_or_unrelated_research_is_not_a_price_difference(tmp_path):
     assert compare_price_inputs(left, right, CUTOFF)["status"] == "matched_provisional"
 
 
-def test_different_cost_scenario_is_mismatch(tmp_path):
+def test_different_cost_scenario_is_mismatch(tmp_path: Path) -> None:
     from drift.information.study_matching import compare_price_inputs
 
     left, right = _books(tmp_path, bps=25)
     assert compare_price_inputs(left, right, CUTOFF)["status"] == "mismatch"
 
 
-def test_same_file_and_hardlink_cannot_be_paired(tmp_path):
+def test_same_file_and_hardlink_cannot_be_paired(tmp_path: Path) -> None:
     from drift.information.study_matching import compare_price_inputs
 
     left, _ = _books(tmp_path)
@@ -146,7 +160,7 @@ def test_same_file_and_hardlink_cannot_be_paired(tmp_path):
             compare_price_inputs(left, right, CUTOFF)
 
 
-def test_cutoff_must_be_aware_and_declared(tmp_path):
+def test_cutoff_must_be_aware_and_declared(tmp_path: Path) -> None:
     from drift.information.study_matching import compare_price_inputs
 
     left, right = _books(tmp_path)
@@ -155,7 +169,7 @@ def test_cutoff_must_be_aware_and_declared(tmp_path):
             compare_price_inputs(left, right, cutoff)
 
 
-def test_missing_visible_prices_are_incomplete(tmp_path):
+def test_missing_visible_prices_are_incomplete(tmp_path: Path) -> None:
     from drift.information.study_matching import compare_price_inputs
 
     left, right = _books(tmp_path, no_prices=True)
@@ -164,7 +178,7 @@ def test_missing_visible_prices_are_incomplete(tmp_path):
     assert result["matched"] is False
 
 
-def test_visible_benchmark_difference_is_a_mismatch(tmp_path):
+def test_visible_benchmark_difference_is_a_mismatch(tmp_path: Path) -> None:
     from drift.information.study_matching import compare_price_inputs
 
     point = BenchmarkPoint(
@@ -173,7 +187,9 @@ def test_visible_benchmark_difference_is_a_mismatch(tmp_path):
     left, right = _books(tmp_path, benchmark=(point,))
     result = compare_price_inputs(left, right, CUTOFF)
     assert result["status"] == "mismatch"
-    assert "visible benchmark inputs differ" in result["reasons"]
+    reasons = result["reasons"]
+    assert isinstance(reasons, list)
+    assert "visible benchmark inputs differ" in reasons
 
 
 @pytest.mark.parametrize(
@@ -186,12 +202,14 @@ def test_visible_benchmark_difference_is_a_mismatch(tmp_path):
     ],
 )
 def test_effective_partial_sale_basis_rule_must_match(
-    tmp_path, left_cent, right_cent, expected
-):
+    tmp_path: Path, left_cent: bool, right_cent: bool, expected: str
+) -> None:
     from drift.information.study_matching import compare_price_inputs
 
     left, right = _books(tmp_path, left_cent=left_cent, right_cent=right_cent)
     result = compare_price_inputs(left, right, CUTOFF)
     assert result["status"] == expected
     if left_cent != right_cent:
-        assert "partial-sale accounting rules differ" in result["reasons"]
+        reasons = result["reasons"]
+        assert isinstance(reasons, list)
+        assert "partial-sale accounting rules differ" in reasons

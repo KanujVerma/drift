@@ -1,13 +1,32 @@
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, TypedDict, cast
 
 import httpx
 import pytest
 
 from drift.information.collect import collect
-from drift.information.workflow import Store, review
+from drift.information.workflow import Store
+from drift.information.workflow import review as _review
 
 
-def test_fetch_to_daily_context_retains_receipt_and_deduplicates(tmp_path):
+class ReviewResult(TypedDict):
+    evidence: list[dict[str, Any]]
+
+
+def review(
+    store: Store, as_of: datetime, mode: str, *, event_id: str | None = None
+) -> ReviewResult:
+    result = _review(store, as_of, mode, event_id=event_id)
+    evidence = result["evidence"]
+    assert isinstance(evidence, list)
+    assert all(isinstance(row, dict) for row in evidence)
+    return cast(ReviewResult, result)
+
+
+def test_fetch_to_daily_context_retains_receipt_and_deduplicates(
+    tmp_path: Path,
+) -> None:
     body = b"""<rss>
 <channel>
 <item>
@@ -38,7 +57,7 @@ https://www.federalreserve.gov/newsevents/pressreleases/monetary20261118a.htm
     assert context["evidence"][0]["received_at"] == when.isoformat()
 
 
-def test_http_failure_does_not_fabricate_a_receipt(tmp_path):
+def test_http_failure_does_not_fabricate_a_receipt(tmp_path: Path) -> None:
     transport = httpx.MockTransport(lambda request: httpx.Response(403))
     with (
         Store(tmp_path / "research.sqlite") as store,
@@ -61,10 +80,12 @@ def test_http_failure_does_not_fabricate_a_receipt(tmp_path):
         "qa..name@university.edu",
     ],
 )
-def test_sec_collection_requires_a_real_contact_before_network(tmp_path, contact):
+def test_sec_collection_requires_a_real_contact_before_network(
+    tmp_path: Path, contact: str | None
+) -> None:
     requests = []
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         return httpx.Response(500)
 
@@ -78,9 +99,11 @@ def test_sec_collection_requires_a_real_contact_before_network(tmp_path, contact
         assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
 
 
-def test_sec_collection_sends_supplied_contact_without_storing_it(tmp_path):
+def test_sec_collection_sends_supplied_contact_without_storing_it(
+    tmp_path: Path,
+) -> None:
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -90,7 +113,7 @@ def test_sec_collection_sends_supplied_contact_without_storing_it(tmp_path):
     root = {"cik": "0000320193", "tickers": ["AAPL"], "filings": {"recent": empty}}
     seen = []
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         seen.append(request.headers["User-Agent"])
         return httpx.Response(200, json=root)
 
@@ -114,7 +137,9 @@ def test_sec_collection_sends_supplied_contact_without_storing_it(tmp_path):
     assert b"qa@university.edu" not in (tmp_path / "research.sqlite").read_bytes()
 
 
-def test_sec_primary_text_becomes_available_only_after_its_own_receipt(tmp_path):
+def test_sec_primary_text_becomes_available_only_after_its_own_receipt(
+    tmp_path: Path,
+) -> None:
     import json
     from datetime import timedelta
 
@@ -163,7 +188,7 @@ def test_sec_primary_text_becomes_available_only_after_its_own_receipt(tmp_path)
     assert after["evidence"][0]["received_at"] == later.isoformat()
 
 
-def test_exhibit_refusal_preserves_primary_filing_history(tmp_path):
+def test_exhibit_refusal_preserves_primary_filing_history(tmp_path: Path) -> None:
     import json
     from datetime import timedelta
 
@@ -190,7 +215,7 @@ def test_exhibit_refusal_preserves_primary_filing_history(tmp_path):
         b"Press release</a></td></tr></table></body></html>"
     )
 
-    def respond(request):
+    def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=filing)
 
     with (
@@ -235,17 +260,20 @@ def test_exhibit_refusal_preserves_primary_filing_history(tmp_path):
     assert revisited["evidence"][0]["received_at"] == third.isoformat()
 
 
-def test_exhibit_collection_refuses_before_network_without_rights(tmp_path):
+def test_exhibit_collection_refuses_before_network_without_rights(
+    tmp_path: Path,
+) -> None:
     from drift.information.collect import collect_sec_exhibit
 
-    calls = []
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200)
+
     with (
         Store(tmp_path / "research.sqlite") as store,
-        httpx.Client(
-            transport=httpx.MockTransport(
-                lambda request: calls.append(request) or httpx.Response(200)
-            )
-        ) as client,
+        httpx.Client(transport=httpx.MockTransport(respond)) as client,
     ):
         before = store.db.execute("SELECT count(*) FROM receipts").fetchone()
         with pytest.raises(ValueError, match="rights"):
@@ -259,7 +287,7 @@ def test_exhibit_collection_refuses_before_network_without_rights(tmp_path):
     assert calls == []
 
 
-def test_exhibit_selection_requires_99_1_row():
+def test_exhibit_selection_requires_99_1_row() -> None:
     from drift.information.collect import _PressLinks
 
     parser = _PressLinks()
@@ -270,11 +298,11 @@ def test_exhibit_selection_requires_99_1_row():
     assert parser.links == []
 
 
-def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path):
+def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path: Path) -> None:
     from drift.information.collect import collect_sec_history
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -287,7 +315,7 @@ def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path):
         "filings": {"recent": empty, "files": [{"name": n} for n in names]},
     }
 
-    def page(n):
+    def page(n: int) -> dict[str, list[str]]:
         return {
             "form": ["8-K"],
             "accessionNumber": [f"0000320193-26-00000{n}"],
@@ -298,7 +326,7 @@ def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path):
 
     calls = []
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
         if request.url.path.endswith("CIK0000320193.json"):
             return httpx.Response(200, json=root)
@@ -359,11 +387,13 @@ def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path):
     assert all(row["received_at"] == now.isoformat() for row in context["evidence"])
 
 
-def test_sec_history_retries_only_failed_page_after_interruption(tmp_path):
+def test_sec_history_retries_only_failed_page_after_interruption(
+    tmp_path: Path,
+) -> None:
     from drift.information.collect import collect_sec_history
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -377,7 +407,7 @@ def test_sec_history_retries_only_failed_page_after_interruption(tmp_path):
     }
     calls = []
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         calls.append(path)
         if path.endswith("CIK0000320193.json"):
@@ -411,7 +441,9 @@ def test_sec_history_retries_only_failed_page_after_interruption(tmp_path):
     ]
 
 
-def test_sec_history_rejects_untrusted_page_names_before_following_them(tmp_path):
+def test_sec_history_rejects_untrusted_page_names_before_following_them(
+    tmp_path: Path,
+) -> None:
     from drift.information.collect import collect_sec_history
 
     root = {
@@ -420,7 +452,7 @@ def test_sec_history_rejects_untrusted_page_names_before_following_them(tmp_path
     }
     calls = []
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         calls.append(str(request.url))
         return httpx.Response(200, json=root)
 
@@ -436,10 +468,12 @@ def test_sec_history_rejects_untrusted_page_names_before_following_them(tmp_path
     assert len(calls) == 1
 
 
-def test_sec_history_rejects_another_issuers_manifest_without_recording(tmp_path):
+def test_sec_history_rejects_another_issuers_manifest_without_recording(
+    tmp_path: Path,
+) -> None:
     from drift.information.collect import collect_sec_history
 
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -467,7 +501,7 @@ def test_sec_history_rejects_another_issuers_manifest_without_recording(tmp_path
         assert store.db.execute("SELECT COUNT(*) FROM sec_history").fetchone() == (0,)
 
 
-def test_sec_archive_cannot_borrow_another_issuers_manifest(tmp_path):
+def test_sec_archive_cannot_borrow_another_issuers_manifest(tmp_path: Path) -> None:
     import json
     from dataclasses import replace
 
@@ -475,7 +509,7 @@ def test_sec_archive_cannot_borrow_another_issuers_manifest(tmp_path):
     from drift.information.workflow import sec_events
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -501,7 +535,7 @@ def test_sec_archive_cannot_borrow_another_issuers_manifest(tmp_path):
         "primaryDocument": ["filing.htm"],
     }
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("CIK0000320193.json"):
             return httpx.Response(200, json=apple)
         if request.url.path.endswith("CIK0000789019.json"):
@@ -524,14 +558,14 @@ def test_sec_archive_cannot_borrow_another_issuers_manifest(tmp_path):
             {"cik": "0000320193", "filings": {"recent": page}},
             now,
         )
-        forged = replace(
-            event, parent_receipt_key_sha256=other["manifest_receipt_sha256"]
-        )
+        parent_receipt = other["manifest_receipt_sha256"]
+        assert isinstance(parent_receipt, str)
+        forged = replace(event, parent_receipt_key_sha256=parent_receipt)
         with pytest.raises(ValueError, match="source.*deriv"):
             store.record("sec", json.dumps(page).encode(), now, (forged,))
 
 
-def test_archived_sec_filing_remains_bound_to_issuer_manifest(tmp_path):
+def test_archived_sec_filing_remains_bound_to_issuer_manifest(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from drift.information.collect import (
@@ -541,7 +575,7 @@ def test_archived_sec_filing_remains_bound_to_issuer_manifest(tmp_path):
     )
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -566,7 +600,7 @@ def test_archived_sec_filing_remains_bound_to_issuer_manifest(tmp_path):
         b'<td><a href="ex99.htm">Press release</a></td></tr></table></html>'
     )
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("CIK0000320193.json"):
             return httpx.Response(200, json=root)
         if request.url.path.endswith(page_name):
@@ -608,11 +642,11 @@ def test_archived_sec_filing_remains_bound_to_issuer_manifest(tmp_path):
         assert item["limitations"].startswith("Primary filing excerpt only")
 
 
-def test_sec_history_refuses_cursor_without_page_receipt(tmp_path):
+def test_sec_history_refuses_cursor_without_page_receipt(tmp_path: Path) -> None:
     from drift.information.collect import collect_sec_history
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -625,7 +659,7 @@ def test_sec_history_refuses_cursor_without_page_receipt(tmp_path):
         "filings": {"recent": empty, "files": [{"name": n} for n in names]},
     }
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, json=root if request.url.path.endswith("CIK0000320193.json") else empty
         )
@@ -655,11 +689,13 @@ def test_sec_history_refuses_cursor_without_page_receipt(tmp_path):
             )
 
 
-def test_new_history_generation_cannot_reuse_previous_generation_receipts(tmp_path):
+def test_new_history_generation_cannot_reuse_previous_generation_receipts(
+    tmp_path: Path,
+) -> None:
     from drift.information.collect import collect_sec_history
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -672,7 +708,7 @@ def test_new_history_generation_cannot_reuse_previous_generation_receipts(tmp_pa
         "filings": {"recent": empty, "files": [{"name": page}]},
     }
 
-    def response(request):
+    def response(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, json=root if request.url.path.endswith("CIK0000320193.json") else empty
         )
@@ -696,11 +732,11 @@ def test_new_history_generation_cannot_reuse_previous_generation_receipts(tmp_pa
             )
 
 
-def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
+def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path: Path) -> None:
     from drift.information.collect import collect_sec_history
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -713,7 +749,7 @@ def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
         "filings": {"recent": empty, "files": [{"name": p} for p in pages]},
     }
 
-    def page(n):
+    def page(n: int) -> dict[str, list[str]]:
         return {
             "form": ["8-K"],
             "accessionNumber": [f"0000320193-26-00000{n}"],
@@ -722,7 +758,7 @@ def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
             "primaryDocument": [f"filing{n}.htm"],
         }
 
-    def first(request):
+    def first(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, json=root if request.url.path.endswith("CIK0000320193.json") else empty
         )
@@ -741,7 +777,7 @@ def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
             max_pages=1,
         )
 
-    def loser(request):
+    def loser(request: httpx.Request) -> httpx.Response:
         with (
             Store(db) as other,
             httpx.Client(
@@ -775,13 +811,15 @@ def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
     assert ids == {"sec:AAPL:0000320193-26-000001"}
 
 
-def test_identical_sec_manifest_restart_records_new_generation_receipt(tmp_path):
+def test_identical_sec_manifest_restart_records_new_generation_receipt(
+    tmp_path: Path,
+) -> None:
     from datetime import timedelta
 
     from drift.information.collect import collect_sec_history
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
-    empty = {
+    empty: dict[str, list[str]] = {
         "form": [],
         "accessionNumber": [],
         "acceptanceDateTime": [],
@@ -814,14 +852,14 @@ def test_identical_sec_manifest_restart_records_new_generation_receipt(tmp_path)
         assert first["manifest_receipt_sha256"] == restarted["manifest_receipt_sha256"]
 
 
-def test_losing_concurrent_sec_manifest_does_not_publish_events(tmp_path):
+def test_losing_concurrent_sec_manifest_does_not_publish_events(tmp_path: Path) -> None:
     import sqlite3
 
     from drift.information.collect import collect_sec_history
 
     now = datetime(2026, 11, 29, 10, tzinfo=UTC)
 
-    def root(n):
+    def root(n: int) -> dict[str, Any]:
         return {
             "cik": "0000320193",
             "filings": {
@@ -838,7 +876,7 @@ def test_losing_concurrent_sec_manifest_does_not_publish_events(tmp_path):
 
     db = tmp_path / "research.sqlite"
 
-    def loser(request):
+    def loser(request: httpx.Request) -> httpx.Response:
         with (
             Store(db) as other,
             httpx.Client(

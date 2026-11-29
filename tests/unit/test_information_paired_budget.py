@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from pathlib import Path
+from typing import Any
 
 import pytest
 from test_information_request_budget import CUTOFF
@@ -12,9 +14,10 @@ from drift.information.decision import prepare_review
 from drift.information.price_context import prepare_price_review
 from drift.information.study_model import reserve_request
 from drift.information.workflow import Store
+from drift.manager.models import ResearchPacket, SimulationMandate
 
 
-def _reserved_books(tmp_path):
+def _reserved_books(tmp_path: Path) -> tuple[Path, Path]:
     a, b = _books(tmp_path)
     a.parent.rename(tmp_path / "research")
     b.parent.rename(tmp_path / "price")
@@ -30,7 +33,7 @@ def _reserved_books(tmp_path):
     return a, b
 
 
-def test_shared_budget_persists_one_attempt_per_arm(tmp_path):
+def test_shared_budget_persists_one_attempt_per_arm(tmp_path: Path) -> None:
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
 
     a, b = _reserved_books(tmp_path)
@@ -45,14 +48,14 @@ def test_shared_budget_persists_one_attempt_per_arm(tmp_path):
             reserve_pair_attempt(budget, arm, CUTOFF)
 
 
-def test_shared_budget_concurrent_same_arm_is_consumed_once(tmp_path):
+def test_shared_budget_concurrent_same_arm_is_consumed_once(tmp_path: Path) -> None:
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
 
     a, b = _reserved_books(tmp_path)
     budget = tmp_path / "budget.sqlite"
     create_budget(budget, research_book=a, price_book=b)
 
-    def attempt(_):
+    def attempt(_: int) -> dict[str, str] | ValueError:
         try:
             return reserve_pair_attempt(budget, "price", CUTOFF)
         except ValueError as exc:
@@ -63,7 +66,7 @@ def test_shared_budget_concurrent_same_arm_is_consumed_once(tmp_path):
     assert sum(isinstance(result, dict) for result in results) == 1
 
 
-def test_shared_budget_refuses_same_ledger_or_replacement(tmp_path):
+def test_shared_budget_refuses_same_ledger_or_replacement(tmp_path: Path) -> None:
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
 
     a, b = _reserved_books(tmp_path)
@@ -79,7 +82,7 @@ def test_shared_budget_refuses_same_ledger_or_replacement(tmp_path):
         reserve_pair_attempt(budget, "price", CUTOFF)
 
 
-def test_shared_budget_requires_matching_reserved_cutoff(tmp_path):
+def test_shared_budget_requires_matching_reserved_cutoff(tmp_path: Path) -> None:
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
 
     a, b = _reserved_books(tmp_path)
@@ -90,7 +93,9 @@ def test_shared_budget_requires_matching_reserved_cutoff(tmp_path):
     assert reserve_pair_attempt(budget, "research", CUTOFF)["arm"] == "research"
 
 
-def test_shared_budget_refuses_insecure_permissions_and_existing_file(tmp_path):
+def test_shared_budget_refuses_insecure_permissions_and_existing_file(
+    tmp_path: Path,
+) -> None:
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
 
     a, b = _reserved_books(tmp_path)
@@ -103,7 +108,7 @@ def test_shared_budget_refuses_insecure_permissions_and_existing_file(tmp_path):
         reserve_pair_attempt(budget, "research", CUTOFF)
 
 
-def test_shared_budget_copy_cannot_be_used_as_a_fresh_authority(tmp_path):
+def test_shared_budget_copy_cannot_be_used_as_a_fresh_authority(tmp_path: Path) -> None:
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
 
     a, b = _reserved_books(tmp_path)
@@ -117,7 +122,7 @@ def test_shared_budget_copy_cannot_be_used_as_a_fresh_authority(tmp_path):
     assert reserve_pair_attempt(budget, "price", CUTOFF)["arm"] == "price"
 
 
-def test_shared_budget_refuses_missing_unique_constraint(tmp_path):
+def test_shared_budget_refuses_missing_unique_constraint(tmp_path: Path) -> None:
     import sqlite3
 
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
@@ -136,7 +141,9 @@ def test_shared_budget_refuses_missing_unique_constraint(tmp_path):
         reserve_pair_attempt(budget, "price", CUTOFF)
 
 
-def test_shared_budget_holds_book_write_lock_until_commit(tmp_path, monkeypatch):
+def test_shared_budget_holds_book_write_lock_until_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import threading
 
     from drift.information import paired_budget
@@ -152,7 +159,7 @@ def test_shared_budget_holds_book_write_lock_until_commit(tmp_path, monkeypatch)
     writers = []
     errors = []
 
-    def write_event():
+    def write_event() -> None:
         try:
             ledger = SQLiteLedger(b, create_schema=False)
             events = ledger.verified_events()
@@ -170,7 +177,7 @@ def test_shared_budget_holds_book_write_lock_until_commit(tmp_path, monkeypatch)
         finally:
             completed.set()
 
-    def identity_with_writer(path):
+    def identity_with_writer(path: Path) -> tuple[str, int, int, str]:
         nonlocal calls
         calls += 1
         result = original(path)
@@ -194,7 +201,9 @@ def test_shared_budget_holds_book_write_lock_until_commit(tmp_path, monkeypatch)
 @pytest.mark.parametrize(
     "sql", ["DELETE FROM attempts", "UPDATE attempts SET arm = 'research'"]
 )
-def test_shared_attempts_cannot_be_deleted_or_rewritten(tmp_path, sql):
+def test_shared_attempts_cannot_be_deleted_or_rewritten(
+    tmp_path: Path, sql: str
+) -> None:
     import sqlite3
 
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
@@ -209,7 +218,7 @@ def test_shared_attempts_cannot_be_deleted_or_rewritten(tmp_path, sql):
         reserve_pair_attempt(budget, "price", CUTOFF)
 
 
-def test_shared_attempt_cannot_be_replaced_by_insert(tmp_path):
+def test_shared_attempt_cannot_be_replaced_by_insert(tmp_path: Path) -> None:
     import sqlite3
 
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
@@ -225,7 +234,9 @@ def test_shared_attempt_cannot_be_replaced_by_insert(tmp_path):
         )
 
 
-def test_reservation_recovers_from_process_exit_before_and_after_commit(tmp_path):
+def test_reservation_recovers_from_process_exit_before_and_after_commit(
+    tmp_path: Path,
+) -> None:
     import subprocess
     import sys
 
@@ -270,7 +281,9 @@ os._exit(24)
         reserve_pair_attempt(budget, "price", CUTOFF)
 
 
-def test_shared_budget_rejects_a_second_authority_for_the_same_pair(tmp_path):
+def test_shared_budget_rejects_a_second_authority_for_the_same_pair(
+    tmp_path: Path,
+) -> None:
     from drift.information.paired_budget import create_budget
 
     a, b = _reserved_books(tmp_path)
@@ -279,7 +292,9 @@ def test_shared_budget_rejects_a_second_authority_for_the_same_pair(tmp_path):
         create_budget(tmp_path / "another.sqlite", research_book=a, price_book=b)
 
 
-def test_paired_snapshot_requires_both_attempts_and_hides_research(tmp_path):
+def test_paired_snapshot_requires_both_attempts_and_hides_research(
+    tmp_path: Path,
+) -> None:
     import json
 
     from drift.information.paired_budget import (
@@ -300,14 +315,18 @@ def test_paired_snapshot_requires_both_attempts_and_hides_research(tmp_path):
         assert snapshot["arm"] == "price"
         assert snapshot["symbol"] == "ACME"
         assert "Filing excerpt" not in json.dumps(snapshot["context"])
-        assert "research_information" not in snapshot["context"]
+        context = snapshot["context"]
+        assert isinstance(context, dict)
+        assert "research_information" not in context
         assert snapshot["review_hash"]
     with paired_request_snapshot(budget, "research", CUTOFF) as snapshot:
         assert snapshot["symbol"] == "ACME"
-        assert "research_information" in snapshot["context"]
+        context = snapshot["context"]
+        assert isinstance(context, dict)
+        assert "research_information" in context
 
 
-def test_paired_snapshot_holds_both_books_until_release(tmp_path):
+def test_paired_snapshot_holds_both_books_until_release(tmp_path: Path) -> None:
     import threading
 
     from drift.information.paired_budget import (
@@ -326,7 +345,7 @@ def test_paired_snapshot_holds_both_books_until_release(tmp_path):
     completed = threading.Event()
     errors = []
 
-    def write_other_book():
+    def write_other_book() -> None:
         try:
             ledger = SQLiteLedger(a, create_schema=False)
             events = ledger.verified_events()
@@ -360,7 +379,7 @@ def test_paired_snapshot_holds_both_books_until_release(tmp_path):
             pass
 
 
-def test_paired_snapshot_cannot_dispatch_same_arm_twice(tmp_path):
+def test_paired_snapshot_cannot_dispatch_same_arm_twice(tmp_path: Path) -> None:
     from drift.information.paired_budget import (
         create_budget,
         paired_request_snapshot,
@@ -379,7 +398,7 @@ def test_paired_snapshot_cannot_dispatch_same_arm_twice(tmp_path):
             pass
 
 
-def test_paired_dispatch_stays_spent_after_process_exit(tmp_path):
+def test_paired_dispatch_stays_spent_after_process_exit(tmp_path: Path) -> None:
     import subprocess
     import sys
 
@@ -423,7 +442,9 @@ with paired_request_snapshot(
         "INSERT OR REPLACE INTO dispatches SELECT * FROM dispatches",
     ],
 )
-def test_paired_dispatch_cannot_be_removed_or_replaced(tmp_path, sql):
+def test_paired_dispatch_cannot_be_removed_or_replaced(
+    tmp_path: Path, sql: str
+) -> None:
     import sqlite3
 
     from drift.information.paired_budget import (
@@ -446,7 +467,9 @@ def test_paired_dispatch_cannot_be_removed_or_replaced(tmp_path, sql):
             pass
 
 
-def test_failed_post_commit_recheck_keeps_dispatch_spent(tmp_path, monkeypatch):
+def test_failed_post_commit_recheck_keeps_dispatch_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from drift.information import paired_budget
 
     a, b = _reserved_books(tmp_path)
@@ -457,7 +480,7 @@ def test_failed_post_commit_recheck_keeps_dispatch_spent(tmp_path, monkeypatch):
     original = paired_budget._paired_state
     calls = 0
 
-    def fail_on_recheck(*args, **kwargs):
+    def fail_on_recheck(*args: Any, **kwargs: Any) -> Any:
         nonlocal calls
         calls += 1
         if calls == 2:
@@ -474,7 +497,13 @@ def test_failed_post_commit_recheck_keeps_dispatch_spent(tmp_path, monkeypatch):
             pass
 
 
-def _custom_paired_reviews(tmp_path, packet, mandate, research_symbol, price_symbol):
+def _custom_paired_reviews(
+    tmp_path: Path,
+    packet: ResearchPacket,
+    mandate: SimulationMandate,
+    research_symbol: str,
+    price_symbol: str,
+) -> Path:
     from test_manager_cycle import OPEN
 
     from drift.information.paired_budget import create_budget, reserve_pair_attempt
@@ -503,8 +532,8 @@ def _custom_paired_reviews(tmp_path, packet, mandate, research_symbol, price_sym
 
 @pytest.mark.parametrize("mutation", ["missing", "price", "time", "duplicate"])
 def test_paired_snapshot_rejects_different_reviewed_price_sets(
-    tmp_path, monkeypatch, mutation
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
     import sqlite3
 
     from test_information_postclose import _study_mandate
@@ -512,12 +541,12 @@ def test_paired_snapshot_rejects_different_reviewed_price_sets(
 
     from drift.information import decision
     from drift.information.paired_budget import paired_request_snapshot
-    from drift.manager.book import INFORMATION_REVIEW
+    from drift.manager.book import INFORMATION_REVIEW, append_manager_event
     from drift.serialization.canonical import content_hash
 
-    append = decision.append_manager_event
+    append = append_manager_event
 
-    def omit_reviewed_price(*args, **kwargs):
+    def omit_reviewed_price(*args: Any, **kwargs: Any) -> Any:
         if kwargs["event_type"] == INFORMATION_REVIEW:
             payload = kwargs["payload"]
             context = payload["context"]
@@ -555,7 +584,7 @@ def test_paired_snapshot_rejects_different_reviewed_price_sets(
         assert db.execute("SELECT COUNT(*) FROM dispatches").fetchone() == (0,)
 
 
-def test_paired_snapshot_rejects_different_review_symbols(tmp_path):
+def test_paired_snapshot_rejects_different_review_symbols(tmp_path: Path) -> None:
     import sqlite3
 
     from test_information_postclose import _study_mandate
@@ -572,7 +601,9 @@ def test_paired_snapshot_rejects_different_review_symbols(tmp_path):
         assert db.execute("SELECT COUNT(*) FROM dispatches").fetchone() == (0,)
 
 
-def test_research_review_retains_information_named_price_observation(tmp_path):
+def test_research_review_retains_information_named_price_observation(
+    tmp_path: Path,
+) -> None:
     from test_information_postclose import _study_mandate
     from test_manager_cycle import _packet
 
@@ -588,13 +619,17 @@ def test_research_review_retains_information_named_price_observation(tmp_path):
     packet = packet.model_copy(update={"evidence": evidence})
     budget = _custom_paired_reviews(tmp_path, packet, _study_mandate(), "ACME", "ACME")
     with paired_request_snapshot(budget, "research", CUTOFF) as snapshot:
+        context = snapshot["context"]
+        assert isinstance(context, dict)
         assert any(
             row.get("evidence_id") == "information:price-1"
-            for row in snapshot["context"]["evidence"]
+            for row in context["evidence"]
         )
 
 
-def test_paired_snapshot_rejects_research_book_with_hidden_prior_fill(tmp_path):
+def test_paired_snapshot_rejects_research_book_with_hidden_prior_fill(
+    tmp_path: Path,
+) -> None:
     from test_manager_cycle import ACME, OPEN
 
     from drift.information.paired_budget import (
@@ -605,6 +640,7 @@ def test_paired_snapshot_rejects_research_book_with_hidden_prior_fill(tmp_path):
     from drift.ledger.sqlite import SQLiteLedger
     from drift.manager.book import (
         MARK,
+        Json,
         append_manager_event,
         apply_fill_json,
         replay,
@@ -619,7 +655,7 @@ def test_paired_snapshot_rejects_research_book_with_hidden_prior_fill(tmp_path):
     ledger = SQLiteLedger(research, create_schema=False)
     events = ledger.verified_events()
     packet, _, _, _, book_id, kernel = replay(events)
-    fill = {
+    fill: dict[str, Json] = {
         "fill_price": "100",
         "quantity": 10,
         "security_id": str(ACME),

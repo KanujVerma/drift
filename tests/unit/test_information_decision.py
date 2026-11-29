@@ -1,6 +1,8 @@
 """Synthetic official evidence must reach the actual simulated decision ledger."""
 
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import pytest
 from test_manager_cycle import BUY_AT, BUY_ID, TUESDAY_AT, _open, _proposal
@@ -11,7 +13,7 @@ from drift.manager.book import thaw
 from drift.memory.recorder import deterministic_memory_uuid7
 
 
-def _feed(identity, summary, stamp):
+def _feed(identity: str, summary: str, stamp: datetime) -> tuple[bytes, Event]:
     from email.utils import format_datetime
     from xml.sax.saxutils import escape
 
@@ -26,7 +28,9 @@ def _feed(identity, summary, stamp):
 
 
 @pytest.mark.parametrize("mode", ["daily", "reassessment"])
-def test_receipt_bound_research_reaches_recorded_simulated_decision(tmp_path, mode):
+def test_receipt_bound_research_reaches_recorded_simulated_decision(
+    tmp_path: Path, mode: str
+) -> None:
     from drift.information.decision import prepare_review, submit_reviewed_proposal
 
     _, book = _open(tmp_path)
@@ -47,6 +51,7 @@ def test_receipt_bound_research_reaches_recorded_simulated_decision(tmp_path, mo
         )
 
     context = review["context"]
+    assert isinstance(context, dict)
     assert context["untrusted_text"] is True
     item = context["research_information"]["evidence"][0]
     assert item["classification"] == "announcement"
@@ -55,6 +60,7 @@ def test_receipt_bound_research_reaches_recorded_simulated_decision(tmp_path, mo
     assert item["body_sha256"]
     proposal = _proposal(evidence_ids=(item["manager_evidence_id"], "ev-close"))
     result = submit_reviewed_proposal(book, proposal)
+    assert isinstance(result, dict)
     assert result["status"] == "accepted"
     assert result["fill"]["assumptions"]["not_a_market_execution"] is True
 
@@ -67,7 +73,7 @@ def test_receipt_bound_research_reaches_recorded_simulated_decision(tmp_path, mo
     assert any(e.event_type == "manager.decision" for e in events)
 
 
-def test_repeated_review_deduplicates_identical_research(tmp_path):
+def test_repeated_review_deduplicates_identical_research(tmp_path: Path) -> None:
     from drift.information.decision import prepare_review, submit_reviewed_proposal
 
     _, book = _open(tmp_path)
@@ -76,13 +82,14 @@ def test_repeated_review_deduplicates_identical_research(tmp_path):
     with Store(tmp_path / "research.sqlite") as store:
         store.record("fed", body, received, (event,))
         first = prepare_review(store, book, BUY_ID, BUY_AT, "daily", symbol="ACME")
-        item = first["context"]["research_information"]["evidence"][0]
-        assert (
-            submit_reviewed_proposal(
-                book, _proposal(evidence_ids=(item["manager_evidence_id"], "ev-close"))
-            )["status"]
-            == "accepted"
+        first_context = first["context"]
+        assert isinstance(first_context, dict)
+        item = first_context["research_information"]["evidence"][0]
+        result = submit_reviewed_proposal(
+            book, _proposal(evidence_ids=(item["manager_evidence_id"], "ev-close"))
         )
+        assert isinstance(result, dict)
+        assert result["status"] == "accepted"
         second = prepare_review(
             store,
             book,
@@ -91,15 +98,17 @@ def test_repeated_review_deduplicates_identical_research(tmp_path):
             "daily",
             symbol="ACME",
         )
+    second_context = second["context"]
+    assert isinstance(second_context, dict)
     assert (
-        second["context"]["research_information"]["evidence"][0]["manager_evidence_id"]
+        second_context["research_information"]["evidence"][0]["manager_evidence_id"]
         == item["manager_evidence_id"]
     )
     events = SQLiteLedger.open_existing(book).verified_events()
     assert sum(e.event_type == "manager.ingest" for e in events) == 1
 
 
-def test_live_proposal_rejected_after_research_review(tmp_path):
+def test_live_proposal_rejected_after_research_review(tmp_path: Path) -> None:
     from drift.information.decision import prepare_review, submit_reviewed_proposal
 
     _, book = _open(tmp_path)
@@ -113,7 +122,9 @@ def test_live_proposal_rejected_after_research_review(tmp_path):
     )
 
 
-def test_unrelated_source_bytes_cannot_be_used_as_research_evidence(tmp_path):
+def test_unrelated_source_bytes_cannot_be_used_as_research_evidence(
+    tmp_path: Path,
+) -> None:
     _, book = _open(tmp_path)
     received = datetime(2026, 1, 5, 15, 30, tzinfo=UTC)
     event = Event(
@@ -138,7 +149,7 @@ def test_unrelated_source_bytes_cannot_be_used_as_research_evidence(tmp_path):
     )
 
 
-def test_research_review_cannot_be_used_for_another_symbol(tmp_path):
+def test_research_review_cannot_be_used_for_another_symbol(tmp_path: Path) -> None:
     from drift.information.decision import prepare_review, submit_reviewed_proposal
 
     _, book = _open(tmp_path)
@@ -152,9 +163,17 @@ def test_research_review_cannot_be_used_for_another_symbol(tmp_path):
     )
 
 
-def test_concurrent_book_change_cannot_bypass_review_head(tmp_path, monkeypatch):
+def test_concurrent_book_change_cannot_bypass_review_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from drift.information.decision import prepare_review, submit_reviewed_proposal
-    from drift.manager.book import INFORMATION_REVIEW, append_manager_event, replay
+    from drift.manager.book import (
+        INFORMATION_REVIEW,
+        Json,
+        append_manager_event,
+        replay,
+    )
+    from drift.manager.models import InvestmentProposal
     from drift.manager.service import PortfolioManager
 
     _, book = _open(tmp_path)
@@ -162,7 +181,9 @@ def test_concurrent_book_change_cannot_bypass_review_head(tmp_path, monkeypatch)
         prepare_review(store, book, BUY_ID, BUY_AT, "daily", symbol="ACME")
     original = PortfolioManager.propose
 
-    def changed(self, proposal, **kwargs):
+    def changed(
+        self: PortfolioManager, proposal: InvestmentProposal, **kwargs: Any
+    ) -> Json:
         ledger = SQLiteLedger(book, create_schema=False)
         events = ledger.verified_events()
         _, _, _, _, book_id, _ = replay(events)
@@ -186,7 +207,7 @@ def test_concurrent_book_change_cannot_bypass_review_head(tmp_path, monkeypatch)
     )
 
 
-def test_cli_prepares_and_submits_a_scripted_simulated_decision(tmp_path):
+def test_cli_prepares_and_submits_a_scripted_simulated_decision(tmp_path: Path) -> None:
     import json
     import subprocess
     import sys

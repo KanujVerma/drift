@@ -2,12 +2,15 @@
 
 import json
 from datetime import timedelta
+from pathlib import Path
 
 from test_information_request_budget import CUTOFF
 from test_information_study_matching import _books, _extra
 
 
-def test_price_view_does_not_expose_research_or_observation_free_text(tmp_path):
+def test_price_view_does_not_expose_research_or_observation_free_text(
+    tmp_path: Path,
+) -> None:
     from drift.information.price_context import price_context
 
     secret = "SECRET_NEWS_and_fundamental"
@@ -33,14 +36,18 @@ def test_price_view_does_not_expose_research_or_observation_free_text(tmp_path):
     view = price_context(book, CUTOFF)
     assert secret not in json.dumps(view)
     assert "future" not in json.dumps(view)
-    assert any(p["price"] == "99" for p in view["prices"])
+    prices = view["prices"]
+    assert isinstance(prices, list)
+    assert any(p["price"] == "99" for p in prices)
     assert all(
         set(p) == {"id", "symbol", "price", "role", "observed_at", "available_at"}
-        for p in view["prices"]
+        for p in prices
     )
 
 
-def test_price_view_is_read_only_and_requires_a_declared_aware_cutoff(tmp_path):
+def test_price_view_is_read_only_and_requires_a_declared_aware_cutoff(
+    tmp_path: Path,
+) -> None:
     import pytest
 
     from drift.information.price_context import price_context
@@ -55,7 +62,7 @@ def test_price_view_is_read_only_and_requires_a_declared_aware_cutoff(tmp_path):
     assert SQLiteLedger.open_existing(book).verified_events()[-1].event_hash == before
 
 
-def test_price_view_rejects_ambiguous_identical_price_rows(tmp_path):
+def test_price_view_rejects_ambiguous_identical_price_rows(tmp_path: Path) -> None:
     import pytest
 
     from drift.information.price_context import price_context
@@ -67,7 +74,7 @@ def test_price_view_rejects_ambiguous_identical_price_rows(tmp_path):
         price_context(book, CUTOFF)
 
 
-def test_price_view_refuses_opening_event_after_cutoff(tmp_path):
+def test_price_view_refuses_opening_event_after_cutoff(tmp_path: Path) -> None:
     import pytest
 
     from drift.information.price_context import price_context
@@ -76,6 +83,7 @@ def test_price_view_refuses_opening_event_after_cutoff(tmp_path):
 
     original, _ = _books(tmp_path)
     opening = SQLiteLedger.open_existing(original).verified_events()[0]
+    assert opening.deduplication_key is not None
     path = tmp_path / "future-opening.sqlite"
     ledger = SQLiteLedger(path)
     append_manager_event(
@@ -90,7 +98,7 @@ def test_price_view_refuses_opening_event_after_cutoff(tmp_path):
         price_context(path, CUTOFF)
 
 
-def test_equivalent_timestamp_offsets_are_duplicate_prices(tmp_path):
+def test_equivalent_timestamp_offsets_are_duplicate_prices(tmp_path: Path) -> None:
     from datetime import timezone
 
     import pytest
@@ -112,8 +120,8 @@ def test_equivalent_timestamp_offsets_are_duplicate_prices(tmp_path):
 
 
 def test_price_view_includes_own_book_and_structured_decisions_without_narrative(
-    tmp_path,
-):
+    tmp_path: Path,
+) -> None:
     from test_manager_cycle import _proposal
 
     from drift.information.price_context import price_context
@@ -123,11 +131,14 @@ def test_price_view_includes_own_book_and_structured_decisions_without_narrative
     secret = "SECRET_research_story"
     manager = PortfolioManager.recover(book)
     result = manager.propose(_proposal(thesis=secret, uncertainty=secret))
+    assert isinstance(result, dict)
     assert result["status"] == "rejected"
     view = price_context(book, CUTOFF)
     assert secret not in json.dumps(view)
-    assert view["book"]["cash"] == "10000"
-    assert view["book"]["holdings"] == []
+    book_state = view["book"]
+    assert isinstance(book_state, dict)
+    assert book_state["cash"] == "10000"
+    assert book_state["holdings"] == []
     assert view["decisions"] == [
         {
             "action": "buy",

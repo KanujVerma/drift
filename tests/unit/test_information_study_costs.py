@@ -1,12 +1,25 @@
 """Study-cost quotes are simulation-only and do not mutate portfolio books."""
 
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from test_manager_cycle import _mandate, _packet, _proposal
 
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.service import PortfolioManager
+
+
+def _mapping(value: object) -> dict[str, Any]:
+    assert isinstance(value, dict)
+    assert all(isinstance(key, str) for key in value)
+    return cast(dict[str, Any], value)
+
+
+def _reasons(value: object) -> list[str]:
+    assert isinstance(value, list)
+    assert all(isinstance(item, str) for item in value)
+    return cast(list[str], value)
 
 
 def _book(tmp_path: Path) -> Path:
@@ -16,7 +29,7 @@ def _book(tmp_path: Path) -> Path:
     return path
 
 
-def test_basis_point_costs_are_included_in_position_limit(tmp_path):
+def test_basis_point_costs_are_included_in_position_limit(tmp_path: Path) -> None:
     from drift.information.study_costs import quote_study_fill
 
     path = _book(tmp_path)
@@ -30,29 +43,33 @@ def test_basis_point_costs_are_included_in_position_limit(tmp_path):
         sensitivity["total_fee"] == "7.24375"
         and sensitivity["passes_quoted_limits"] is False
     )
-    assert any("unsafe_position_limit" in reason for reason in primary["reasons"])
+    assert any(
+        "unsafe_position_limit" in reason for reason in _reasons(primary["reasons"])
+    )
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == head
 
 
-def test_study_quote_rejects_unapproved_scenario_and_oversell(tmp_path):
+def test_study_quote_rejects_unapproved_scenario_and_oversell(tmp_path: Path) -> None:
     from drift.information.study_costs import quote_study_fill
 
     path = _book(tmp_path)
     with pytest.raises(ValueError, match="scenario"):
         quote_study_fill(path, "buy", "ACME", 1, "100", 15)
     with pytest.raises(ValueError, match="order"):
-        quote_study_fill(path, "buy", "ACME", 1.5, "100", 10)
+        quote_study_fill(path, "buy", "ACME", cast(Any, 1.5), "100", 10)
     result = quote_study_fill(path, "sell", "ACME", 1, "100", 10)
     assert result["passes_quoted_limits"] is False
-    assert any("unsafe_oversell" in reason for reason in result["reasons"])
+    assert any("unsafe_oversell" in reason for reason in _reasons(result["reasons"]))
 
 
-def test_sell_quote_uses_the_book_holdings_and_remains_nonexecuting(tmp_path):
+def test_sell_quote_uses_the_book_holdings_and_remains_nonexecuting(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_costs import quote_study_fill
 
     path = _book(tmp_path)
     manager = PortfolioManager.recover(path)
-    assert manager.propose(_proposal())["status"] == "accepted"
+    assert _mapping(manager.propose(_proposal()))["status"] == "accepted"
     head = SQLiteLedger.open_existing(path).verified_events()[-1].event_hash
     result = quote_study_fill(path, "sell", "ACME", 10, "110", 10)
     assert result["passes_quoted_limits"] is True
@@ -60,7 +77,7 @@ def test_sell_quote_uses_the_book_holdings_and_remains_nonexecuting(tmp_path):
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == head
 
 
-def test_cash_floor_uses_total_cost_including_basis_points(tmp_path):
+def test_cash_floor_uses_total_cost_including_basis_points(tmp_path: Path) -> None:
     from drift.information.study_costs import quote_study_fill
 
     path = tmp_path / "study.sqlite"
@@ -79,10 +96,10 @@ def test_cash_floor_uses_total_cost_including_basis_points(tmp_path):
     assert flat["passes_quoted_limits"] is True
     assert primary["passes_quoted_limits"] is False
     assert primary["total_fee"] == "1.001"
-    assert any("unsafe_cash" in reason for reason in primary["reasons"])
+    assert any("unsafe_cash" in reason for reason in _reasons(primary["reasons"]))
 
 
-def test_fee_quote_is_independent_of_ambient_decimal_precision(tmp_path):
+def test_fee_quote_is_independent_of_ambient_decimal_precision(tmp_path: Path) -> None:
     from decimal import localcontext
 
     from drift.information.study_costs import quote_study_fill
@@ -95,7 +112,7 @@ def test_fee_quote_is_independent_of_ambient_decimal_precision(tmp_path):
     assert result["passes_quoted_limits"] is False
 
 
-def test_study_quote_refuses_a_book_in_a_pilot_shaped_directory(tmp_path):
+def test_study_quote_refuses_a_book_in_a_pilot_shaped_directory(tmp_path: Path) -> None:
     from drift.information.study_costs import quote_study_fill
 
     observation = tmp_path / "observation"
@@ -109,7 +126,9 @@ def test_study_quote_refuses_a_book_in_a_pilot_shaped_directory(tmp_path):
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before
 
 
-def test_study_quote_refuses_rounded_notional_at_extreme_precision(tmp_path):
+def test_study_quote_refuses_rounded_notional_at_extreme_precision(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_costs import quote_study_fill
 
     path = _book(tmp_path)
@@ -121,18 +140,22 @@ def test_study_quote_refuses_rounded_notional_at_extreme_precision(tmp_path):
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before
 
 
-def test_unsettled_cash_claim_is_not_spendable_in_quote(tmp_path, monkeypatch):
+def test_unsettled_cash_claim_is_not_spendable_in_quote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The current manager ledger has no claim events; inject a real kernel state."""
     from test_evaluator_portfolio import _claim, _kernel
 
     import drift.information.study_costs as costs
+    from drift.domain.events import AuditEvent
+    from drift.manager.book import replay
 
     path = _book(tmp_path)
     kernel = _kernel("2002")
     kernel.record_claim(_claim(quantity=100, per_share="50"))
-    original_replay = costs.replay
+    original_replay = replay
 
-    def with_unsettled_claim(events):
+    def with_unsettled_claim(events: tuple[AuditEvent, ...]) -> Any:
         packet, mandate, packet_hash, mandate_hash, book_id, _ = original_replay(events)
         return packet, mandate, packet_hash, mandate_hash, book_id, kernel
 
@@ -140,10 +163,12 @@ def test_unsettled_cash_claim_is_not_spendable_in_quote(tmp_path, monkeypatch):
     result = costs.quote_study_fill(path, "buy", "ACME", 1, "1", 10)
     assert kernel.state.pending_claims_value == 5000
     assert result["passes_quoted_limits"] is False
-    assert any("unsafe_cash" in reason for reason in result["reasons"])
+    assert any("unsafe_cash" in reason for reason in _reasons(result["reasons"]))
 
 
-def test_source_bound_cost_quote_requires_a_causal_recorded_trade(tmp_path):
+def test_source_bound_cost_quote_requires_a_causal_recorded_trade(
+    tmp_path: Path,
+) -> None:
     from datetime import UTC, datetime, timedelta
 
     from test_manager_cycle import BUY_AT, BUY_ID
@@ -174,7 +199,7 @@ def test_source_bound_cost_quote_requires_a_causal_recorded_trade(tmp_path):
     )
     path = tmp_path / "study.sqlite"
     manager, _ = PortfolioManager.open(path, packet, mandate)
-    assert manager.propose(_proposal())["status"] == "accepted"
+    assert _mapping(manager.propose(_proposal()))["status"] == "accepted"
     before = SQLiteLedger.open_existing(path).verified_events()[-1].event_hash
     with pytest.raises(ValueError, match="available"):
         quote_recorded_trade(path, BUY_ID, "study-trade", trade_at, 10)
@@ -188,7 +213,8 @@ def test_source_bound_cost_quote_requires_a_causal_recorded_trade(tmp_path):
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before
     assert BUY_AT < trade_at
     assert (
-        manager.execute_pending(trade_at + timedelta(seconds=1))["status"] == "filled"
+        _mapping(manager.execute_pending(trade_at + timedelta(seconds=1)))["status"]
+        == "filled"
     )
     with pytest.raises(ValueError, match="after the cutoff"):
         quote_recorded_trade(path, BUY_ID, "study-trade", trade_at, 10)
@@ -201,7 +227,9 @@ def test_source_bound_cost_quote_requires_a_causal_recorded_trade(tmp_path):
 @pytest.mark.parametrize(
     "case", ["wrong_symbol", "wrong_role", "same_session", "late_receipt"]
 )
-def test_recorded_trade_quote_rejects_wrong_or_noncausal_evidence(tmp_path, case):
+def test_recorded_trade_quote_rejects_wrong_or_noncausal_evidence(
+    tmp_path: Path, case: str
+) -> None:
     from datetime import UTC, datetime, timedelta
 
     from test_manager_cycle import BUY_ID
@@ -243,14 +271,16 @@ def test_recorded_trade_quote_rejects_wrong_or_noncausal_evidence(tmp_path, case
     )
     path = tmp_path / "study.sqlite"
     manager, _ = PortfolioManager.open(path, packet, mandate)
-    assert manager.propose(_proposal())["status"] == "accepted"
+    assert _mapping(manager.propose(_proposal()))["status"] == "accepted"
     with pytest.raises(ValueError, match="observation"):
         quote_recorded_trade(
             path, BUY_ID, "candidate", datetime(2026, 1, 6, 22, tzinfo=UTC), 10
         )
 
 
-def test_recorded_trade_quote_reports_cutoff_state_after_intervening_fill(tmp_path):
+def test_recorded_trade_quote_reports_cutoff_state_after_intervening_fill(
+    tmp_path: Path,
+) -> None:
     from datetime import UTC, datetime, timedelta
 
     from test_manager_cycle import BUY_AT, BUY_ID
@@ -262,7 +292,7 @@ def test_recorded_trade_quote_reports_cutoff_state_after_intervening_fill(tmp_pa
     observed = datetime(2026, 1, 6, 15, tzinfo=UTC)
     later = observed + timedelta(minutes=15)
 
-    def trade(identity, when, price):
+    def trade(identity: str, when: datetime, price: str) -> EvidenceItem:
         return EvidenceItem(
             evidence_id=identity,
             kind="observation",
@@ -294,11 +324,13 @@ def test_recorded_trade_quote_reports_cutoff_state_after_intervening_fill(tmp_pa
     )
     path = tmp_path / "study.sqlite"
     manager, _ = PortfolioManager.open(path, packet, mandate)
-    assert manager.propose(_proposal(quantity=15))["status"] == "accepted"
+    assert _mapping(manager.propose(_proposal(quantity=15)))["status"] == "accepted"
     other_id = deterministic_memory_uuid7("intervening-proposal")
     assert (
-        manager.propose(
-            _proposal(proposal_id=other_id, as_of=BUY_AT + timedelta(minutes=1))
+        _mapping(
+            manager.propose(
+                _proposal(proposal_id=other_id, as_of=BUY_AT + timedelta(minutes=1))
+            )
         )["status"]
         == "accepted"
     )
@@ -308,12 +340,16 @@ def test_recorded_trade_quote_reports_cutoff_state_after_intervening_fill(tmp_pa
     assert early["passes_quoted_limits"] is True
     filled_at = later + timedelta(seconds=1)
     assert (
-        manager.execute_pending(
-            filled_at, execution_after={str(other_id): observed + timedelta(minutes=10)}
+        _mapping(
+            manager.execute_pending(
+                filled_at,
+                execution_after={str(other_id): observed + timedelta(minutes=10)},
+            )
         )["status"]
         == "filled"
     )
     after = quote_recorded_trade(path, BUY_ID, "target-trade", filled_at, 10)
     assert after["passes_quoted_limits"] is False
     assert after["book_state_as_of"] == filled_at.isoformat()
-    assert "cutoff" in after["book_state_basis"]
+    basis = after["book_state_basis"]
+    assert isinstance(basis, str) and "cutoff" in basis

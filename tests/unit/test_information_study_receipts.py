@@ -3,6 +3,8 @@
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 from test_information_request_budget import CUTOFF, _prepared
@@ -22,15 +24,15 @@ STAMP = "2026-01-06T15:00:00Z"
 
 
 def _case(
-    tmp_path,
+    tmp_path: Path,
     *,
-    stamp=STAMP,
-    received=RECEIVED,
-    notices=(),
-    source_symbol="ACME",
-    source_label="alpaca-trades-v2-iex",
-    source_id_override=None,
-):
+    stamp: str = STAMP,
+    received: datetime = RECEIVED,
+    notices: tuple[EvidenceItem, ...] = (),
+    source_symbol: str = "ACME",
+    source_label: str = "alpaca-trades-v2-iex",
+    source_id_override: str | None = None,
+) -> tuple[Path, str, dict[str, Any]]:
     source_id = source_id_override or canonical_trade_id(
         "iex", source_symbol, stamp, "V", 42
     )
@@ -64,11 +66,13 @@ def _case(
     return path, source_id, payload
 
 
-def _bytes(payload):
+def _bytes(payload: object) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
-def test_source_attributed_quote_matches_supplied_response_bytes(tmp_path):
+def test_source_attributed_quote_matches_supplied_response_bytes(
+    tmp_path: Path,
+) -> None:
     import hashlib
 
     from drift.information.study_receipts import quote_from_trade_receipt
@@ -87,9 +91,13 @@ def test_source_attributed_quote_matches_supplied_response_bytes(tmp_path):
         feed="iex",
     )
     assert quote["quoted_price"] == "99.9"
-    assert Decimal(quote["total_fee"]) == Decimal("1.999")
+    total_fee = quote["total_fee"]
+    assert isinstance(total_fee, str)
+    assert Decimal(total_fee) == Decimal("1.999")
     assert quote["body_sha256"] == hashlib.sha256(raw).hexdigest()
-    assert any("not authenticated" in item for item in quote["limitations"])
+    limitations = quote["limitations"]
+    assert isinstance(limitations, list)
+    assert any("not authenticated" in item for item in limitations)
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before
 
 
@@ -106,12 +114,13 @@ def test_source_attributed_quote_matches_supplied_response_bytes(tmp_path):
         "feed",
     ],
 )
-def test_mismatched_receipt_cannot_support_quote(tmp_path, change):
+def test_mismatched_receipt_cannot_support_quote(tmp_path: Path, change: str) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     path, source_id, payload = _case(tmp_path)
     row = payload["trades"]["ACME"][0]
-    received, feed = RECEIVED, "iex"
+    received = RECEIVED
+    feed: Literal["iex", "sip"] = "iex"
     if change == "price":
         row["p"] = 100.0
     if change == "precision":
@@ -145,8 +154,8 @@ def test_mismatched_receipt_cannot_support_quote(tmp_path, change):
 
 @pytest.mark.parametrize("status", ["canceled", "incorrect"])
 def test_quote_refuses_recorded_trade_invalidation_at_its_availability(
-    tmp_path, status
-):
+    tmp_path: Path, status: str
+) -> None:
     from drift.information.study_costs import quote_recorded_trade
     from drift.information.study_receipts import quote_from_trade_receipt
 
@@ -198,8 +207,8 @@ def test_quote_refuses_recorded_trade_invalidation_at_its_availability(
     ["2026-01-06T15:00:00.000000999Z", "2026-01-06T20:30:00.000000999+05:30"],
 )
 def test_trade_nanoseconds_after_receipt_are_not_truncated_into_availability(
-    tmp_path, stamp
-):
+    tmp_path: Path, stamp: str
+) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     path, source_id, payload = _case(tmp_path, stamp=stamp, received=OBSERVED)
@@ -223,8 +232,8 @@ def test_trade_nanoseconds_after_receipt_are_not_truncated_into_availability(
     ["2026-01-06T15:00:00.000000999Z", "2026-01-06T20:30:00.000000999+05:30"],
 )
 def test_trade_nanoseconds_before_next_microsecond_receipt_are_accepted(
-    tmp_path, stamp
-):
+    tmp_path: Path, stamp: str
+) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     received = OBSERVED + timedelta(microseconds=1)
@@ -240,13 +249,17 @@ def test_trade_nanoseconds_before_next_microsecond_receipt_are_accepted(
         feed="iex",
     )
     assert quote["quoted_price"] == "99.9"
-    assert any("nanosecond" in item for item in quote["limitations"])
+    limitations = quote["limitations"]
+    assert isinstance(limitations, list)
+    assert any("nanosecond" in item for item in limitations)
 
 
 @pytest.mark.parametrize(
     "notice_id", ["malformed-notice", "alpaca:trade-invalid:not-a-trade:corrected"]
 )
-def test_unreconciled_visible_notice_for_symbol_blocks_quote(tmp_path, notice_id):
+def test_unreconciled_visible_notice_for_symbol_blocks_quote(
+    tmp_path: Path, notice_id: str
+) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     notice_at = RECEIVED + timedelta(seconds=1)
@@ -274,7 +287,9 @@ def test_unreconciled_visible_notice_for_symbol_blocks_quote(tmp_path, notice_id
         )
 
 
-def test_matching_invalidation_is_not_ignored_when_notice_symbol_disagrees(tmp_path):
+def test_matching_invalidation_is_not_ignored_when_notice_symbol_disagrees(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     source_id = canonical_trade_id("iex", "ACME", STAMP, "V", 42)
@@ -303,7 +318,9 @@ def test_matching_invalidation_is_not_ignored_when_notice_symbol_disagrees(tmp_p
         )
 
 
-def test_trade_at_exact_microsecond_receipt_is_not_rejected_as_future(tmp_path):
+def test_trade_at_exact_microsecond_receipt_is_not_rejected_as_future(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     path, source_id, payload = _case(tmp_path, received=OBSERVED)
@@ -320,7 +337,9 @@ def test_trade_at_exact_microsecond_receipt_is_not_rejected_as_future(tmp_path):
     assert quote["quoted_price"] == "99.9"
 
 
-def test_unrelated_valid_invalidation_does_not_block_trade_quote(tmp_path):
+def test_unrelated_valid_invalidation_does_not_block_trade_quote(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     other_id = canonical_trade_id("iex", "ACME", STAMP, "V", 43)
@@ -349,7 +368,9 @@ def test_unrelated_valid_invalidation_does_not_block_trade_quote(tmp_path):
     assert quote["quoted_price"] == "99.9"
 
 
-def test_recorded_quote_rejects_trade_identifier_for_another_symbol(tmp_path):
+def test_recorded_quote_rejects_trade_identifier_for_another_symbol(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_costs import quote_recorded_trade
 
     path, source_id, _ = _case(tmp_path, source_symbol="BETA")
@@ -359,7 +380,9 @@ def test_recorded_quote_rejects_trade_identifier_for_another_symbol(tmp_path):
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before
 
 
-def test_quote_refuses_invalidation_with_conflicting_symbol_metadata(tmp_path):
+def test_quote_refuses_invalidation_with_conflicting_symbol_metadata(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     other_id = canonical_trade_id("iex", "BETA", STAMP, "V", 43)
@@ -388,7 +411,9 @@ def test_quote_refuses_invalidation_with_conflicting_symbol_metadata(tmp_path):
         )
 
 
-def test_recorded_quote_rejects_nanosecond_trade_after_receipt_without_body(tmp_path):
+def test_recorded_quote_rejects_nanosecond_trade_after_receipt_without_body(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_costs import quote_recorded_trade
 
     stamp = "2026-01-06T15:00:00.000000999Z"
@@ -400,10 +425,12 @@ def test_recorded_quote_rejects_nanosecond_trade_after_receipt_without_body(tmp_
 
 
 @pytest.mark.parametrize("conflict", ["timestamp", "feed", "malformed"])
-def test_recorded_quote_refuses_inconsistent_alpaca_identity(tmp_path, conflict):
+def test_recorded_quote_refuses_inconsistent_alpaca_identity(
+    tmp_path: Path, conflict: str
+) -> None:
     from drift.information.study_costs import quote_recorded_trade
 
-    options = {
+    options: dict[str, dict[str, Any]] = {
         "timestamp": {"stamp": "2026-01-06T15:00:00.000001Z"},
         "feed": {"source_label": "alpaca-trades-v2-sip"},
         "malformed": {"source_id_override": "not-a-trade-id"},
@@ -417,8 +444,8 @@ def test_recorded_quote_refuses_inconsistent_alpaca_identity(tmp_path, conflict)
 
 @pytest.mark.parametrize("notice_trade_id", [42, 43])
 def test_unsupported_notice_with_relevant_canonical_symbol_blocks_both_quotes(
-    tmp_path, notice_trade_id
-):
+    tmp_path: Path, notice_trade_id: int
+) -> None:
     from drift.information.study_costs import quote_recorded_trade
     from drift.information.study_receipts import quote_from_trade_receipt
 
@@ -459,7 +486,9 @@ def test_unsupported_notice_with_relevant_canonical_symbol_blocks_both_quotes(
     assert ledger.verified_events()[-1].event_hash == before
 
 
-def test_unsupported_notice_for_unrelated_symbol_does_not_block_quote(tmp_path):
+def test_unsupported_notice_for_unrelated_symbol_does_not_block_quote(
+    tmp_path: Path,
+) -> None:
     from drift.information.study_receipts import quote_from_trade_receipt
 
     other_id = canonical_trade_id("iex", "BETA", STAMP, "V", 43)
@@ -488,7 +517,7 @@ def test_unsupported_notice_for_unrelated_symbol_does_not_block_quote(tmp_path):
     assert quote["quoted_price"] == "99.9"
 
 
-def test_unparseable_visible_notice_cannot_be_assumed_unrelated(tmp_path):
+def test_unparseable_visible_notice_cannot_be_assumed_unrelated(tmp_path: Path) -> None:
     from drift.information.study_costs import quote_recorded_trade
 
     notice_at = RECEIVED + timedelta(seconds=1)
@@ -512,8 +541,8 @@ def test_unparseable_visible_notice_cannot_be_assumed_unrelated(tmp_path):
 @pytest.mark.parametrize("embedded_symbol", ["", "aapl", "A-B", "123"])
 @pytest.mark.parametrize("status", ["canceled", "incorrect", "corrected"])
 def test_notice_without_valid_embedded_ticker_blocks_both_quotes(
-    tmp_path, embedded_symbol, status
-):
+    tmp_path: Path, embedded_symbol: str, status: str
+) -> None:
     from drift.information.study_costs import quote_recorded_trade
     from drift.information.study_receipts import quote_from_trade_receipt
 
@@ -553,7 +582,9 @@ def test_notice_without_valid_embedded_ticker_blocks_both_quotes(
 
 
 @pytest.mark.parametrize("embedded_feed", ["", "unknown"])
-def test_notice_with_unknown_feed_cannot_be_assumed_unrelated(tmp_path, embedded_feed):
+def test_notice_with_unknown_feed_cannot_be_assumed_unrelated(
+    tmp_path: Path, embedded_feed: str
+) -> None:
     from drift.information.study_costs import quote_recorded_trade
     from drift.information.study_receipts import quote_from_trade_receipt
 
@@ -588,7 +619,7 @@ def test_notice_with_unknown_feed_cannot_be_assumed_unrelated(tmp_path, embedded
     assert ledger.verified_events()[-1].event_hash == before
 
 
-def test_recorded_quote_refuses_unsupported_canonical_feed(tmp_path):
+def test_recorded_quote_refuses_unsupported_canonical_feed(tmp_path: Path) -> None:
     from drift.information.study_costs import quote_recorded_trade
 
     identity = canonical_trade_id("unknown", "ACME", STAMP, "V", 42)

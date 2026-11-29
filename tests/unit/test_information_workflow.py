@@ -1,18 +1,36 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, TypedDict, cast
 
 import pytest
 
 from drift.information.workflow import (
     Store,
     feed_events,
-    review,
     sec_events,
+)
+from drift.information.workflow import (
+    review as _review,
 )
 
 NOW = datetime(2026, 11, 29, 10, tzinfo=UTC)
 
 
-def _fed_fixture(entries):
+class ReviewResult(TypedDict):
+    evidence: list[dict[str, Any]]
+
+
+def review(
+    store: Store, as_of: datetime, mode: str, *, event_id: str | None = None
+) -> ReviewResult:
+    result = _review(store, as_of, mode, event_id=event_id)
+    evidence = result["evidence"]
+    assert isinstance(evidence, list)
+    assert all(isinstance(row, dict) for row in evidence)
+    return cast(ReviewResult, result)
+
+
+def _fed_fixture(entries: list[tuple[str, str, datetime]]) -> bytes:
     from email.utils import format_datetime
     from xml.sax.saxutils import escape
 
@@ -25,7 +43,9 @@ def _fed_fixture(entries):
     return f"<rss><channel>{items}</channel></rss>".encode()
 
 
-def test_late_duplicate_observation_prevents_out_of_order_revision(tmp_path):
+def test_late_duplicate_observation_prevents_out_of_order_revision(
+    tmp_path: Path,
+) -> None:
     original = _fed_fixture([("one", "Original", NOW - timedelta(days=1))])
     revised = original.replace(b"Original", b"Changed")
     with Store(tmp_path / "research.sqlite") as store:
@@ -42,7 +62,9 @@ def test_late_duplicate_observation_prevents_out_of_order_revision(tmp_path):
         )
 
 
-def test_different_revisions_at_identical_receipt_time_are_rejected(tmp_path):
+def test_different_revisions_at_identical_receipt_time_are_rejected(
+    tmp_path: Path,
+) -> None:
     original = _fed_fixture([("one", "Original", NOW - timedelta(days=1))])
     revised = original.replace(b"Original", b"Changed")
     with Store(tmp_path / "research.sqlite") as store:
@@ -53,8 +75,8 @@ def test_different_revisions_at_identical_receipt_time_are_rejected(tmp_path):
 
 
 def test_older_observation_becoming_available_late_does_not_trigger_stale_change(
-    tmp_path,
-):
+    tmp_path: Path,
+) -> None:
     from drift.information.workflow import changes
 
     later_release = _fed_fixture([("one", "Older", NOW + timedelta(minutes=5))])
@@ -67,7 +89,7 @@ def test_older_observation_becoming_available_late_does_not_trigger_stale_change
         assert changes(store, later, NOW + timedelta(minutes=5)) == []
 
 
-def test_sec_submissions_reject_issuer_mismatch():
+def test_sec_submissions_reject_issuer_mismatch() -> None:
     payload = {
         "cik": "0000789019",
         "tickers": ["MSFT"],
@@ -85,7 +107,9 @@ def test_sec_submissions_reject_issuer_mismatch():
         sec_events("AAPL", "0000320193", payload, NOW)
 
 
-def test_sec_archived_rows_cannot_be_used_without_manifest_binding(tmp_path):
+def test_sec_archived_rows_cannot_be_used_without_manifest_binding(
+    tmp_path: Path,
+) -> None:
     import json
     from dataclasses import replace
 
@@ -106,7 +130,9 @@ def test_sec_archived_rows_cannot_be_used_without_manifest_binding(tmp_path):
             store.record("sec", json.dumps(page).encode(), NOW, events)
 
 
-def test_legacy_cache_with_unrecorded_duplicate_history_fails_closed(tmp_path):
+def test_legacy_cache_with_unrecorded_duplicate_history_fails_closed(
+    tmp_path: Path,
+) -> None:
     import sqlite3
 
     path = tmp_path / "research.sqlite"
@@ -121,7 +147,9 @@ def test_legacy_cache_with_unrecorded_duplicate_history_fails_closed(tmp_path):
         assert db.execute("SELECT COUNT(*) FROM versions").fetchone() == (1,)
 
 
-def test_fed_and_bls_receipt_and_revision_are_visible_only_after_receipt(tmp_path):
+def test_fed_and_bls_receipt_and_revision_are_visible_only_after_receipt(
+    tmp_path: Path,
+) -> None:
     from drift.information.workflow import changes
 
     fed = b"""<rss>
@@ -189,7 +217,9 @@ https://www.federalreserve.gov/newsevents/pressreleases/monetary20261118a.htm
         assert [row["event_id"] for row in targeted["evidence"]] == ["fed:fed-1"]
 
 
-def test_reverting_a_source_revision_is_visible_and_reported_as_change(tmp_path):
+def test_reverting_a_source_revision_is_visible_and_reported_as_change(
+    tmp_path: Path,
+) -> None:
     from drift.information.workflow import changes
 
     original = b"""<rss><channel><item><guid>fed-1</guid><title>Original</title>
@@ -214,8 +244,8 @@ def test_reverting_a_source_revision_is_visible_and_reported_as_change(tmp_path)
 
 
 def test_sec_earnings_detection_uses_item_and_preserves_acceptance_and_receipt(
-    tmp_path,
-):
+    tmp_path: Path,
+) -> None:
     import json
 
     payload = {
@@ -242,7 +272,9 @@ def test_sec_earnings_detection_uses_item_and_preserves_acceptance_and_receipt(
         assert context["evidence"][0]["classification"] == "announcement"
 
 
-def test_sec_metadata_cannot_claim_a_fact_absent_from_its_receipt(tmp_path):
+def test_sec_metadata_cannot_claim_a_fact_absent_from_its_receipt(
+    tmp_path: Path,
+) -> None:
     import json
     from dataclasses import replace
 
@@ -270,14 +302,14 @@ def test_sec_metadata_cannot_claim_a_fact_absent_from_its_receipt(tmp_path):
         assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
 
 
-def test_untrusted_feed_links_and_undated_items_fail_closed():
+def test_untrusted_feed_links_and_undated_items_fail_closed() -> None:
     bad = b"<rss><channel><item><guid>x</guid><title>Test</title><link>https://evil.example/a</link></item></channel></rss>"
     assert feed_events("fed", bad, NOW) == ()
     with pytest.raises(ValueError):
         feed_events("other", bad, NOW)
 
 
-def test_store_refuses_an_existing_unrelated_database(tmp_path):
+def test_store_refuses_an_existing_unrelated_database(tmp_path: Path) -> None:
     import sqlite3
 
     path = tmp_path / "research.sqlite"
@@ -296,14 +328,14 @@ def test_store_refuses_an_existing_unrelated_database(tmp_path):
         )
 
 
-def test_news_without_retention_rights_is_not_stored(tmp_path):
+def test_news_without_retention_rights_is_not_stored(tmp_path: Path) -> None:
     with Store(tmp_path / "research.sqlite") as store:
         with pytest.raises(ValueError, match="not authorized"):
             store.record("alpaca", b"unlicensed news content", NOW, ())
         assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
 
 
-def test_bls_atom_uses_published_and_revision_times():
+def test_bls_atom_uses_published_and_revision_times() -> None:
     body = b"""<feed xmlns="http://www.w3.org/2005/Atom">
 <entry>
 <id>cpi-1</id>
@@ -319,7 +351,9 @@ def test_bls_atom_uses_published_and_revision_times():
     assert "not verified" in event.limitations
 
 
-def test_daily_context_limits_old_events_and_reassessment_selects_one(tmp_path):
+def test_daily_context_limits_old_events_and_reassessment_selects_one(
+    tmp_path: Path,
+) -> None:
     from drift.information.workflow import decision_context
 
     with Store(tmp_path / "research.sqlite") as store:
@@ -328,17 +362,27 @@ def test_daily_context_limits_old_events_and_reassessment_selects_one(tmp_path):
         )
         store.record("fed", body, NOW, feed_events("fed", body, NOW))
         context = decision_context(store, {"book": {"cash": "10000"}}, NOW, "daily")
-        assert context["book"]["cash"] == "10000"
-        assert len(context["research_information"]["evidence"]) == 3
-        assert context["research_information"]["omitted_count"] == 2
-        assert [
-            row["event_id"] for row in context["research_information"]["evidence"]
-        ] == ["fed:0", "fed:1", "fed:2"]
+        book = context["book"]
+        information = context["research_information"]
+        assert isinstance(book, dict)
+        assert isinstance(information, dict)
+        assert book["cash"] == "10000"
+        assert len(information["evidence"]) == 3
+        assert information["omitted_count"] == 2
+        assert [row["event_id"] for row in information["evidence"]] == [
+            "fed:0",
+            "fed:1",
+            "fed:2",
+        ]
         targeted = decision_context(store, {}, NOW, "reassessment", event_id="fed:4")
-        assert targeted["research_information"]["evidence"][0]["event_id"] == "fed:4"
+        targeted_information = targeted["research_information"]
+        assert isinstance(targeted_information, dict)
+        assert targeted_information["evidence"][0]["event_id"] == "fed:4"
 
 
-def test_new_event_detection_respects_both_receipt_and_source_clock(tmp_path):
+def test_new_event_detection_respects_both_receipt_and_source_clock(
+    tmp_path: Path,
+) -> None:
     from drift.information.workflow import changes
 
     future = NOW + timedelta(minutes=5)
@@ -349,7 +393,7 @@ def test_new_event_detection_respects_both_receipt_and_source_clock(tmp_path):
         assert changes(store, NOW, future) == ["fed:future"]
 
 
-def test_store_rejects_event_available_before_receipt(tmp_path):
+def test_store_rejects_event_available_before_receipt(tmp_path: Path) -> None:
     from drift.information.workflow import Event
 
     event = Event(
@@ -370,7 +414,7 @@ def test_store_rejects_event_available_before_receipt(tmp_path):
         assert not review(store, NOW, "daily")["evidence"]
 
 
-def test_bls_atom_carries_bounded_attributed_release_content():
+def test_bls_atom_carries_bounded_attributed_release_content() -> None:
     body = b"""<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>cpi-2</id>
 <title>CPI release</title><link href="https://www.bls.gov/news.release/cpi.htm"/>
 <published>2026-11-10T12:00:00Z</published><updated>2026-11-10T12:00:00Z</updated>
@@ -380,13 +424,15 @@ def test_bls_atom_carries_bounded_attributed_release_content():
     assert event.classification == "announcement"
 
 
-def test_feed_rejects_dtd_in_untrusted_xml():
+def test_feed_rejects_dtd_in_untrusted_xml() -> None:
     body = b'<!DOCTYPE rss [<!ENTITY x "expanded">]><rss><channel/></rss>'
     with pytest.raises(ValueError, match="DTD"):
         feed_events("fed", body, NOW)
 
 
-def test_review_rejects_a_changed_normalized_payload_even_with_valid_receipt(tmp_path):
+def test_review_rejects_a_changed_normalized_payload_even_with_valid_receipt(
+    tmp_path: Path,
+) -> None:
     import json
 
     body = _fed_fixture([("tamper", "Original announcement", NOW)])
@@ -401,8 +447,8 @@ def test_review_rejects_a_changed_normalized_payload_even_with_valid_receipt(tmp
 
 
 def test_review_rejects_forged_normalized_event_even_if_revision_hash_is_recomputed(
-    tmp_path,
-):
+    tmp_path: Path,
+) -> None:
     import hashlib
     import json
 
@@ -429,7 +475,7 @@ def test_review_rejects_forged_normalized_event_even_if_revision_hash_is_recompu
             review(store, NOW, "daily")
 
 
-def test_review_refuses_tampered_availability_before_receipt(tmp_path):
+def test_review_refuses_tampered_availability_before_receipt(tmp_path: Path) -> None:
     body = _fed_fixture([("early", "Announcement", NOW)])
     with Store(tmp_path / "research.sqlite") as store:
         store.record("fed", body, NOW, feed_events("fed", body, NOW))
@@ -442,7 +488,9 @@ def test_review_refuses_tampered_availability_before_receipt(tmp_path):
             review(store, NOW, "daily")
 
 
-def test_review_refuses_backdated_receipt_against_original_receipt(tmp_path):
+def test_review_refuses_backdated_receipt_against_original_receipt(
+    tmp_path: Path,
+) -> None:
     body = _fed_fixture([("backdated", "Announcement", NOW - timedelta(hours=2))])
     with Store(tmp_path / "research.sqlite") as store:
         store.record("fed", body, NOW, feed_events("fed", body, NOW))
