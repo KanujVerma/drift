@@ -28,6 +28,7 @@ from drift.manager.book import (
     DECISION,
     FEEDBACK,
     FILL,
+    INFORMATION_REQUEST_ATTEMPT,
     INGEST,
     MARK,
     OPENED,
@@ -376,6 +377,29 @@ class PortfolioManager:
         existing = _find(events, dedup)
         if existing is not None:
             return _duplicate_view(events, existing, proposal)
+        proposal_day = proposal.as_of.date().isoformat()
+        if (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements
+            and recorded_at is None
+            and any(
+                event.event_type == INFORMATION_REQUEST_ATTEMPT
+                and (
+                    event.deduplication_key
+                    == f"information-request-attempt:{proposal_day}"
+                    or thaw(event.payload).get("session_day") == proposal_day
+                )
+                for event in events
+            )
+        ):
+            return _result(
+                status="rejected",
+                reasons=("reserved_attempt: use the matching scripted handoff",),
+                proposal_id=str(proposal.proposal_id),
+                snapshot=_book_at(events, proposal.as_of),
+                fill=None,
+                inference=proposal.inference,
+                model_identity=proposal.model_identity,
+            )
         if _pilot_book(mandate) and not _pilot_invalidations_agree(
             self._ledger, proposal.as_of
         ):

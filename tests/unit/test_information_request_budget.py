@@ -446,9 +446,7 @@ def test_rejected_recorded_decision_still_consumes_study_cutoff(tmp_path):
         )
     )
     assert second["status"] == "rejected"
-    assert any(
-        "decision_before_recorded_state" in reason for reason in second["reasons"]
-    )
+    assert any("reserved_attempt" in reason for reason in second["reasons"])
     assert ledger.verified_events()[-1].event_hash == before
 
 
@@ -465,3 +463,130 @@ def test_manager_rejects_recorded_time_without_study_reservation(tmp_path):
             expected_review_head=before,
         )
     assert ledger.verified_events()[-1].event_hash == before
+
+
+@pytest.mark.parametrize("same_proposal_id", [True, False])
+def test_equal_cutoff_reservation_blocks_unbound_direct_decision_and_preserves_cursors(
+    tmp_path, same_proposal_id
+):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    path, _ = _prepared(tmp_path)
+    attempt = reserve_request(path, CUTOFF)
+    ledger = SQLiteLedger.open_existing(path)
+    attempt_event = ledger.verified_events()[-1]
+    unbound_id = (
+        BUY_ID if same_proposal_id else deterministic_memory_uuid7("unbound-study")
+    )
+    unbound = _proposal(as_of=CUTOFF, proposal_id=unbound_id)
+    result = PortfolioManager.recover(path).propose(unbound)
+    assert result["status"] == "rejected"
+    assert any("reserved" in reason for reason in result["reasons"])
+    assert ledger.verified_events()[-1].event_hash == attempt["attempt_hash"]
+    assert ledger.events_after(CUTOFF) == ()
+    assert ledger.events_after(attempt_event.event_id) == ()
+    recorded_at = CUTOFF + timedelta(seconds=1)
+    bound = submit_reserved_scripted_proposal(
+        path, _proposal(as_of=CUTOFF), recorded_at=recorded_at
+    )
+    assert bound["decision"]["status"] == "accepted"
+    decision_event = ledger.verified_events()[-1]
+    assert ledger.events_after(CUTOFF) == (decision_event,)
+    assert ledger.events_after(attempt_event.event_id) == (decision_event,)
+
+
+def test_study_direct_decision_remains_supported_without_reservation(tmp_path):
+    from test_manager_cycle import _proposal
+
+    path, _ = _prepared(tmp_path)
+    assert (
+        PortfolioManager.recover(path).propose(_proposal(as_of=CUTOFF))["status"]
+        == "accepted"
+    )
+
+
+def test_quote_refuses_historical_unbound_equal_time_decision(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_costs import quote_recorded_trade
+    from drift.information.study_model import reserve_request
+    from drift.manager.book import DECISION, append_manager_event, replay, thaw
+    from drift.manager.models import EvidenceItem
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    observed = datetime(2026, 1, 6, 15, tzinfo=UTC)
+    trade = EvidenceItem(
+        evidence_id="synthetic-unbound-trade",
+        kind="observation",
+        symbol="ACME",
+        observed_at=observed,
+        available_at=observed + timedelta(seconds=1),
+        limitations=("Synthetic, source not authenticated.",),
+        summary="Synthetic trade",
+        source_label="fixture",
+        price="99.9",
+        price_role="trade",
+    )
+    packet = _packet().model_copy(update={"evidence": _packet().evidence + (trade,)})
+    target_dir, donor_dir = tmp_path / "target", tmp_path / "donor"
+    target_dir.mkdir()
+    donor_dir.mkdir()
+    target, _ = _prepared(target_dir, packet=packet)
+    donor, _ = _prepared(donor_dir, packet=packet)
+    wrong_id = deterministic_memory_uuid7("historical-unbound-study")
+    assert (
+        PortfolioManager.recover(donor).propose(
+            _proposal(as_of=CUTOFF, proposal_id=wrong_id)
+        )["status"]
+        == "accepted"
+    )
+    donor_decision = SQLiteLedger.open_existing(donor).verified_events()[-1]
+    reserve_request(target, CUTOFF)
+    ledger = SQLiteLedger(target, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    legacy = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=DECISION,
+        dedup_key=f"proposal:{wrong_id}",
+        timestamp=CUTOFF,
+        payload=thaw(donor_decision.payload),
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="attempt|decision|review"):
+        quote_recorded_trade(
+            target, wrong_id, trade.evidence_id, observed + timedelta(seconds=1), 10
+        )
+    assert ledger.verified_events()[-1].event_hash == legacy.event_hash
+
+
+def test_prior_session_reservation_does_not_block_next_session_direct_review(tmp_path):
+    from datetime import date
+
+    from test_manager_cycle import _proposal, _session
+
+    from drift.information.study_model import reserve_request
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    packet = _packet()
+    packet = packet.model_copy(
+        update={"sessions": packet.sessions + (_session(date(2026, 1, 7)),)}
+    )
+    path, _ = _prepared(tmp_path, packet=packet)
+    reserve_request(path, CUTOFF)
+    next_cutoff = datetime(2026, 1, 6, 22, tzinfo=UTC)
+    result = PortfolioManager.recover(path).propose(
+        _proposal(
+            as_of=next_cutoff,
+            proposal_id=deterministic_memory_uuid7("next-session"),
+            evidence_ids=("ev-fund", "ev-tue-close"),
+        )
+    )
+    assert result["status"] == "accepted"

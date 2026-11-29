@@ -15,6 +15,7 @@ from drift.information.decision import _book
 from drift.manager.book import (
     DECISION,
     FILL,
+    INFORMATION_REQUEST_ATTEMPT,
     evidence_hash,
     identity_hash,
     packet_through,
@@ -24,6 +25,7 @@ from drift.manager.book import (
 )
 from drift.manager.decide import fill_limit_reasons
 from drift.manager.models import (
+    INFORMATION_POST_CLOSE,
     InvestmentProposal,
     SimulationMandate,
     money_text,
@@ -150,10 +152,19 @@ def quote_recorded_trade(
     parsed = InvestmentProposal.model_validate_json(json.dumps(proposal))
     packet = packet_through(events, until=as_of)
     _, mandate, *_ = replay(events)
-    if parsed.as_of != decision.timestamp:
+    index = events.index(decision)
+    session_day = parsed.as_of.date().isoformat()
+    prior_reservation = INFORMATION_POST_CLOSE in mandate.acknowledgements and any(
+        event.event_type == INFORMATION_REQUEST_ATTEMPT
+        and (
+            event.deduplication_key == f"information-request-attempt:{session_day}"
+            or thaw(event.payload).get("session_day") == session_day
+        )
+        for event in events[:index]
+    )
+    if parsed.as_of != decision.timestamp or prior_reservation:
         from drift.information.study_model import _validated_reserved_pair
 
-        index = events.index(decision)
         _review, attempt, next_open = _validated_reserved_pair(
             events[:index], packet, mandate, ledger.path, parsed
         )
