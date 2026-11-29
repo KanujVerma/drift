@@ -1,0 +1,56 @@
+# One-off independent checkout for PR #697; canonical PR merge CI is unchanged.
+name: exact revision verification 697
+
+on:
+  push:
+    branches: [codex/ci-exact-eda454bf]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      UV_LOCKED: "1"
+      UV_PYTHON_PREFERENCE: only-managed
+      EXPECTED_REVISION: eda454bf713c4df33167c830e05f8a0987e4aa5c
+      BASE_REVISION: 53a94ba58d85700c2ea1e2dcb2374b1aec764985
+    steps:
+      - name: Check out exact candidate revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: eda454bf713c4df33167c830e05f8a0987e4aa5c
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked-out commit identity
+        run: |
+          actual="$(git rev-parse HEAD)"
+          printf 'Expected %s\nChecked out %s\n' "$EXPECTED_REVISION" "$actual"
+          test "$actual" = "$EXPECTED_REVISION"
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: false
+      - name: Install pinned Python and dependencies
+        run: |
+          uv python install
+          uv sync --locked
+          uv run python -c "import pathlib, sys; print(sys.version); print(sys.executable); assert sys.version.split()[0] == pathlib.Path('.python-version').read_text().strip()"
+      - name: Test Drift ChatGPT sign-in
+        working-directory: tools/chatgpt-signin
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+      - name: Run canonical full verification commands
+        run: |
+          uv run pytest
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run mypy src tests
+          uv build
+          git diff --check
+          git diff --check "$BASE_REVISION" HEAD
+          git status --porcelain --untracked-files=no
+          test -z "$(git status --porcelain --untracked-files=no)"
