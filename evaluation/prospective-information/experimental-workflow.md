@@ -79,3 +79,10 @@ pagination and revision recovery, complete macro release and vintage coverage,
 automatic orchestration, model-authenticated decisions, matched controls and
 prospective measurement remain open. Output content is untrusted, has not been
 independently reviewed, and is not proof of investment value.
+
+`drift.information.study_costs.quote_study_fill` can quote the proposed $1 plus
+0, 10, or 25 basis-point scenarios against an isolated book's settled cash and
+cost-basis-denominator limits. It returns the inspected book head but does not
+bind its price to a source or cutoff, execute a fill, record a ledger event, or
+establish that arms are matched. The production simulation manager still uses
+its fixed `fill_fee`; this quote is not yet the study's execution accounting.
