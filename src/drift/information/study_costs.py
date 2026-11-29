@@ -84,12 +84,13 @@ def _require_no_visible_trade_invalidation(
             if notice.evidence_id.startswith(prefix)
             else None
         )
-        if (
-            not separator
-            or canonical is None
-            or status not in {"canceled", "incorrect"}
-        ):
-            if notice.symbol == item.symbol:
+        if not separator or canonical is None:
+            raise ValueError("malformed trade invalidation notice")
+        if status not in {"canceled", "incorrect"}:
+            if (
+                notice.symbol == item.symbol
+                or canonical.split(":", 2)[1] == item.symbol
+            ):
                 raise ValueError("malformed trade invalidation notice")
             continue
         notice_symbol = canonical.split(":", 2)[1]
