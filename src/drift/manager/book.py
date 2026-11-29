@@ -63,6 +63,10 @@ PROSPECTIVE_EXPIRED = "manager.prospective_expired"
 PROSPECTIVE_CA_STATUS = "manager.prospective_corporate_action_status"
 PROSPECTIVE_REQUEST_ATTEMPT = "manager.prospective_request_attempt"
 PROSPECTIVE_REQUEST_COMPLETION = "manager.prospective_request_completion"
+OFFICIAL_REVIEW = "manager.official_research_review"
+OFFICIAL_ATTEMPT = "manager.official_research_attempt"
+OFFICIAL_FAILURE = "manager.official_research_failure"
+OFFICIAL_COMPLETION = "manager.official_research_completion"
 
 CLOCK_LIMITATIONS = tuple(
     sorted(
@@ -512,6 +516,10 @@ def replay(
             PROSPECTIVE_CA_STATUS,
             PROSPECTIVE_REQUEST_ATTEMPT,
             PROSPECTIVE_REQUEST_COMPLETION,
+            OFFICIAL_REVIEW,
+            OFFICIAL_ATTEMPT,
+            OFFICIAL_FAILURE,
+            OFFICIAL_COMPLETION,
         ):
             continue
         message = f"unknown manager event {event.event_type}"

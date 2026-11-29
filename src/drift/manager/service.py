@@ -244,10 +244,16 @@ class PortfolioManager:
 
     @_serialize_pilot_book
     def propose(
-        self, proposal: InvestmentProposal, *, enforce_event_time: bool = False
+        self,
+        proposal: InvestmentProposal,
+        *,
+        enforce_event_time: bool = False,
+        expected_head: str | None = None,
     ) -> Json:
         """Validate one proposal and simulate it only when it is eligible."""
         events = self._ledger.verified_events()
+        if expected_head is not None and events[-1].event_hash != expected_head:
+            raise ManagerError("ledger head changed after reviewed response")
         packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
         packet = packet_through(events, until=proposal.as_of)
         dedup = f"proposal:{proposal.proposal_id}"
