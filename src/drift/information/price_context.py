@@ -10,21 +10,27 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID
 
+from drift.domain.events import AuditEvent
 from drift.information.decision import _book
 from drift.manager.book import (
-    DECISION,
-    FEEDBACK,
-    FILL,
-    INFORMATION_REQUEST_ATTEMPT,
+    INFORMATION_COST_CONFIG,
     INFORMATION_REVIEW,
-    REFLECTION,
+    INGEST,
+    MARK,
+    OPENED,
     Json,
     append_manager_event,
     packet_through,
     replay,
+    thaw,
 )
 from drift.manager.models import INFORMATION_POST_CLOSE, parse_money
-from drift.manager.service import _require_study_isolation, _study_review_session
+from drift.manager.service import (
+    _invalidated_trade_ids,
+    _require_study_isolation,
+    _study_review_session,
+)
+from drift.prospective.trade_identity import normalize_trade_id
 from drift.serialization.canonical import content_hash
 
 
@@ -177,6 +183,70 @@ def price_context(book_path: Path, cutoff: datetime) -> dict[str, object]:
     return context
 
 
+def validate_first_price_review(events: tuple[AuditEvent, ...]) -> dict[str, str]:
+    """Reconstruct a first price review and its private aliases from its prefix.
+
+    This checks retained consistency only; it does not authenticate source data.
+    """
+    if len(events) < 2 or events[-1].event_type != INFORMATION_REVIEW:
+        raise ValueError("first price-only review required")
+    review = events[-1]
+    prior = events[:-1]
+    cutoff = review.timestamp
+    if any(
+        event.event_type not in (OPENED, INGEST, MARK, INFORMATION_COST_CONFIG)
+        or event.timestamp > cutoff
+        for event in prior
+    ):
+        raise ValueError("first price-only review has unverified prior activity")
+    packet, mandate, *_ = replay(prior)
+    if (
+        INFORMATION_POST_CLOSE not in mandate.acknowledgements
+        or prior[0].timestamp != packet.sessions[0].opened_at
+    ):
+        raise ValueError("first price-only review has invalid opening state")
+    payload = thaw(review.payload)
+    context = payload.get("context")
+    if (
+        payload.get("arm") != "price"
+        or not isinstance(context, dict)
+        or set(context) != {"as_of", "book", "decisions", "evidence"}
+        or context.get("as_of") != cutoff.isoformat()
+        or context.get("book")
+        != {"cash": packet.portfolio_context.cash, "holdings": []}
+        or context.get("decisions") != []
+        or content_hash(context) != payload.get("context_sha256")
+    ):
+        raise ValueError("invalid price-only review context")
+    visible = packet_through(prior, until=cutoff)
+    invalidated = _invalidated_trade_ids(visible, cutoff)
+    mapping: dict[str, str] = {}
+    expected = []
+    for item in visible.evidence:
+        if (
+            item.kind != "observation"
+            or item.observed_at > cutoff
+            or item.available_at > cutoff
+            or normalize_trade_id(item.evidence_id) in invalidated
+        ):
+            continue
+        row = {
+            "symbol": item.symbol,
+            "price": item.price,
+            "role": item.price_role,
+            "observed_at": item.observed_at.isoformat(),
+            "available_at": item.available_at.isoformat(),
+        }
+        alias = content_hash(row)
+        if alias in mapping:
+            raise ValueError("ambiguous duplicate price observations")
+        mapping[alias] = item.evidence_id
+        expected.append({"evidence_id": alias, **row})
+    if context.get("evidence") != expected or payload.get("citation_map") != mapping:
+        raise ValueError("invalid price-only citation map or evidence")
+    return mapping
+
+
 def prepare_price_review(
     book_path: Path, proposal_id: UUID, cutoff: datetime, *, symbol: str
 ) -> dict[str, object]:
@@ -198,15 +268,7 @@ def prepare_price_review(
     if any(event.timestamp > cutoff for event in events):
         raise ValueError("review precedes recorded book state")
     if any(
-        event.event_type
-        in (
-            DECISION,
-            FEEDBACK,
-            FILL,
-            INFORMATION_REQUEST_ATTEMPT,
-            INFORMATION_REVIEW,
-            REFLECTION,
-        )
+        event.event_type not in (OPENED, INGEST, MARK, INFORMATION_COST_CONFIG)
         for event in events
     ):
         raise ValueError("first price-only review requires an unused study book")

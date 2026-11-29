@@ -107,3 +107,196 @@ def test_distinct_offline_reviews_share_a_reservation_authority(tmp_path):
         )
         assert decision["request_status"] == "scripted_no_model_call"
         assert decision["decision"]["status"] == "accepted"
+
+
+def test_price_review_rejects_other_request_history(tmp_path):
+    from datetime import timedelta
+
+    from test_manager_cycle import OPEN
+
+    from drift.information.price_context import prepare_price_review
+    from drift.manager.book import PROSPECTIVE_REQUEST_ATTEMPT, append_manager_event
+
+    _, book = _books(tmp_path)
+    ledger = SQLiteLedger(book, create_schema=False)
+    events = ledger.verified_events()
+    append_manager_event(
+        ledger,
+        book_id=events[0].entity_id,
+        event_type=PROSPECTIVE_REQUEST_ATTEMPT,
+        dedup_key="older-other-request",
+        timestamp=OPEN + timedelta(seconds=2),
+        payload={},
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="first price-only"):
+        prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
+
+
+def test_price_reservation_refuses_a_research_review(tmp_path):
+    from datetime import timedelta
+
+    from drift.information.decision import prepare_review
+    from drift.information.paired_budget import create_budget, reserve_pair_attempt
+    from drift.information.workflow import Store
+
+    research, price = _books(tmp_path)
+    research.parent.rename(tmp_path / "research")
+    price.parent.rename(tmp_path / "price")
+    research = tmp_path / "research" / "book.sqlite"
+    price = tmp_path / "price" / "book.sqlite"
+    with Store(tmp_path / "cache.sqlite") as store:
+        prepare_review(store, price, BUY_ID, CUTOFF, "daily", symbol="ACME")
+    reserve_request(price, CUTOFF + timedelta(seconds=1))
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=research, price_book=price)
+    with pytest.raises(ValueError, match="price.*review"):
+        reserve_pair_attempt(budget, "price", CUTOFF)
+
+
+def test_scripted_price_trade_translates_citation_to_its_source(tmp_path):
+    from datetime import timedelta
+
+    from drift.information.price_context import prepare_price_review
+    from drift.information.study_model import submit_reserved_scripted_proposal
+    from drift.manager.models import ExitCondition
+
+    _, book = _books(tmp_path)
+    review = prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
+    citation = next(
+        row["evidence_id"]
+        for row in review["context"]["evidence"]
+        if row["symbol"] == "ACME" and row["price"] == "100"
+    )
+    reserve_request(book, CUTOFF + timedelta(seconds=1))
+    proposal = _proposal(
+        as_of=CUTOFF,
+        evidence_ids=(citation,),
+        thesis="Price-only fixture.",
+        exit_conditions=(ExitCondition(kind="price_below", threshold="90"),),
+    )
+    result = submit_reserved_scripted_proposal(
+        book, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
+    )
+    assert result["decision"]["status"] == "accepted"
+    event = SQLiteLedger.open_existing(book).verified_events()[-1]
+    assert thaw(event.payload)["proposal"]["evidence_ids"] == ["ev-close"]
+
+
+@pytest.mark.parametrize("bad_source", ["ev-fund", "ev-stale"])
+def test_price_citation_map_cannot_be_changed_to_another_source(
+    tmp_path, monkeypatch, bad_source
+):
+    from datetime import timedelta
+
+    from drift.information import price_context
+    from drift.information.study_model import submit_reserved_scripted_proposal
+    from drift.manager.models import ExitCondition
+
+    _, book = _books(tmp_path)
+    append = price_context.append_manager_event
+
+    def altered_append(*args, **kwargs):
+        payload = kwargs["payload"]
+        alias = next(
+            k for k, source in payload["citation_map"].items() if source == "ev-close"
+        )
+        payload["citation_map"][alias] = bad_source
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(price_context, "append_manager_event", altered_append)
+    review = price_context.prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
+    citation = next(
+        row["evidence_id"]
+        for row in review["context"]["evidence"]
+        if row["symbol"] == "ACME" and row["price"] == "100"
+    )
+    reserve_request(book, CUTOFF + timedelta(seconds=1))
+    head = SQLiteLedger.open_existing(book).verified_events()[-1].event_hash
+    proposal = _proposal(
+        as_of=CUTOFF,
+        evidence_ids=(citation,),
+        exit_conditions=(ExitCondition(kind="price_below", threshold="90"),),
+    )
+    with pytest.raises(ValueError, match="citation map"):
+        submit_reserved_scripted_proposal(
+            book, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
+        )
+    assert SQLiteLedger.open_existing(book).verified_events()[-1].event_hash == head
+
+
+def test_research_reservation_refuses_a_price_review(tmp_path):
+    from datetime import timedelta
+
+    from drift.information.paired_budget import create_budget, reserve_pair_attempt
+    from drift.information.price_context import prepare_price_review
+
+    research, price = _books(tmp_path)
+    research.parent.rename(tmp_path / "research")
+    price.parent.rename(tmp_path / "price")
+    research = tmp_path / "research" / "book.sqlite"
+    price = tmp_path / "price" / "book.sqlite"
+    prepare_price_review(research, BUY_ID, CUTOFF, symbol="ACME")
+    reserve_request(research, CUTOFF + timedelta(seconds=1))
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=research, price_book=price)
+    with pytest.raises(ValueError, match="research review"):
+        reserve_pair_attempt(budget, "research", CUTOFF)
+
+
+def test_cited_price_decision_reaches_provisional_execution(tmp_path):
+    from datetime import timedelta
+
+    from test_information_study_execution import OBSERVED, RECEIVED, RECORDED, STAMP
+
+    from drift.information.price_context import prepare_price_review
+    from drift.information.study_execution import record_exploratory_fill
+    from drift.information.study_model import submit_reserved_scripted_proposal
+    from drift.manager.models import EvidenceItem, ExitCondition
+    from drift.prospective.trade_identity import canonical_trade_id
+
+    identity = canonical_trade_id("iex", "ACME", STAMP, "V", 42)
+    trade = EvidenceItem(
+        evidence_id=identity,
+        kind="observation",
+        symbol="ACME",
+        observed_at=OBSERVED,
+        available_at=RECEIVED,
+        limitations=("Synthetic, not authenticated.",),
+        summary="Synthetic trade",
+        source_label="alpaca-trades-v2-iex",
+        price="99.9",
+        price_role="trade",
+    )
+    _, book = _books(tmp_path, extra=(trade,))
+    review = prepare_price_review(book, BUY_ID, CUTOFF, symbol="ACME")
+    alias = next(
+        item["evidence_id"]
+        for item in review["context"]["evidence"]
+        if item["symbol"] == "ACME" and item["price"] == "100"
+    )
+    reserve_request(book, CUTOFF + timedelta(seconds=1))
+    proposal = _proposal(
+        as_of=CUTOFF,
+        evidence_ids=(alias,),
+        exit_conditions=(ExitCondition(kind="price_below", threshold="90"),),
+    )
+    decision = submit_reserved_scripted_proposal(
+        book, proposal, recorded_at=CUTOFF + timedelta(seconds=2)
+    )
+    assert decision["decision"]["status"] == "accepted"
+    body = json.dumps(
+        {
+            "trades": {
+                "ACME": [
+                    {"t": STAMP, "p": 99.9, "s": 10, "i": 42, "x": "V", "c": ["@"]}
+                ]
+            },
+            "next_page_token": None,
+        }
+    ).encode()
+    fill = record_exploratory_fill(
+        book, BUY_ID, identity, body=body, received_at=RECEIVED, recorded_at=RECORDED
+    )
+    assert fill["status"] == "filled_provisional"
+    assert fill["total_fee"] == "1.999"

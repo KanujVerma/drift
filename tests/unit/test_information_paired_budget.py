@@ -9,6 +9,7 @@ from test_information_study_matching import _books
 from test_manager_cycle import BUY_ID
 
 from drift.information.decision import prepare_review
+from drift.information.price_context import prepare_price_review
 from drift.information.study_model import reserve_request
 from drift.information.workflow import Store
 
@@ -20,8 +21,11 @@ def _reserved_books(tmp_path):
     a = tmp_path / "research" / "book.sqlite"
     b = tmp_path / "price" / "book.sqlite"
     for index, path in enumerate((a, b)):
-        with Store(tmp_path / f"research-{index}.sqlite") as store:
-            prepare_review(store, path, BUY_ID, CUTOFF, "daily", symbol="ACME")
+        if index == 0:
+            with Store(tmp_path / f"research-{index}.sqlite") as store:
+                prepare_review(store, path, BUY_ID, CUTOFF, "daily", symbol="ACME")
+        else:
+            prepare_price_review(path, BUY_ID, CUTOFF, symbol="ACME")
         reserve_request(path, CUTOFF + timedelta(seconds=1))
     return a, b
 

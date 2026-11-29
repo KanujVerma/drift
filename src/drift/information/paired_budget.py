@@ -185,6 +185,19 @@ def reserve_pair_attempt(path: Path, arm: Arm, cutoff: datetime) -> dict[str, st
         attempt = events[-1]
         review = events[-2]
         payload = thaw(attempt.payload)
+        review_payload = thaw(review.payload)
+        if arm == "price":
+            from drift.information.price_context import validate_first_price_review
+
+            validate_first_price_review(events[:-1])
+        else:
+            context = review_payload.get("context")
+            if (
+                review_payload.get("arm") == "price"
+                or not isinstance(context, dict)
+                or not isinstance(context.get("research_information"), dict)
+            ):
+                raise ValueError("research review required for research arm")
         if review.timestamp != cutoff or payload.get("session_day") != day:
             raise ValueError("reserved study cutoff does not match")
         context_hash = payload.get("context_sha256")

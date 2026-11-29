@@ -11,7 +11,7 @@ before retrying: the reservation may already have committed.
 
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID
 
 from drift.domain.events import AuditEvent
@@ -221,6 +221,8 @@ def _validated_reserved_pair(
     mandate: SimulationMandate,
     book_path: Path,
     proposal: InvestmentProposal,
+    *,
+    price_citations: Literal["public", "source"] = "source",
 ) -> tuple[AuditEvent, AuditEvent, datetime]:
     """Check an adjacent review/attempt pair without authenticating its origin."""
     if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
@@ -244,6 +246,18 @@ def _validated_reserved_pair(
         or proposal.as_of != cutoff
     ):
         raise ValueError("review and proposal do not match the study cutoff")
+    if review_payload.get("arm") == "price":
+        from drift.information.price_context import validate_first_price_review
+
+        mapping = validate_first_price_review(events[:-1])
+        if price_citations == "source":
+            inverse = {source: alias for alias, source in mapping.items()}
+            if any(identifier not in inverse for identifier in proposal.evidence_ids):
+                raise ValueError("proposal cites evidence outside price review")
+            public_ids = tuple(
+                inverse[identifier] for identifier in proposal.evidence_ids
+            )
+            proposal = proposal.model_copy(update={"evidence_ids": public_ids})
     _validate_scripted_proposal(review_payload, proposal)
     session_day = cutoff.astimezone(UTC).date().isoformat()
     attempt_payload = thaw(attempt.payload)
@@ -284,10 +298,19 @@ def submit_reserved_scripted_proposal(
     events = ledger.verified_events()
     packet, mandate, _, _, _, _ = replay(events)
     review, attempt, next_open = _validated_reserved_pair(
-        events, packet, mandate, book_path, proposal
+        events, packet, mandate, book_path, proposal, price_citations="public"
     )
     if not attempt.timestamp < recorded_at < next_open:
         raise ValueError("recording time must follow the attempt and precede next open")
+    if thaw(review.payload).get("arm") == "price":
+        from drift.information.price_context import validate_first_price_review
+
+        mapping = validate_first_price_review(events[:-1])
+        proposal = proposal.model_copy(
+            update={
+                "evidence_ids": tuple(mapping[item] for item in proposal.evidence_ids)
+            }
+        )
     result = manager.propose(
         proposal,
         enforce_event_time=False,
