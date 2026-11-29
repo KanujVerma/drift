@@ -1,0 +1,67 @@
+"""The price-only view must not pass through arbitrary source text."""
+
+import json
+from datetime import timedelta
+
+from test_information_request_budget import CUTOFF
+from test_information_study_matching import _books, _extra
+
+
+def test_price_view_does_not_expose_research_or_observation_free_text(tmp_path):
+    from drift.information.price_context import price_context
+
+    secret = "SECRET_NEWS_and_fundamental"
+    extra = (
+        _extra(kind="news").model_copy(update={"summary": secret}),
+        _extra().model_copy(
+            update={
+                "evidence_id": secret,
+                "summary": secret,
+                "source_label": secret,
+                "limitations": (secret,),
+            }
+        ),
+        _extra().model_copy(
+            update={
+                "evidence_id": "future",
+                "observed_at": CUTOFF + timedelta(seconds=1),
+                "available_at": CUTOFF + timedelta(seconds=1),
+            }
+        ),
+    )
+    _, book = _books(tmp_path, extra=extra)
+    view = price_context(book, CUTOFF)
+    assert secret not in json.dumps(view)
+    assert "future" not in json.dumps(view)
+    assert any(p["price"] == "99" for p in view["prices"])
+    assert all(
+        set(p) == {"id", "symbol", "price", "role", "observed_at", "available_at"}
+        for p in view["prices"]
+    )
+
+
+def test_price_view_is_read_only_and_requires_a_declared_aware_cutoff(tmp_path):
+    import pytest
+
+    from drift.information.price_context import price_context
+    from drift.ledger.sqlite import SQLiteLedger
+
+    _, book = _books(tmp_path)
+    before = SQLiteLedger.open_existing(book).verified_events()[-1].event_hash
+    for cutoff in (CUTOFF.replace(tzinfo=None), CUTOFF + timedelta(seconds=1)):
+        with pytest.raises(ValueError):
+            price_context(book, cutoff)
+    price_context(book, CUTOFF)
+    assert SQLiteLedger.open_existing(book).verified_events()[-1].event_hash == before
+
+
+def test_price_view_rejects_ambiguous_identical_price_rows(tmp_path):
+    import pytest
+
+    from drift.information.price_context import price_context
+
+    first = _extra().model_copy(update={"evidence_id": "first"})
+    second = first.model_copy(update={"evidence_id": "second"})
+    _, book = _books(tmp_path, extra=(first, second))
+    with pytest.raises(ValueError, match="duplicate"):
+        price_context(book, CUTOFF)
