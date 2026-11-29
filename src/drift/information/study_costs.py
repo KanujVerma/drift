@@ -244,7 +244,14 @@ def quote_recorded_trade(
         from drift.information.study_model import _validated_reserved_pair
 
         _review, attempt, next_open = _validated_reserved_pair(
-            events[:index], packet, mandate, ledger.path, parsed
+            events[:index],
+            packet,
+            mandate,
+            ledger.path,
+            parsed,
+            decision_recorded_at=decision.timestamp,
+            recorded_receipt_hash=data.get("information_completion_receipt_sha256"),
+            require_receipt_reference=True,
         )
         if not attempt.timestamp < decision.timestamp < next_open or data.get(
             "proposal_hash"

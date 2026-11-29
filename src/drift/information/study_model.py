@@ -223,6 +223,9 @@ def _validated_reserved_pair(
     proposal: InvestmentProposal,
     *,
     price_citations: Literal["public", "source"] = "source",
+    decision_recorded_at: datetime | None = None,
+    recorded_receipt_hash: object = None,
+    require_receipt_reference: bool = False,
 ) -> tuple[AuditEvent, AuditEvent, datetime]:
     """Check an adjacent review/attempt pair without authenticating its origin."""
     if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
@@ -246,6 +249,22 @@ def _validated_reserved_pair(
         or proposal.as_of != cutoff
     ):
         raise ValueError("review and proposal do not match the study cutoff")
+    if proposal.inference == "native_supervised":
+        from drift.information.paired_native import validate_native_for_book
+
+        if decision_recorded_at is None:
+            raise ValueError("native decision recording time required")
+        receipt_hash = validate_native_for_book(
+            book_path,
+            proposal,
+            decision_recorded_at,
+            allow_settled_history=require_receipt_reference,
+        )
+        if require_receipt_reference and recorded_receipt_hash != receipt_hash:
+            raise ValueError("native decision receipt reference mismatch")
+        proposal = proposal.model_copy(
+            update={"inference": "scripted", "model_identity": None}
+        )
     if review_payload.get("arm") == "price":
         from drift.information.price_context import validate_first_price_review
 

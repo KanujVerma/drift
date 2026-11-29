@@ -592,3 +592,64 @@ def test_research_review_retains_information_named_price_observation(tmp_path):
             row.get("evidence_id") == "information:price-1"
             for row in snapshot["context"]["evidence"]
         )
+
+
+def test_paired_snapshot_rejects_research_book_with_hidden_prior_fill(tmp_path):
+    from test_manager_cycle import ACME, OPEN
+
+    from drift.information.paired_budget import (
+        create_budget,
+        paired_request_snapshot,
+        reserve_pair_attempt,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import (
+        MARK,
+        append_manager_event,
+        apply_fill_json,
+        replay,
+        take_snapshot,
+    )
+
+    research, price = _books(tmp_path)
+    research.parent.rename(tmp_path / "research")
+    price.parent.rename(tmp_path / "price")
+    research = tmp_path / "research" / "book.sqlite"
+    price = tmp_path / "price" / "book.sqlite"
+    ledger = SQLiteLedger(research, create_schema=False)
+    events = ledger.verified_events()
+    packet, _, _, _, book_id, kernel = replay(events)
+    fill = {
+        "fill_price": "100",
+        "quantity": 10,
+        "security_id": str(ACME),
+        "side": "buy",
+        "transaction_costs": "1",
+    }
+    apply_fill_json(kernel, fill)
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=MARK,
+        dedup_key="research-hidden-fill",
+        timestamp=OPEN + timedelta(seconds=2),
+        payload={
+            "advances": [],
+            "fill": fill,
+            "mark": None,
+            "snapshot": take_snapshot(kernel, packet),
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with Store(tmp_path / "cache.sqlite") as store:
+        prepare_review(store, research, BUY_ID, CUTOFF, "daily", symbol="ACME")
+    prepare_price_review(price, BUY_ID, CUTOFF, symbol="ACME")
+    for book in (research, price):
+        reserve_request(book, CUTOFF + timedelta(seconds=1))
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=research, price_book=price)
+    for arm in ("research", "price"):
+        reserve_pair_attempt(budget, arm, CUTOFF)
+    with pytest.raises(ValueError, match="research.*initial"):
+        with paired_request_snapshot(budget, "research", CUTOFF):
+            pass

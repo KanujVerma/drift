@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from fractions import Fraction
@@ -507,6 +508,7 @@ class PortfolioManager:
             study_attempt_days = _study_attempt_days(
                 events, packet, mandate, self._ledger.path
             )
+        native_receipt_hash: str | None = None
         if recorded_at is not None:
             if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
                 raise ValueError("recording time must be timezone-aware")
@@ -518,10 +520,21 @@ class PortfolioManager:
             from drift.information.study_model import _validated_reserved_pair
 
             _review, attempt, next_open = _validated_reserved_pair(
-                events, packet, mandate, self._ledger.path, proposal
+                events,
+                packet,
+                mandate,
+                self._ledger.path,
+                proposal,
+                decision_recorded_at=recorded_at,
             )
             if expected_review_head != attempt.event_hash or recorded_at >= next_open:
                 raise ValueError("invalid study decision recording time or reservation")
+            if proposal.inference == "native_supervised":
+                from drift.information.paired_native import validate_native_for_book
+
+                native_receipt_hash = validate_native_for_book(
+                    self._ledger.path, proposal, recorded_at
+                )
         packet = packet_through(events, until=proposal.as_of)
         dedup = f"proposal:{proposal.proposal_id}"
         existing = _find(events, dedup)
@@ -737,16 +750,32 @@ class PortfolioManager:
                 else model_json(proposal.system_cost)
             ),
         }
+        if native_receipt_hash is not None:
+            payload["information_completion_receipt_sha256"] = native_receipt_hash
+            payload["information_completion_origin"] = "synthetic_fixture"
         try:
-            append_manager_event(
-                self._ledger,
-                book_id=book_id,
-                event_type=DECISION,
-                dedup_key=dedup,
-                timestamp=recorded_at or proposal.as_of,
-                payload=payload,
-                expected_previous_hash=_head(events),
-            )
+            guard: AbstractContextManager[str | None]
+            if native_receipt_hash is not None:
+                from drift.information.paired_native import native_submission_guard
+
+                assert recorded_at is not None
+                guard = native_submission_guard(
+                    self._ledger.path, proposal, recorded_at
+                )
+            else:
+                guard = nullcontext(None)
+            with guard as guarded_receipt_hash:
+                if guarded_receipt_hash != native_receipt_hash:
+                    raise ValueError("native decision receipt changed")
+                append_manager_event(
+                    self._ledger,
+                    book_id=book_id,
+                    event_type=DECISION,
+                    dedup_key=dedup,
+                    timestamp=recorded_at or proposal.as_of,
+                    payload=payload,
+                    expected_previous_hash=_head(events),
+                )
         except DuplicateEventError as error:
             message = "proposal id was already recorded"
             raise ManagerError(message) from error
@@ -762,7 +791,7 @@ class PortfolioManager:
         if take_snapshot(checked_kernel, checked) != payload["snapshot"]:
             message = "recorded decision does not replay"
             raise LedgerIntegrityError(message)
-        return _result(
+        result = _result(
             status=decision.status,
             reasons=reasons,
             proposal_id=str(proposal.proposal_id),
@@ -771,6 +800,11 @@ class PortfolioManager:
             inference=proposal.inference,
             model_identity=proposal.model_identity,
         )
+        if native_receipt_hash is not None:
+            assert isinstance(result, dict)
+            result["information_completion_origin"] = "synthetic_fixture"
+            result["information_completion_receipt_sha256"] = native_receipt_hash
+        return result
 
     @_serialize_pilot_book
     def execute_pending(
@@ -2427,7 +2461,7 @@ def _decision_context(payload: dict[str, Json]) -> Json:
         thesis = proposal.get("thesis")
         symbol = proposal.get("symbol")
         action = proposal.get("action")
-    return {
+    result: dict[str, Json] = {
         "action": action if isinstance(action, str) else None,
         "as_of": proposal.get("as_of") if isinstance(proposal, dict) else None,
         "fill": payload.get("fill"),
@@ -2440,6 +2474,9 @@ def _decision_context(payload: dict[str, Json]) -> Json:
         "thesis": thesis if isinstance(thesis, str) else None,
         "untrusted_text": True,
     }
+    if payload.get("information_completion_origin") == "synthetic_fixture":
+        result["information_completion_origin"] = "synthetic_fixture"
+    return result
 
 
 def _position_rows(

@@ -1,0 +1,679 @@
+"""Synthetic completion receipts for the offline paired study."""
+
+import json
+import sqlite3
+from datetime import timedelta
+
+import pytest
+from test_information_paired_budget import _reserved_books
+from test_information_request_budget import CUTOFF
+from test_manager_cycle import BUY_ID, _proposal
+
+from drift.information.paired_budget import create_budget, reserve_pair_attempt
+from drift.prospective.config import MODELS
+from drift.prospective.direct_responses import GeneratedProposal
+from drift.serialization.canonical import content_hash
+
+
+def _budget(tmp_path):
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    for arm in ("research", "price"):
+        reserve_pair_attempt(budget, arm, CUTOFF)
+    return budget
+
+
+def _result(snapshot, **changes):
+    proposal = _proposal(
+        as_of=CUTOFF,
+        action="hold",
+        quantity=0,
+        evidence_ids=(),
+        exit_conditions=(),
+        inference="native_supervised",
+        model_identity=MODELS["sol"],
+    )
+    values = {
+        "proposal": proposal,
+        "review_hash": snapshot["review_hash"],
+        "requested_model": "gpt-6.2-sol",
+        "observed_model": "gpt-6.2-sol",
+        "requested_effort": "xhigh",
+        "observed_effort": "xhigh",
+        "response_id": "resp-synthetic-001",
+        "account_subject_sha256": "a" * 64,
+        "client_id": "oaiapp_fixture",
+    }
+    values.update(changes)
+    return GeneratedProposal(**values)
+
+
+def test_native_receipt_is_bound_and_durable_without_network(tmp_path):
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import _record_native_completion
+
+    budget = _budget(tmp_path)
+    with _paired_request_transaction(budget, "price", CUTOFF) as (snapshot, db):
+        receipt = _record_native_completion(
+            db,
+            snapshot,
+            _result(snapshot),
+            expected_subject_hash="a" * 64,
+            expected_client_id="oaiapp_fixture",
+            recorded_at=CUTOFF + timedelta(seconds=3),
+        )
+    with sqlite3.connect(budget) as db:
+        stored, stored_hash = db.execute(
+            "SELECT receipt_json, receipt_hash FROM completions WHERE arm = 'price'"
+        ).fetchone()
+    assert json.loads(stored) == receipt
+    assert content_hash(receipt) == stored_hash
+    assert receipt["review_hash"] == snapshot["review_hash"]
+    assert receipt["attempt_hash"] == snapshot["attempt_hash"]
+    assert receipt["context_sha256"] == snapshot["context_sha256"]
+    assert receipt["response_id"] == "resp-synthetic-001"
+    assert receipt["origin"] == "synthetic_fixture"
+    assert receipt["proposal"]["inference"] == "native_supervised"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"review_hash": "wrong"},
+        {"observed_model": "other"},
+        {"observed_effort": "high"},
+        {"account_subject_sha256": "b" * 64},
+        {"client_id": "oaiapp_other"},
+        {"response_id": ""},
+    ],
+)
+def test_native_receipt_refuses_unverified_runtime(tmp_path, change):
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import _record_native_completion
+
+    budget = _budget(tmp_path)
+    with pytest.raises(ValueError, match="completion"):
+        with _paired_request_transaction(budget, "price", CUTOFF) as (snapshot, db):
+            _record_native_completion(
+                db,
+                snapshot,
+                _result(snapshot, **change),
+                expected_subject_hash="a" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+    with sqlite3.connect(budget) as db:
+        assert db.execute("SELECT COUNT(*) FROM completions").fetchone() == (0,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM dispatches WHERE arm = 'price'"
+        ).fetchone() == (1,)
+
+
+def test_paired_completions_require_the_same_account(tmp_path):
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import _record_native_completion
+
+    budget = _budget(tmp_path)
+    with _paired_request_transaction(budget, "price", CUTOFF) as (snapshot, db):
+        _record_native_completion(
+            db,
+            snapshot,
+            _result(snapshot),
+            expected_subject_hash="a" * 64,
+            expected_client_id="oaiapp_fixture",
+            recorded_at=CUTOFF + timedelta(seconds=3),
+        )
+    with pytest.raises(ValueError, match="account"):
+        with _paired_request_transaction(budget, "research", CUTOFF) as (snapshot, db):
+            _record_native_completion(
+                db,
+                snapshot,
+                _result(
+                    snapshot,
+                    response_id="resp-synthetic-002",
+                    account_subject_sha256="b" * 64,
+                ),
+                expected_subject_hash="b" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+    with sqlite3.connect(budget) as db:
+        assert db.execute("SELECT COUNT(*) FROM completions").fetchone() == (1,)
+
+
+def test_native_receipt_refuses_out_of_context_citation(tmp_path):
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import _record_native_completion
+
+    budget = _budget(tmp_path)
+    with pytest.raises(ValueError, match="completion"):
+        with _paired_request_transaction(budget, "price", CUTOFF) as (snapshot, db):
+            proposal = _proposal(
+                as_of=CUTOFF,
+                evidence_ids=("hidden-source-id",),
+                inference="native_supervised",
+                model_identity=MODELS["sol"],
+            )
+            _record_native_completion(
+                db,
+                snapshot,
+                _result(snapshot, proposal=proposal),
+                expected_subject_hash="a" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+
+
+def test_completion_transaction_failure_leaves_dispatch_spent(tmp_path):
+    from drift.information.paired_budget import (
+        _paired_request_transaction,
+        paired_request_snapshot,
+    )
+    from drift.information.paired_native import _record_native_completion
+
+    budget = _budget(tmp_path)
+    with pytest.raises(RuntimeError, match="synthetic"):
+        with _paired_request_transaction(budget, "price", CUTOFF) as (snapshot, db):
+            _record_native_completion(
+                db,
+                snapshot,
+                _result(snapshot),
+                expected_subject_hash="a" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+            raise RuntimeError("synthetic failure before receipt commit")
+    with sqlite3.connect(budget) as db:
+        assert db.execute("SELECT COUNT(*) FROM completions").fetchone() == (0,)
+    with pytest.raises(ValueError, match="already dispatched"):
+        with paired_request_snapshot(budget, "price", CUTOFF):
+            pass
+
+
+def test_native_receipt_refuses_changed_snapshot_symbol(tmp_path):
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import _record_native_completion
+
+    budget = _budget(tmp_path)
+    with pytest.raises(ValueError, match="snapshot"):
+        with _paired_request_transaction(budget, "price", CUTOFF) as (snapshot, db):
+            snapshot["symbol"] = "BETA"
+            proposal = _proposal(
+                as_of=CUTOFF,
+                symbol="BETA",
+                action="hold",
+                quantity=0,
+                evidence_ids=(),
+                exit_conditions=(),
+                inference="native_supervised",
+                model_identity=MODELS["sol"],
+            )
+            _record_native_completion(
+                db,
+                snapshot,
+                _result(snapshot, proposal=proposal),
+                expected_subject_hash="a" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+
+
+def test_native_receipt_from_existing_request_adapter_with_mock_transport(tmp_path):
+    import hashlib
+
+    from test_direct_responses import client_for, completed, proposal, session
+
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import _record_native_completion
+    from drift.prospective.direct_responses import SavedReview, _request
+
+    budget = _budget(tmp_path)
+    calls = []
+    auth = session()
+    with _paired_request_transaction(budget, "price", CUTOFF) as (snapshot, db):
+        review = SavedReview(
+            proposal_id=snapshot["proposal_id"],
+            as_of=CUTOFF,
+            review_hash=snapshot["review_hash"],
+            instructions="Synthetic offline review only.",
+            context=snapshot["context"],
+        )
+        event = completed(review)
+        answer = proposal(review)
+        answer["symbol"] = "ACME"
+        event["response"]["output"][0]["content"][0]["text"] = json.dumps(answer)
+        with client_for([event], calls) as client:
+            result = _request(client, auth, review, now=CUTOFF + timedelta(seconds=2))
+        receipt = _record_native_completion(
+            db,
+            snapshot,
+            result,
+            expected_subject_hash=hashlib.sha256(auth.subject.encode()).hexdigest(),
+            expected_client_id=auth.client_id,
+            recorded_at=CUTOFF + timedelta(seconds=3),
+        )
+    assert len(calls) == 2
+    body = json.loads(calls[1].content)
+    assert json.loads(body["input"][0]["content"]) == snapshot["context"]
+    assert "Filing excerpt" not in json.dumps(snapshot["context"])
+    assert receipt["observed_model"] == "gpt-6.2-sol"
+    assert receipt["observed_effort"] == "xhigh"
+
+
+def test_two_mock_native_completions_keep_contexts_separate(tmp_path):
+    import hashlib
+
+    from test_direct_responses import client_for, completed, proposal, session
+
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import (
+        _record_native_completion,
+        submit_paired_native,
+    )
+    from drift.prospective.direct_responses import SavedReview, _request
+
+    budget = _budget(tmp_path)
+    auth = session()
+    saved_contexts = {}
+    for arm in ("price", "research"):
+        calls = []
+        with _paired_request_transaction(budget, arm, CUTOFF) as (snapshot, db):
+            review = SavedReview(
+                proposal_id=snapshot["proposal_id"],
+                as_of=CUTOFF,
+                review_hash=snapshot["review_hash"],
+                instructions="Synthetic offline review only.",
+                context=snapshot["context"],
+            )
+            event = completed(review)
+            event["response"]["id"] = f"response-fixture-{arm}"
+            answer = proposal(review)
+            answer["symbol"] = "ACME"
+            event["response"]["output"][0]["content"][0]["text"] = json.dumps(answer)
+            with client_for([event], calls) as client:
+                result = _request(
+                    client, auth, review, now=CUTOFF + timedelta(seconds=2)
+                )
+            _record_native_completion(
+                db,
+                snapshot,
+                result,
+                expected_subject_hash=hashlib.sha256(auth.subject.encode()).hexdigest(),
+                expected_client_id=auth.client_id,
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+            saved_contexts[arm] = json.loads(
+                json.loads(calls[1].content)["input"][0]["content"]
+            )
+    assert "Filing excerpt" not in json.dumps(saved_contexts["price"])
+    assert "Filing excerpt" in json.dumps(saved_contexts["research"])
+    with sqlite3.connect(budget) as db:
+        rows = db.execute(
+            "SELECT arm, receipt_json FROM completions ORDER BY arm"
+        ).fetchall()
+    assert [row[0] for row in rows] == ["price", "research"]
+    assert (
+        json.loads(rows[0][1])["account_subject_sha256"]
+        == json.loads(rows[1][1])["account_subject_sha256"]
+    )
+    for arm in ("price", "research"):
+        result = submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+        assert result["decision"]["status"] == "accepted"
+        assert (
+            result["decision"]["information_completion_origin"] == "synthetic_fixture"
+        )
+
+
+def test_two_mock_native_receipts_reach_independent_simulated_decisions(tmp_path):
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import (
+        _record_native_completion,
+        submit_paired_native,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import DECISION, thaw
+    from drift.manager.service import PortfolioManager
+
+    budget = _budget(tmp_path)
+    for arm in ("price", "research"):
+        with _paired_request_transaction(budget, arm, CUTOFF) as (snapshot, db):
+            _record_native_completion(
+                db,
+                snapshot,
+                _result(snapshot, response_id=f"resp-{arm}"),
+                expected_subject_hash="a" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+    for arm in ("price", "research"):
+        result = submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+        assert result["decision"]["status"] == "accepted"
+        book = tmp_path / arm / "book.sqlite"
+        event = SQLiteLedger.open_existing(book).verified_events()[-1]
+        assert event.event_type == DECISION
+        assert thaw(event.payload)["proposal"]["inference"] == "native_supervised"
+        assert (
+            thaw(event.payload)["information_completion_receipt_sha256"]
+            == result["receipt_sha256"]
+        )
+        assert (
+            thaw(event.payload)["information_completion_origin"] == "synthetic_fixture"
+        )
+        context = PortfolioManager.recover(book).context(CUTOFF + timedelta(seconds=5))
+        assert (
+            context["decisions"][-1]["information_completion_origin"]
+            == "synthetic_fixture"
+        )
+    with pytest.raises(ValueError):
+        submit_paired_native(
+            budget, "price", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=5)
+        )
+
+
+def _record_two_synthetic_completions(budget):
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import _record_native_completion
+
+    for arm in ("price", "research"):
+        with _paired_request_transaction(budget, arm, CUTOFF) as (snapshot, db):
+            _record_native_completion(
+                db,
+                snapshot,
+                _result(snapshot, response_id=f"resp-{arm}"),
+                expected_subject_hash="a" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+
+
+def test_native_decision_requires_both_completions(tmp_path):
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import (
+        _record_native_completion,
+        submit_paired_native,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+
+    budget = _budget(tmp_path)
+    book = tmp_path / "price" / "book.sqlite"
+    before = SQLiteLedger.open_existing(book).verified_events()[-1].event_hash
+    with _paired_request_transaction(budget, "price", CUTOFF) as (snapshot, db):
+        _record_native_completion(
+            db,
+            snapshot,
+            _result(snapshot),
+            expected_subject_hash="a" * 64,
+            expected_client_id="oaiapp_fixture",
+            recorded_at=CUTOFF + timedelta(seconds=3),
+        )
+    with pytest.raises(ValueError, match="both paired completions"):
+        submit_paired_native(
+            budget, "price", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    assert SQLiteLedger.open_existing(book).verified_events()[-1].event_hash == before
+
+
+def test_native_decision_rejects_modified_receipt_or_early_time(tmp_path):
+    from drift.information.paired_native import submit_paired_native
+    from drift.ledger.sqlite import SQLiteLedger
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    book = tmp_path / "price" / "book.sqlite"
+    before = SQLiteLedger.open_existing(book).verified_events()[-1].event_hash
+    with pytest.raises(ValueError, match="follow both"):
+        submit_paired_native(
+            budget, "price", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=3)
+        )
+    with sqlite3.connect(budget) as db:
+        trigger_sql = db.execute(
+            "SELECT sql FROM sqlite_schema WHERE name = 'completions_no_update'"
+        ).fetchone()[0]
+        db.execute("DROP TRIGGER completions_no_update")
+        db.execute("UPDATE completions SET receipt_json = '{}' WHERE arm = 'price'")
+        db.execute(trigger_sql)
+    with pytest.raises(ValueError, match="receipt"):
+        submit_paired_native(
+            budget, "price", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    assert SQLiteLedger.open_existing(book).verified_events()[-1].event_hash == before
+
+
+def test_native_second_decision_refuses_intervening_other_book_change(tmp_path):
+    from drift.information.paired_native import submit_paired_native
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import REFLECTION, append_manager_event
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    submit_paired_native(
+        budget, "price", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+    )
+    ledger = SQLiteLedger(tmp_path / "price" / "book.sqlite", create_schema=False)
+    events = ledger.verified_events()
+    append_manager_event(
+        ledger,
+        book_id=events[0].entity_id,
+        event_type=REFLECTION,
+        dedup_key="unmatched-after-first",
+        timestamp=CUTOFF + timedelta(seconds=5),
+        payload={},
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="history changed"):
+        submit_paired_native(
+            budget, "research", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=6)
+        )
+
+
+def test_mock_native_price_citation_reaches_provisional_fill(tmp_path):
+    from test_information_paired_budget import _custom_paired_reviews
+    from test_information_postclose import _study_mandate
+    from test_information_study_execution import OBSERVED, RECEIVED, RECORDED, STAMP
+    from test_manager_cycle import _packet
+
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import (
+        _record_native_completion,
+        submit_paired_native,
+    )
+    from drift.information.study_execution import record_exploratory_fill
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import thaw
+    from drift.manager.models import EvidenceItem, ExitCondition
+    from drift.prospective.trade_identity import canonical_trade_id
+
+    identity = canonical_trade_id("iex", "ACME", STAMP, "V", 42)
+    trade = EvidenceItem(
+        evidence_id=identity,
+        kind="observation",
+        symbol="ACME",
+        observed_at=OBSERVED,
+        available_at=RECEIVED,
+        limitations=("Synthetic, not authenticated.",),
+        summary="Synthetic trade",
+        source_label="alpaca-trades-v2-iex",
+        price="99.9",
+        price_role="trade",
+    )
+    packet = _packet()
+    packet = packet.model_copy(update={"evidence": packet.evidence + (trade,)})
+    budget = _custom_paired_reviews(tmp_path, packet, _study_mandate(), "ACME", "ACME")
+    for arm in ("price", "research"):
+        with _paired_request_transaction(budget, arm, CUTOFF) as (snapshot, db):
+            if arm == "price":
+                alias = next(
+                    item["evidence_id"]
+                    for item in snapshot["context"]["evidence"]
+                    if item["symbol"] == "ACME" and item["price"] == "100"
+                )
+                proposal = _proposal(
+                    as_of=CUTOFF,
+                    evidence_ids=(alias,),
+                    inference="native_supervised",
+                    model_identity=MODELS["sol"],
+                    thesis="Synthetic price fixture.",
+                    exit_conditions=(
+                        ExitCondition(kind="price_below", threshold="90"),
+                    ),
+                )
+                result = _result(snapshot, proposal=proposal, response_id="resp-price")
+            else:
+                proposal = _proposal(
+                    as_of=CUTOFF,
+                    evidence_ids=("ev-close",),
+                    inference="native_supervised",
+                    model_identity=MODELS["sol"],
+                    thesis="Synthetic research fixture.",
+                    exit_conditions=(
+                        ExitCondition(kind="price_below", threshold="90"),
+                    ),
+                )
+                result = _result(
+                    snapshot, proposal=proposal, response_id="resp-research"
+                )
+            _record_native_completion(
+                db,
+                snapshot,
+                result,
+                expected_subject_hash="a" * 64,
+                expected_client_id="oaiapp_fixture",
+                recorded_at=CUTOFF + timedelta(seconds=3),
+            )
+    for arm in ("price", "research"):
+        outcome = submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+        assert outcome["decision"]["status"] == "accepted"
+    book = tmp_path / "price" / "book.sqlite"
+    event = SQLiteLedger.open_existing(book).verified_events()[-1]
+    assert thaw(event.payload)["proposal"]["evidence_ids"] == ["ev-close"]
+    body = json.dumps(
+        {
+            "trades": {
+                "ACME": [
+                    {"t": STAMP, "p": 99.9, "s": 10, "i": 42, "x": "V", "c": ["@"]}
+                ]
+            },
+            "next_page_token": None,
+        }
+    ).encode()
+    for arm in ("price", "research"):
+        book = tmp_path / arm / "book.sqlite"
+        fill = record_exploratory_fill(
+            book,
+            BUY_ID,
+            identity,
+            body=body,
+            received_at=RECEIVED,
+            recorded_at=RECORDED,
+        )
+        assert fill["status"] == "filled_provisional"
+        assert fill["total_fee"] == "1.999"
+
+
+def test_native_submission_refuses_other_book_change_after_validation(
+    tmp_path, monkeypatch
+):
+    from drift.information import paired_native
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import REFLECTION, append_manager_event
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    price = tmp_path / "price" / "book.sqlite"
+    before = SQLiteLedger.open_existing(price).verified_events()[-1].event_hash
+    original = paired_native._load_validated_pair
+    calls = 0
+
+    def change_other_after_validation(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        result = original(*args, **kwargs)
+        if calls == 3:
+            other = SQLiteLedger(
+                tmp_path / "research" / "book.sqlite", create_schema=False
+            )
+            events = other.verified_events()
+            append_manager_event(
+                other,
+                book_id=events[0].entity_id,
+                event_type=REFLECTION,
+                dedup_key="change-after-validation",
+                timestamp=CUTOFF + timedelta(seconds=4),
+                payload={},
+                expected_previous_hash=events[-1].event_hash,
+            )
+        return result
+
+    monkeypatch.setattr(
+        paired_native, "_load_validated_pair", change_other_after_validation
+    )
+    with pytest.raises(ValueError, match="changed"):
+        paired_native.submit_paired_native(
+            budget, "price", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=5)
+        )
+    assert SQLiteLedger.open_existing(price).verified_events()[-1].event_hash == before
+
+
+def test_native_submission_holds_other_book_through_decision_append(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from drift.information.paired_native import submit_paired_native
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager import service
+    from drift.manager.book import DECISION, REFLECTION, append_manager_event
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    completed = threading.Event()
+    errors = []
+    writers = []
+    original = service.append_manager_event
+
+    def write_other():
+        try:
+            ledger = SQLiteLedger(
+                tmp_path / "research" / "book.sqlite", create_schema=False
+            )
+            events = ledger.verified_events()
+            append_manager_event(
+                ledger,
+                book_id=events[0].entity_id,
+                event_type=REFLECTION,
+                dedup_key="other-during-decision",
+                timestamp=CUTOFF + timedelta(seconds=5),
+                payload={},
+                expected_previous_hash=events[-1].event_hash,
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    def append_with_concurrent_writer(*args, **kwargs):
+        if kwargs.get("event_type") == DECISION:
+            thread = threading.Thread(target=write_other)
+            writers.append(thread)
+            thread.start()
+            assert not completed.wait(0.3), "other book changed before decision append"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service, "append_manager_event", append_with_concurrent_writer)
+    try:
+        result = submit_paired_native(
+            budget, "price", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+        assert result["decision"]["status"] == "accepted"
+    finally:
+        for thread in writers:
+            thread.join(timeout=10)
+    assert completed.is_set()
+    assert not errors

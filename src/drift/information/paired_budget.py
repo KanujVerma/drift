@@ -13,16 +13,26 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from drift.domain.events import AuditEvent
 from drift.historical.replay import assert_isolated
 from drift.information.decision import _book
 from drift.information.study_model import _study_attempt_days
-from drift.manager.book import INFORMATION_REQUEST_ATTEMPT, replay, thaw
+from drift.manager.book import (
+    INFORMATION_COST_CONFIG,
+    INFORMATION_REQUEST_ATTEMPT,
+    INGEST,
+    MARK,
+    OPENED,
+    replay,
+    take_snapshot,
+    thaw,
+)
 from drift.manager.models import INFORMATION_POST_CLOSE
 
 Arm = Literal["research", "price"]
@@ -42,6 +52,11 @@ _TABLES = {
         "review_hash TEXT NOT NULL, attempt_hash TEXT NOT NULL, "
         "context_hash TEXT NOT NULL, PRIMARY KEY (day, arm))"
     ),
+    "completions": (
+        "CREATE TABLE completions (day TEXT NOT NULL, arm TEXT NOT NULL, "
+        "response_id TEXT NOT NULL UNIQUE, receipt_json TEXT NOT NULL, "
+        "receipt_hash TEXT NOT NULL, PRIMARY KEY (day, arm))"
+    ),
     "authority": (
         "CREATE TABLE authority (path TEXT NOT NULL, device INTEGER NOT NULL, "
         "inode INTEGER NOT NULL)"
@@ -59,6 +74,7 @@ _TRIGGERS = {
         "authority": ("INSERT", "UPDATE", "DELETE"),
         "attempts": ("UPDATE", "DELETE"),
         "dispatches": ("UPDATE", "DELETE"),
+        "completions": ("UPDATE", "DELETE"),
     }.items()
     for operation in operations
 }
@@ -72,6 +88,13 @@ _TRIGGERS["dispatches_no_replace"] = (
     "dispatches",
     "CREATE TRIGGER dispatches_no_replace BEFORE INSERT ON dispatches "
     "WHEN EXISTS (SELECT 1 FROM dispatches WHERE day = NEW.day AND arm = NEW.arm) "
+    "BEGIN SELECT RAISE(ABORT, 'budget is append-only'); END",
+)
+_TRIGGERS["completions_no_replace"] = (
+    "completions",
+    "CREATE TRIGGER completions_no_replace BEFORE INSERT ON completions "
+    "WHEN EXISTS (SELECT 1 FROM completions WHERE "
+    "(day = NEW.day AND arm = NEW.arm) OR response_id = NEW.response_id) "
     "BEGIN SELECT RAISE(ABORT, 'budget is append-only'); END",
 )
 
@@ -236,8 +259,8 @@ def reserve_pair_attempt(path: Path, arm: Arm, cutoff: datetime) -> dict[str, st
 
 
 def _reviewed_prices_match(
-    price_context: dict[str, object],
-    research_context: dict[str, object],
+    price_context: Mapping[str, object],
+    research_context: Mapping[str, object],
     citation_map: dict[str, str],
 ) -> bool:
     """Compare price rows actually present in the saved public review contexts."""
@@ -287,6 +310,34 @@ def _reviewed_prices_match(
         and len(right) == len(set(right))
         and set(left) == set(right)
     )
+
+
+def _require_initial_research(
+    prior: tuple[AuditEvent, ...], context: Mapping[str, object], cutoff: datetime
+) -> None:
+    if any(
+        event.event_type not in (OPENED, INGEST, MARK, INFORMATION_COST_CONFIG)
+        or event.timestamp > cutoff
+        or (event.event_type == MARK and thaw(event.payload).get("fill") is not None)
+        for event in prior
+    ):
+        raise ValueError("research arm requires initial book history")
+    opening_packet, _, _, _, _, kernel = replay(prior)
+    state = take_snapshot(kernel, opening_packet)
+    book = context.get("book")
+    if (
+        prior[0].timestamp != opening_packet.sessions[0].opened_at
+        or not isinstance(state, dict)
+        or state.get("cash") != opening_packet.portfolio_context.cash
+        or state.get("holdings") != []
+        or not isinstance(book, dict)
+        or book.get("cash") != opening_packet.portfolio_context.cash
+        or book.get("holdings") != []
+        or context.get("decisions") != []
+        or context.get("feedback") != []
+        or context.get("reflections") != []
+    ):
+        raise ValueError("research arm requires initial book state")
 
 
 def _paired_state(
@@ -353,9 +404,19 @@ def _paired_state(
             context.get("research_information"), dict
         ):
             raise ValueError("research review required for research arm")
+        else:
+            _require_initial_research(events[:-2], context, cutoff)
         reviews[name] = {
             "context": context,
             "symbol": payload.get("symbol"),
+            "proposal_id": payload.get("proposal_id"),
+            "as_of": cutoff.isoformat(),
+            "attempt_at": attempt.timestamp.isoformat(),
+            "next_open": min(
+                session.opened_at
+                for session in packet.sessions
+                if session.opened_at > cutoff
+            ).isoformat(),
             "review_hash": review.event_hash,
             "attempt_hash": attempt.event_hash,
             "context_sha256": reserved[name][2],
@@ -379,9 +440,9 @@ def _paired_state(
 
 
 @contextmanager
-def paired_request_snapshot(
+def _paired_request_transaction(
     path: Path, arm: Arm, cutoff: datetime
-) -> Iterator[dict[str, object]]:
+) -> Iterator[tuple[dict[str, object], sqlite3.Connection]]:
     """Consume one offline dispatch and hold both books during snapshot use.
 
     No model is called. A dispatch is spent before the context is yielded, even
@@ -446,4 +507,13 @@ def paired_request_snapshot(
             selected["context_sha256"],
         ):
             raise ValueError("study dispatch changed")
-        yield {"arm": arm, **selected}
+        yield {"arm": arm, **selected}, db
+
+
+@contextmanager
+def paired_request_snapshot(
+    path: Path, arm: Arm, cutoff: datetime
+) -> Iterator[dict[str, object]]:
+    """Consume a dispatch and hold both books while using one offline snapshot."""
+    with _paired_request_transaction(path, arm, cutoff) as (snapshot, _):
+        yield snapshot
