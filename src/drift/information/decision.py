@@ -92,7 +92,16 @@ def prepare_review(
             _decision_at_cutoff,
             _study_attempt_days,
         )
+        from drift.manager.service import (
+            _invalidated_executions,
+            _provisional_study_fill_issue,
+        )
 
+        visible_packet = packet_through(events, until=as_of)
+        if _invalidated_executions(
+            visible_packet, events, as_of
+        ) or _provisional_study_fill_issue(visible_packet, events, as_of):
+            raise ValueError("invalidated or ambiguous provisional book state")
         if _decision_at_cutoff(events, as_of) or (
             as_of.astimezone(UTC).date().isoformat()
             in _study_attempt_days(events, packet, mandate, book_path)

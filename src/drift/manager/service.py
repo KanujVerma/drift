@@ -117,6 +117,71 @@ def _pilot_book(mandate: SimulationMandate) -> bool:
     )
 
 
+def _has_provisional_study_fill(
+    events: tuple[AuditEvent, ...], as_of: datetime
+) -> bool:
+    return any(
+        event.event_type == FILL
+        and event.timestamp <= as_of
+        and thaw(event.payload).get("exploratory_receipt_sha256") is not None
+        for event in events
+    )
+
+
+def _provisional_study_fill_issue(
+    packet: ResearchPacket, events: tuple[AuditEvent, ...], as_of: datetime
+) -> str | None:
+    """Refuse to trust provisional book state when its trade evidence is in doubt."""
+    from drift.information.study_costs import _require_no_visible_trade_invalidation
+    from drift.prospective.config import NY
+
+    try:
+        splits = _split_dates(packet, as_of)
+    except ValueError:
+        return "a provisional fill has ambiguous corporate action evidence"
+    has_fill = False
+    for event in events:
+        if event.event_type != FILL or event.timestamp > as_of:
+            continue
+        payload = thaw(event.payload)
+        if payload.get("exploratory_receipt_sha256") is None:
+            continue
+        has_fill = True
+        identifier = payload.get("price_evidence_id")
+        item = _item(packet, identifier) if isinstance(identifier, str) else None
+        if item is None:
+            return "a provisional fill has missing trade evidence"
+        try:
+            _require_no_visible_trade_invalidation(packet, item, as_of)
+        except ValueError:
+            return "a provisional fill has invalidated or ambiguous trade evidence"
+        proposal_id = payload.get("proposal_id")
+        if not isinstance(proposal_id, str):
+            return "a provisional fill has missing decision evidence"
+        decisions = [
+            candidate
+            for candidate in events
+            if candidate.event_type == DECISION
+            and candidate.timestamp <= event.timestamp
+            and isinstance(data := thaw(candidate.payload).get("proposal"), dict)
+            and data.get("proposal_id") == proposal_id
+        ]
+        if len(decisions) != 1:
+            return "a provisional fill has missing or ambiguous decision evidence"
+        decision_day = decisions[0].timestamp.astimezone(NY).date()
+        fill_day = event.timestamp.astimezone(NY).date()
+        if any(decision_day < day <= fill_day for day in splits.get(item.symbol, ())):
+            return "a provisional fill crosses an unadjusted split"
+    if has_fill:
+        _, _, _, _, _, kernel = replay(events, until=as_of)
+        try:
+            if _unadjusted_split_holdings(packet, events, kernel, as_of):
+                return "provisional holdings have an unadjusted split"
+        except ValueError:
+            return "a provisional fill has ambiguous corporate action evidence"
+    return None
+
+
 def _require_study_isolation(mandate: SimulationMandate, path: Path) -> None:
     if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
         return
@@ -394,6 +459,21 @@ class PortfolioManager:
                 reasons=("reserved_attempt: use the matching scripted handoff",),
                 proposal_id=str(proposal.proposal_id),
                 snapshot=_book_at(events, proposal.as_of),
+                fill=None,
+                inference=proposal.inference,
+                model_identity=proposal.model_identity,
+            )
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements and (
+            _invalidated_executions(packet, events, proposal.as_of)
+            or _provisional_study_fill_issue(packet, events, proposal.as_of)
+        ):
+            return _result(
+                status="rejected",
+                reasons=(
+                    "invalidated_execution: provisional book state is unreliable",
+                ),
+                proposal_id=str(proposal.proposal_id),
+                snapshot=None,
                 fill=None,
                 inference=proposal.inference,
                 model_identity=proposal.model_identity,
@@ -906,6 +986,21 @@ class PortfolioManager:
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
         opening_packet = packet
         packet = packet_through(events, until=as_of)
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements and (
+            _invalidated_executions(packet, events, as_of)
+            or _provisional_study_fill_issue(packet, events, as_of)
+        ):
+            return _result(
+                status="rejected",
+                reasons=(
+                    "invalidated_execution: provisional book state is unreliable",
+                ),
+                proposal_id=None,
+                snapshot=None,
+                fill=None,
+                inference=None,
+                model_identity=None,
+            )
         if _pilot_book(mandate):
             if not _pilot_coverage_available(self._ledger, as_of, reject_future=True):
                 return _result(
@@ -1093,6 +1188,27 @@ class PortfolioManager:
         events = self._ledger.verified_events()
         packet, mandate, *_rest, kernel = replay(events, until=as_of)
         packet = packet_through(events, until=as_of)
+        study_book = INFORMATION_POST_CLOSE in mandate.acknowledgements
+        study_issue = (
+            _provisional_study_fill_issue(packet, events, as_of) if study_book else None
+        )
+        if (
+            study_book
+            and not study_issue
+            and _invalidated_executions(packet, events, as_of)
+        ):
+            study_issue = "a provisional fill was later invalidated"
+        provisional_proposals: set[str] = set()
+        if study_issue:
+            for event in events:
+                if event.event_type != FILL or event.timestamp > as_of:
+                    continue
+                payload = thaw(event.payload)
+                identifier = payload.get("proposal_id")
+                if payload.get("exploratory_receipt_sha256") is not None and isinstance(
+                    identifier, str
+                ):
+                    provisional_proposals.add(identifier)
         decisions: list[Json] = []
         feedback: list[Json] = []
         reflections: list[Json] = []
@@ -1134,7 +1250,7 @@ class PortfolioManager:
                         last_flat[fill_symbol] = index
         invalidated_proposals = (
             _invalidated_execution_proposals(packet, events, as_of)
-            if _pilot_book(mandate)
+            if _pilot_book(mandate) or study_book
             else set()
         )
         expired: set[str] = set()
@@ -1181,6 +1297,18 @@ class PortfolioManager:
                         "settlement_status": "invalidated",
                         "fill": None,
                     }
+                elif (
+                    study_issue
+                    and isinstance(proposal_id, str)
+                    and proposal_id in provisional_proposals
+                    and isinstance(view, dict)
+                ):
+                    view = {
+                        **view,
+                        "status": "unavailable",
+                        "settlement_status": "unavailable",
+                        "fill": None,
+                    }
                 if (
                     include_exit_conditions
                     and isinstance(view, dict)
@@ -1215,7 +1343,9 @@ class PortfolioManager:
                     reflections.append(note)
         evidence: list[Json] = []
         invalidated_prices = (
-            _invalidated_trade_ids(packet, as_of) if _pilot_book(mandate) else set()
+            _invalidated_trade_ids(packet, as_of)
+            if _pilot_book(mandate) or study_book
+            else set()
         )
         from drift.prospective.trade_identity import normalize_trade_id
 
@@ -1243,6 +1373,21 @@ class PortfolioManager:
         ):
             book["valuation_reason"] = (
                 "no eligible fresh closing mark is available at the study cutoff"
+            )
+        if study_issue and isinstance(book, dict):
+            book.update(
+                {
+                    "cash": None,
+                    "holdings": None,
+                    "cumulative_transaction_costs": None,
+                    "realized_gross_pnl": None,
+                    "realized_net_pnl": None,
+                    "marked": False,
+                    "holdings_market_value": None,
+                    "net_asset_value": None,
+                    "valuation": "unavailable",
+                    "valuation_reason": study_issue,
+                }
             )
         if _pilot_book(mandate):
             affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
@@ -1310,6 +1455,12 @@ class PortfolioManager:
                 "Study mark is provisional: price origin and corporate action "
                 "coverage are not verified."
             )
+        if study_book and _has_provisional_study_fill(events, as_of):
+            assert isinstance(body["limitations"], list)
+            body["limitations"].append(
+                "Provisional fills use unauthenticated caller-supplied data; "
+                "they are not matched-study results."
+            )
         if (
             include_exact_nav
             and not _pilot_book(mandate)
@@ -1367,6 +1518,22 @@ class PortfolioManager:
                 "the requested time is outside the book's current session, "
                 "so an earlier mark is not used"
             )
+        study_issue = (
+            _provisional_study_fill_issue(packet, events, as_of)
+            if INFORMATION_POST_CLOSE in mandate.acknowledgements
+            else None
+        )
+        if (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements
+            and not study_issue
+            and _invalidated_executions(packet, events, as_of)
+        ):
+            study_issue = "a provisional fill was later invalidated"
+        study_invalidated = study_issue is not None
+        if study_issue:
+            valuation = "unavailable"
+            market = unrealized = nav = None
+            valuation_reason = study_issue
         price_benchmark = _price_benchmark(
             packet, events, as_of, nav, kernel.state.session_key.local_date
         )
@@ -1398,7 +1565,7 @@ class PortfolioManager:
                     "valuation_samples": None,
                     "limitation": valuation_reason,
                 }
-                if nav is None and _pilot_book(mandate)
+                if nav is None and (_pilot_book(mandate) or study_invalidated)
                 else _observed_drawdown(events, packet, as_of)
             ),
             "price_return_benchmark": price_benchmark,
@@ -1413,6 +1580,25 @@ class PortfolioManager:
             "valuation": valuation,
             "valuation_reason": valuation_reason,
         }
+        if (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements
+            and _has_provisional_study_fill(events, as_of)
+        ):
+            assert isinstance(body["limitations"], list)
+            body["limitations"].append(
+                "Provisional fills use unauthenticated caller-supplied data; "
+                "they are not matched-study results."
+            )
+        if study_invalidated:
+            body.update(
+                {
+                    "cash": None,
+                    "positions": None,
+                    "cumulative_simulation_transaction_costs": None,
+                    "realized_gross_pnl": None,
+                    "realized_net_pnl": None,
+                }
+            )
         return body
 
     @_serialize_pilot_book
