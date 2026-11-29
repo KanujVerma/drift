@@ -1245,3 +1245,61 @@ def test_native_replay_allows_valid_post_decision_ingest(tmp_path: Path) -> None
     assert validate_native_for_book(
         book, proposal, decision.timestamp, allow_settled_history=True
     )
+
+
+def test_unrelated_later_ingest_does_not_change_the_saved_control_context(
+    tmp_path: Path,
+) -> None:
+    from test_information_study_matching import _extra
+
+    from drift.information.paired_native import (
+        submit_paired_native,
+        validate_native_for_book,
+    )
+    from drift.information.price_context import prepare_price_review
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import INFORMATION_REVIEW, thaw
+    from drift.manager.models import IngestBatch, InvestmentProposal
+    from drift.manager.service import PortfolioManager
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    for arm in ("price", "research"):
+        submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    book = tmp_path / "price" / "book.sqlite"
+    ledger = SQLiteLedger.open_existing(book)
+    events = ledger.verified_events()
+    review = next(event for event in events if event.event_type == INFORMATION_REVIEW)
+    original_context = thaw(review.payload)["context"]
+    decision = events[-1]
+    proposal = InvestmentProposal.model_validate_json(
+        json.dumps(thaw(decision.payload)["proposal"])
+    )
+    secret = "SYNTHETIC_LATER_NEWS_NOT_FOR_CONTROL"
+    news = _extra(kind="news", at=CUTOFF + timedelta(seconds=5)).model_copy(
+        update={"evidence_id": "later-news", "summary": secret}
+    )
+    outcome = _mapping(
+        PortfolioManager.recover(book).ingest(IngestBatch(evidence=(news,)))
+    )
+    assert outcome["status"] == "ingested"
+    assert validate_native_for_book(
+        book, proposal, decision.timestamp, allow_settled_history=True
+    )
+    saved = next(
+        event
+        for event in ledger.verified_events()
+        if event.event_type == INFORMATION_REVIEW
+    )
+    assert thaw(saved.payload)["context"] == original_context
+    assert secret not in json.dumps(original_context)
+    with pytest.raises(ValueError, match="first price-only"):
+        prepare_price_review(
+            book,
+            deterministic_memory_uuid7("later-control"),
+            CUTOFF + timedelta(days=1),
+            symbol="ACME",
+        )

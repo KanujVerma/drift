@@ -2,6 +2,9 @@
 
 No network request is made here. A receipt proves local consistency only, not
 provider origin, source rights, actual account settings or a completed decision.
+After a decision, structurally valid ingests may contain later information
+unrelated to settlement; they do not change the saved review. This is not
+permission to retain unlicensed content, and later control reviews are disabled.
 """
 
 from __future__ import annotations
