@@ -235,6 +235,60 @@ def reserve_pair_attempt(path: Path, arm: Arm, cutoff: datetime) -> dict[str, st
     }
 
 
+def _reviewed_prices_match(
+    price_context: dict[str, object],
+    research_context: dict[str, object],
+    citation_map: dict[str, str],
+) -> bool:
+    """Compare price rows actually present in the saved public review contexts."""
+    price_rows = price_context.get("evidence")
+    research_rows = research_context.get("evidence")
+    if not isinstance(price_rows, list) or not isinstance(research_rows, list):
+        raise ValueError("invalid reviewed price evidence")
+    left: list[tuple[str, ...]] = []
+    right: list[tuple[str, ...]] = []
+    for row in price_rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid reviewed price evidence")
+        alias = row.get("evidence_id")
+        if not isinstance(alias, str) or alias not in citation_map:
+            raise ValueError("invalid reviewed price evidence")
+        values = (
+            citation_map[alias],
+            row.get("symbol"),
+            row.get("price"),
+            row.get("role"),
+            row.get("observed_at"),
+            row.get("available_at"),
+        )
+        if not all(isinstance(value, str) for value in values):
+            raise ValueError("invalid reviewed price evidence")
+        left.append(tuple(str(value) for value in values))
+    for row in research_rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid reviewed price evidence")
+        if row.get("kind") != "observation":
+            if row.get("price") is not None or row.get("price_role") is not None:
+                raise ValueError("invalid reviewed price evidence")
+            continue
+        research_values = (
+            row.get("evidence_id"),
+            row.get("symbol"),
+            row.get("price"),
+            row.get("price_role"),
+            row.get("observed_at"),
+            row.get("available_at"),
+        )
+        if not all(isinstance(value, str) for value in research_values):
+            raise ValueError("invalid reviewed price evidence")
+        right.append(tuple(str(value) for value in research_values))
+    return (
+        len(left) == len(set(left))
+        and len(right) == len(set(right))
+        and set(left) == set(right)
+    )
+
+
 def _paired_state(
     db: sqlite3.Connection,
     path: Path,
@@ -269,6 +323,7 @@ def _paired_state(
     if len(attempts) != 2 or set(reserved) != {"price", "research"}:
         raise ValueError("both study arms require shared attempts")
     reviews: dict[str, dict[str, object]] = {}
+    citation_map: dict[str, str] = {}
     for name in ("price", "research"):
         identity = books[name]
         book_path = Path(str(identity[0]))
@@ -293,17 +348,28 @@ def _paired_state(
         ):
             raise ValueError("reserved study review changed")
         if name == "price":
-            validate_first_price_review(events[:-1])
+            citation_map = validate_first_price_review(events[:-1])
         elif payload.get("arm") == "price" or not isinstance(
             context.get("research_information"), dict
         ):
             raise ValueError("research review required for research arm")
         reviews[name] = {
             "context": context,
+            "symbol": payload.get("symbol"),
             "review_hash": review.event_hash,
             "attempt_hash": attempt.event_hash,
             "context_sha256": reserved[name][2],
         }
+    if reviews["price"]["symbol"] != reviews["research"]["symbol"]:
+        raise ValueError("paired review symbols differ")
+    price_context = reviews["price"]["context"]
+    research_context = reviews["research"]["context"]
+    if (
+        not isinstance(price_context, dict)
+        or not isinstance(research_context, dict)
+        or not _reviewed_prices_match(price_context, research_context, citation_map)
+    ):
+        raise ValueError("paired reviewed price inputs differ")
     match = compare_price_inputs(
         Path(str(books["research"][0])), Path(str(books["price"][0])), cutoff
     )

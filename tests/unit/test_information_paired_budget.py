@@ -298,10 +298,12 @@ def test_paired_snapshot_requires_both_attempts_and_hides_research(tmp_path):
     reserve_pair_attempt(budget, "research", CUTOFF)
     with paired_request_snapshot(budget, "price", CUTOFF) as snapshot:
         assert snapshot["arm"] == "price"
+        assert snapshot["symbol"] == "ACME"
         assert "Filing excerpt" not in json.dumps(snapshot["context"])
         assert "research_information" not in snapshot["context"]
         assert snapshot["review_hash"]
     with paired_request_snapshot(budget, "research", CUTOFF) as snapshot:
+        assert snapshot["symbol"] == "ACME"
         assert "research_information" in snapshot["context"]
 
 
@@ -470,3 +472,123 @@ def test_failed_post_commit_recheck_keeps_dispatch_spent(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="already dispatched"):
         with paired_budget.paired_request_snapshot(budget, "price", CUTOFF):
             pass
+
+
+def _custom_paired_reviews(tmp_path, packet, mandate, research_symbol, price_symbol):
+    from test_manager_cycle import OPEN
+
+    from drift.information.paired_budget import create_budget, reserve_pair_attempt
+    from drift.information.study_execution import configure_exploratory_costs
+    from drift.manager.service import PortfolioManager
+
+    for name in ("research", "price"):
+        (tmp_path / name).mkdir()
+    a, b = tmp_path / "research" / "book.sqlite", tmp_path / "price" / "book.sqlite"
+    for book in (a, b):
+        PortfolioManager.open(book, packet, mandate)
+        configure_exploratory_costs(
+            book, basis_points=10, feed="iex", configured_at=OPEN + timedelta(seconds=1)
+        )
+    with Store(tmp_path / "cache.sqlite") as store:
+        prepare_review(store, a, BUY_ID, CUTOFF, "daily", symbol=research_symbol)
+    prepare_price_review(b, BUY_ID, CUTOFF, symbol=price_symbol)
+    for book in (a, b):
+        reserve_request(book, CUTOFF + timedelta(seconds=1))
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    for arm in ("research", "price"):
+        reserve_pair_attempt(budget, arm, CUTOFF)
+    return budget
+
+
+@pytest.mark.parametrize("mutation", ["missing", "price", "time", "duplicate"])
+def test_paired_snapshot_rejects_different_reviewed_price_sets(
+    tmp_path, monkeypatch, mutation
+):
+    import sqlite3
+
+    from test_information_postclose import _study_mandate
+    from test_manager_cycle import _packet
+
+    from drift.information import decision
+    from drift.information.paired_budget import paired_request_snapshot
+    from drift.manager.book import INFORMATION_REVIEW
+    from drift.serialization.canonical import content_hash
+
+    append = decision.append_manager_event
+
+    def omit_reviewed_price(*args, **kwargs):
+        if kwargs["event_type"] == INFORMATION_REVIEW:
+            payload = kwargs["payload"]
+            context = payload["context"]
+            row = next(
+                row
+                for row in context["evidence"]
+                if row.get("evidence_id") == "information:price-1"
+            )
+            if mutation == "missing":
+                context["evidence"].remove(row)
+            elif mutation == "price":
+                row["price"] = "101"
+            elif mutation == "time":
+                row["available_at"] = "2026-01-05T15:01:00+00:00"
+            else:
+                context["evidence"].append(dict(row))
+            payload["context_sha256"] = content_hash(context)
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(decision, "append_manager_event", omit_reviewed_price)
+
+    packet = _packet()
+    evidence = tuple(
+        item.model_copy(update={"evidence_id": "information:price-1"})
+        if item.evidence_id == "ev-close"
+        else item
+        for item in packet.evidence
+    )
+    packet = packet.model_copy(update={"evidence": evidence})
+    budget = _custom_paired_reviews(tmp_path, packet, _study_mandate(), "ACME", "ACME")
+    with pytest.raises(ValueError, match="reviewed price"):
+        with paired_request_snapshot(budget, "price", CUTOFF):
+            pass
+    with sqlite3.connect(budget) as db:
+        assert db.execute("SELECT COUNT(*) FROM dispatches").fetchone() == (0,)
+
+
+def test_paired_snapshot_rejects_different_review_symbols(tmp_path):
+    import sqlite3
+
+    from test_information_postclose import _study_mandate
+    from test_manager_cycle import _packet
+
+    from drift.information.paired_budget import paired_request_snapshot
+
+    mandate = _study_mandate().model_copy(update={"allowed_symbols": ("ACME", "BETA")})
+    budget = _custom_paired_reviews(tmp_path, _packet(), mandate, "ACME", "BETA")
+    with pytest.raises(ValueError, match="review symbols"):
+        with paired_request_snapshot(budget, "price", CUTOFF):
+            pass
+    with sqlite3.connect(budget) as db:
+        assert db.execute("SELECT COUNT(*) FROM dispatches").fetchone() == (0,)
+
+
+def test_research_review_retains_information_named_price_observation(tmp_path):
+    from test_information_postclose import _study_mandate
+    from test_manager_cycle import _packet
+
+    from drift.information.paired_budget import paired_request_snapshot
+
+    packet = _packet()
+    evidence = tuple(
+        item.model_copy(update={"evidence_id": "information:price-1"})
+        if item.evidence_id == "ev-close"
+        else item
+        for item in packet.evidence
+    )
+    packet = packet.model_copy(update={"evidence": evidence})
+    budget = _custom_paired_reviews(tmp_path, packet, _study_mandate(), "ACME", "ACME")
+    with paired_request_snapshot(budget, "research", CUTOFF) as snapshot:
+        assert any(
+            row.get("evidence_id") == "information:price-1"
+            for row in snapshot["context"]["evidence"]
+        )

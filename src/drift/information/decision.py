@@ -187,6 +187,7 @@ def prepare_review(
         item
         for item in evidence
         if not isinstance(item, dict)
+        or item.get("kind") == "observation"
         or not str(item.get("evidence_id", "")).startswith("information:")
         or item.get("evidence_id") in visible
     ]
