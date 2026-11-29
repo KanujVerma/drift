@@ -1,14 +1,20 @@
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
 
 from drift.historical import sources
 
 
-def test_news_is_not_available_before_each_page_receipt(monkeypatch):
+def test_news_is_not_available_before_each_page_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     first = datetime(2026, 11, 29, 10, tzinfo=UTC)
     second = datetime(2026, 11, 29, 10, 1, tzinfo=UTC)
     calls = []
 
-    def fetch(path, query):
+    def fetch(path: str, query: dict[str, str]) -> tuple[dict[str, Any], int, datetime]:
         calls.append(dict(query))
         number = len(calls)
         return (
@@ -36,10 +42,12 @@ def test_news_is_not_available_before_each_page_receipt(monkeypatch):
     assert all("earlier availability" in row.limitations[-1] for row in rows)
 
 
-def test_news_repeated_page_token_reports_incomplete(monkeypatch):
+def test_news_repeated_page_token_reports_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls = []
 
-    def fetch(path, query):
+    def fetch(path: str, query: dict[str, str]) -> tuple[dict[str, Any], int, datetime]:
         calls.append(dict(query))
         return {"news": [], "next_page_token": "same"}, 200, datetime.now(UTC)
 
@@ -50,7 +58,7 @@ def test_news_repeated_page_token_reports_incomplete(monkeypatch):
     assert gap is not None and "repeated" in gap
 
 
-def test_news_without_receipt_is_a_gap(monkeypatch):
+def test_news_without_receipt_is_a_gap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sources, "credential_names", lambda: ("key", "secret"))
     monkeypatch.setattr(
         sources, "_alpaca_json_timed", lambda *_: ({"news": []}, 200, None)
@@ -60,7 +68,9 @@ def test_news_without_receipt_is_a_gap(monkeypatch):
     assert gap is not None and "receipt" in gap
 
 
-def test_news_invalid_continuation_is_not_complete(monkeypatch):
+def test_news_invalid_continuation_is_not_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(sources, "credential_names", lambda: ("key", "secret"))
     monkeypatch.setattr(
         sources,
@@ -71,16 +81,19 @@ def test_news_invalid_continuation_is_not_complete(monkeypatch):
     assert gap is not None and "continuation" in gap
 
 
-def test_case_records_gap_when_news_arrived_after_decision(tmp_path, monkeypatch):
+def test_case_records_gap_when_news_arrived_after_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import json
     from dataclasses import replace
     from datetime import date, timedelta
 
     from drift.historical import cases
+    from drift.historical.replay import decision_time
     from drift.historical.sources import TextInput
 
     day = date(2026, 11, 27)
-    cutoff = cases.decision_time(day)
+    cutoff = decision_time(day)
     row = TextInput(
         "news:one",
         "AAPL",
@@ -118,7 +131,9 @@ def test_case_records_gap_when_news_arrived_after_decision(tmp_path, monkeypatch
     assert all(texts == (eligible,) for texts in captured)
 
 
-def test_window_records_gap_for_news_received_after_decision(monkeypatch):
+def test_window_records_gap_for_news_received_after_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from test_historical_replay import _study
 
     from drift.historical import __main__ as historical
@@ -142,7 +157,7 @@ def test_window_records_gap_for_news_received_after_decision(monkeypatch):
     assert gap is not None and "decision" in gap.lower()
 
 
-def test_news_cutoff_distinguishes_timely_unknown_and_future_items():
+def test_news_cutoff_distinguishes_timely_unknown_and_future_items() -> None:
     from dataclasses import replace
     from datetime import timedelta
 
@@ -170,8 +185,8 @@ def test_news_cutoff_distinguishes_timely_unknown_and_future_items():
 
 
 def test_research_prepare_records_late_receipt_and_preserves_fetch_gap(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from datetime import date, timedelta
     from types import SimpleNamespace
 
@@ -223,7 +238,7 @@ def test_research_prepare_records_late_receipt_and_preserves_fetch_gap(
     assert any("decision cutoff" in gap for gap in captured["gaps"])
 
 
-def test_window_keeps_eligible_headlines_for_each_decision():
+def test_window_keeps_eligible_headlines_for_each_decision() -> None:
     from dataclasses import replace
     from datetime import timedelta
 
