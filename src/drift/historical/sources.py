@@ -1018,6 +1018,7 @@ def load_alpaca_news(
         )
     found: list[TextInput] = []
     token: str | None = None
+    seen_tokens: set[str] = set()
     for _page in range(5):
         query = {
             "symbols": ",".join(symbols),
@@ -1027,20 +1028,39 @@ def load_alpaca_news(
         }
         if token is not None:
             query["page_token"] = token
-        payload, status = _alpaca_json("/v1beta1/news", query)
+        payload, status, received_at = _alpaca_json_timed("/v1beta1/news", query)
         if status != 200 or payload is None:
             return tuple(found), f"Alpaca news returned HTTP {status}."
-        found.extend(parse_alpaca_news(payload, allowed))
-        raw_token = (
-            payload.get("next_page_token") if isinstance(payload, dict) else None
+        if received_at is None or received_at.tzinfo is None:
+            return tuple(found), "Alpaca news page has no valid receipt time."
+        if not isinstance(payload, dict) or not isinstance(payload.get("news"), list):
+            return tuple(found), "Alpaca news page has an invalid response shape."
+        found.extend(
+            replace(
+                item,
+                available_at=max(item.available_at or item.observed_at, received_at),
+                limitations=item.limitations
+                + (
+                    f"headline received {received_at.isoformat()}; "
+                    "earlier availability and historical bytes are not authenticated",
+                ),
+            )
+            for item in parse_alpaca_news(payload, allowed)
         )
-        if not isinstance(raw_token, str) or raw_token == "":
+        raw_token = payload.get("next_page_token")
+        if raw_token is not None and not isinstance(raw_token, str):
+            return tuple(found), "Alpaca news returned an invalid continuation token."
+        if not raw_token:
             if not found:
                 return (), (
                     "Alpaca news returned no articles for this window. "
                     "An empty page is not proof that nothing was published."
                 )
             return tuple(found), None
+        if raw_token in seen_tokens:
+            gap = "Alpaca news repeated a page token; coverage incomplete."
+            return tuple(found), gap
+        seen_tokens.add(raw_token)
         token = raw_token
     return tuple(found), "Alpaca news results were truncated at five pages."
 
