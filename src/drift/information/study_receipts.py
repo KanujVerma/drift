@@ -15,7 +15,7 @@ from typing import Literal, cast
 from uuid import UUID
 
 from drift.information.decision import _book
-from drift.information.study_costs import quote_recorded_trade
+from drift.information.study_costs import _canonical_trade_time, quote_recorded_trade
 from drift.manager.book import packet_through
 from drift.prospective.trade_identity import canonical_trade_id
 
@@ -118,8 +118,8 @@ def quote_from_trade_receipt(
         ):
             raise ValueError("malformed supplied trade row")
         try:
-            observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
             source_id = canonical_trade_id(feed, item.symbol, stamp, exchange, trade_id)
+            observed, submicroseconds = _canonical_trade_time(source_id)
             amount = Decimal(cast(int | Decimal, price))
         except (ValueError, ArithmeticError, OverflowError) as exc:
             raise ValueError("malformed supplied trade row") from exc
@@ -127,6 +127,7 @@ def quote_from_trade_receipt(
             observed.tzinfo is None
             or observed.utcoffset() is None
             or observed > received_at
+            or (observed == received_at and submicroseconds > 0)
             or not amount.is_finite()
             or amount <= 0
         ):
@@ -157,5 +158,7 @@ def quote_from_trade_receipt(
         "Response bytes are not retained here; authorized retention is unverified.",
         "Request coverage, pagination completeness, earlier trades and corrections "
         "outside this page are not verified.",
+        "The recorded observation time has microsecond precision; the trade "
+        "identifier retains nanosecond precision.",
     ]
     return quote

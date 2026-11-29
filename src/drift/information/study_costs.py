@@ -25,12 +25,82 @@ from drift.manager.book import (
 from drift.manager.decide import fill_limit_reasons
 from drift.manager.models import (
     INFORMATION_POST_CLOSE,
+    EvidenceItem,
     InvestmentProposal,
+    ResearchPacket,
     SimulationMandate,
     money_text,
     parse_money,
 )
 from drift.manager.service import _study_review_session
+
+
+def _canonical_trade_time(identity: str) -> tuple[datetime, int]:
+    """Decode a canonical trade timestamp and its submicrosecond remainder."""
+    try:
+        stamp = identity.split(":", 2)[2].rsplit(":", 2)[0]
+        fraction = stamp.rsplit(".", 1)[1].removesuffix("Z")
+        if len(fraction) != 9 or not fraction.isdigit():
+            raise ValueError
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")), int(fraction[6:9])
+    except IndexError, ValueError:
+        raise ValueError("malformed canonical trade time") from None
+
+
+def _require_no_visible_trade_invalidation(
+    packet: ResearchPacket, item: EvidenceItem, as_of: datetime
+) -> None:
+    """Fail closed on recorded notices visible at the quote cutoff."""
+    from drift.prospective.trade_identity import normalize_trade_id
+
+    target = normalize_trade_id(item.evidence_id)
+    if target is None and item.source_label.startswith("alpaca-trades-v2-"):
+        raise ValueError("malformed recorded trade identity")
+    if target is not None and target.split(":", 2)[1] != item.symbol:
+        raise ValueError("trade identity symbol does not match the observation")
+    if target is not None:
+        if target.split(":", 2)[0] != item.source_label:
+            raise ValueError("trade identity feed does not match the observation")
+        observed, submicroseconds = _canonical_trade_time(target)
+        if (
+            observed != item.observed_at
+            or observed > item.available_at
+            or (observed == item.available_at and submicroseconds > 0)
+        ):
+            raise ValueError("trade identity time is inconsistent with receipt")
+    prefix = "alpaca:trade-invalid:"
+    for notice in packet.evidence:
+        if (
+            notice.source_label != "alpaca-trade-invalidation"
+            or notice.observed_at > as_of
+            or notice.available_at > as_of
+        ):
+            continue
+        raw_id, separator, status = notice.evidence_id.removeprefix(prefix).rpartition(
+            ":"
+        )
+        canonical = (
+            normalize_trade_id(raw_id)
+            if notice.evidence_id.startswith(prefix)
+            else None
+        )
+        if (
+            not separator
+            or canonical is None
+            or status not in {"canceled", "incorrect"}
+        ):
+            if notice.symbol == item.symbol:
+                raise ValueError("malformed trade invalidation notice")
+            continue
+        notice_symbol = canonical.split(":", 2)[1]
+        if notice_symbol != notice.symbol and (
+            notice.symbol == item.symbol or notice_symbol == item.symbol
+        ):
+            raise ValueError("trade invalidation symbol metadata conflicts")
+        if canonical == target:
+            raise ValueError("recorded trade invalidation makes the quote unavailable")
+        if target is None and notice.symbol == item.symbol:
+            raise ValueError("trade invalidation cannot be reconciled with observation")
 
 
 def quote_study_fill(
@@ -191,6 +261,7 @@ def quote_recorded_trade(
     if len(items) != 1:
         raise ValueError("trade observation is unavailable")
     item = items[0]
+    _require_no_visible_trade_invalidation(packet, item, as_of)
     if (
         item.kind != "observation"
         or item.price_role != "trade"
@@ -237,6 +308,8 @@ def quote_recorded_trade(
                 "No fill or ledger change; earliest-trade selection, pending "
                 "orders, actions and matching are not checked.",
                 "Intervening book effects through the cutoff affect this quote.",
+                "Recorded timestamps have microsecond precision; canonical trade "
+                "identifiers can retain nanosecond precision.",
             ],
         }
     )
