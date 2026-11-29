@@ -1128,3 +1128,38 @@ def test_reservation_refuses_context_from_a_different_cutoff(tmp_path):
     with pytest.raises(ValueError, match="context or identity"):
         reserve_request(path, CUTOFF)
     assert ledger.verified_events()[-1].event_hash == review.event_hash
+
+
+@pytest.mark.parametrize("delta", [timedelta(hours=-1), timedelta(hours=1)])
+def test_direct_submission_refuses_review_event_at_different_instant(tmp_path, delta):
+    from test_manager_cycle import _proposal
+
+    from drift.information.decision import submit_reviewed_proposal
+    from drift.manager.book import INFORMATION_REVIEW, append_manager_event, replay
+    from drift.serialization.canonical import content_hash
+
+    path = tmp_path / "book.sqlite"
+    manager, _ = PortfolioManager.open(path, _packet(), _study_mandate())
+    context = manager.context(CUTOFF)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key=f"information-review:{BUY_ID}",
+        timestamp=CUTOFF + delta,
+        payload={
+            "proposal_id": str(BUY_ID),
+            "as_of": CUTOFF.isoformat(),
+            "symbol": "ACME",
+            "context": context,
+            "context_sha256": content_hash(context),
+            "limitations": ["Synthetic time mismatch."],
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="review.*event.*time"):
+        submit_reviewed_proposal(path, _proposal(as_of=CUTOFF))
+    assert ledger.verified_events()[-1].event_hash == review.event_hash

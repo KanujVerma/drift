@@ -244,6 +244,8 @@ def submit_reviewed_proposal(book_path: Path, proposal: InvestmentProposal) -> o
         or last.deduplication_key != f"information-review:{proposal.proposal_id}"
     ):
         raise ValueError("matching current research review required")
+    if last.timestamp != proposal.as_of:
+        raise ValueError("review event time does not match proposal time")
     _validate_scripted_proposal(thaw(last.payload), proposal)
     return manager.propose(
         proposal, enforce_event_time=True, expected_review_head=last.event_hash
