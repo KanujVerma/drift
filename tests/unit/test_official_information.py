@@ -1,6 +1,8 @@
 """Official research is bounded by when a source response was received."""
 
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -115,7 +117,7 @@ def test_sec_capture_requires_identifying_contact_before_request() -> None:
             capture("sec", symbol="AAPL", client=client, contact="research@example.com")
 
 
-def test_native_ledger_review_keeps_control_research_free(tmp_path) -> None:
+def test_native_ledger_review_keeps_control_research_free(tmp_path: Path) -> None:
     import httpx
     from test_manager_cycle import BUY_AT, OPEN, _mandate, _packet
 
@@ -157,11 +159,12 @@ def test_native_ledger_review_keeps_control_research_free(tmp_path) -> None:
     )
     assert control.context["book"] == research.context["book"]
     assert control.context["evidence"] == research.context["evidence"]
-    assert PortfolioManager.recover(control_path).context(BUY_AT)["evidence"]
+    recovered = PortfolioManager.recover(control_path).context(BUY_AT)
+    assert isinstance(recovered, dict) and recovered["evidence"]
 
 
 def test_response_is_bound_to_review_and_decision_uses_completion_time(
-    tmp_path,
+    tmp_path: Path,
 ) -> None:
     from datetime import timedelta
     from uuid import UUID
@@ -223,10 +226,11 @@ def test_response_is_bound_to_review_and_decision_uses_completion_time(
     events = SQLiteLedger.open_existing(path).verified_events()
     decision = next(event for event in events if event.event_type == DECISION)
     assert decision.timestamp == completion
-    assert thaw(decision.payload)["proposal"][
-        "as_of"
-    ] == completion.isoformat().replace("+00:00", "Z")
-    assert PortfolioManager.recover(path).context(completion)["decisions"]
+    recorded_proposal = thaw(decision.payload)["proposal"]
+    assert isinstance(recorded_proposal, dict)
+    assert recorded_proposal["as_of"] == completion.isoformat().replace("+00:00", "Z")
+    recovered = PortfolioManager.recover(path).context(completion)
+    assert isinstance(recovered, dict) and recovered["decisions"]
     with pytest.raises(ValueError, match="review"):
         complete_review(path, result, completed_at=completion)
     later = prepare_review(path, TUESDAY_AT, arm="control")
@@ -263,7 +267,7 @@ def test_change_detection_ignores_repeat_receipts_and_finds_revisions() -> None:
 
 
 def test_recorded_completion_can_recover_without_a_second_request(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from datetime import timedelta
     from uuid import UUID
@@ -315,7 +319,7 @@ def test_recorded_completion_can_recover_without_a_second_request(
     begin_review(path, started_at=BUY_AT)
     original = PortfolioManager.propose
 
-    def fail_once(*args, **kwargs):
+    def fail_once(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("simulated interruption")
 
     monkeypatch.setattr(PortfolioManager, "propose", fail_once)
@@ -323,12 +327,12 @@ def test_recorded_completion_can_recover_without_a_second_request(
         complete_review(path, response, completed_at=BUY_AT + timedelta(minutes=1))
     monkeypatch.setattr(PortfolioManager, "propose", original)
     result = recover_completion(path)
-    assert result["status"] == "accepted"
+    assert isinstance(result, dict) and result["status"] == "accepted"
     with pytest.raises(ValueError, match="completion"):
         recover_completion(path)
 
 
-def test_failed_request_is_retained_and_allows_a_later_review(tmp_path) -> None:
+def test_failed_request_is_retained_and_allows_a_later_review(tmp_path: Path) -> None:
     from datetime import timedelta
 
     from test_manager_cycle import BUY_AT, _mandate, _packet
