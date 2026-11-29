@@ -56,6 +56,9 @@ REFLECTION = "manager.reflection"
 FEEDBACK = "manager.feedback"
 INGEST = "manager.ingest"
 FILL = "manager.fill"
+INFORMATION_REVIEW = "information.review"
+INFORMATION_REQUEST_ATTEMPT = "information.request_attempt"
+INFORMATION_COST_CONFIG = "information.cost_config"
 PROSPECTIVE_REVIEW = "manager.prospective_review"
 PROSPECTIVE_INTENT = "manager.prospective_intent"
 PROSPECTIVE_SEAL = "manager.prospective_seal"
@@ -505,6 +508,9 @@ def replay(
         if event.event_type in (
             REFLECTION,
             FEEDBACK,
+            INFORMATION_REVIEW,
+            INFORMATION_REQUEST_ATTEMPT,
+            INFORMATION_COST_CONFIG,
             PROSPECTIVE_REVIEW,
             PROSPECTIVE_INTENT,
             PROSPECTIVE_SEAL,

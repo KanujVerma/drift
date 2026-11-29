@@ -9,7 +9,8 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Callable, Mapping
-from datetime import date, datetime, timedelta
+from contextlib import AbstractContextManager, nullcontext
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from fractions import Fraction
 from functools import wraps
@@ -60,6 +61,7 @@ from drift.manager.decide import (
     fill_limit_reasons,
 )
 from drift.manager.models import (
+    INFORMATION_POST_CLOSE,
     PROSPECTIVE_READINESS,
     PROSPECTIVE_SEAL_REQUIRED,
     EvidenceItem,
@@ -116,6 +118,243 @@ def _pilot_book(mandate: SimulationMandate) -> bool:
     )
 
 
+def _has_provisional_study_fill(
+    events: tuple[AuditEvent, ...], as_of: datetime
+) -> bool:
+    return any(
+        event.event_type == FILL
+        and event.timestamp <= as_of
+        and thaw(event.payload).get("status") == "filled"
+        and thaw(event.payload).get("exploratory_receipt_sha256") is not None
+        for event in events
+    )
+
+
+def _provisional_study_fill_issue(
+    packet: ResearchPacket, events: tuple[AuditEvent, ...], as_of: datetime
+) -> str | None:
+    """Refuse to trust provisional book state when its trade evidence is in doubt."""
+    from drift.information.study_costs import _require_no_visible_trade_invalidation
+    from drift.prospective.config import NY
+
+    try:
+        splits = _split_dates(packet, as_of)
+    except ValueError:
+        return "a provisional fill has ambiguous corporate action evidence"
+    has_fill = False
+    for event in events:
+        if event.event_type != FILL or event.timestamp > as_of:
+            continue
+        payload = thaw(event.payload)
+        if (
+            payload.get("status") != "filled"
+            or payload.get("exploratory_receipt_sha256") is None
+        ):
+            continue
+        has_fill = True
+        identifier = payload.get("price_evidence_id")
+        item = _item(packet, identifier) if isinstance(identifier, str) else None
+        if item is None:
+            return "a provisional fill has missing trade evidence"
+        try:
+            _require_no_visible_trade_invalidation(packet, item, as_of)
+        except ValueError:
+            return "a provisional fill has invalidated or ambiguous trade evidence"
+        proposal_id = payload.get("proposal_id")
+        if not isinstance(proposal_id, str):
+            return "a provisional fill has missing decision evidence"
+        decisions = [
+            candidate
+            for candidate in events
+            if candidate.event_type == DECISION
+            and candidate.timestamp <= event.timestamp
+            and isinstance(data := thaw(candidate.payload).get("proposal"), dict)
+            and data.get("proposal_id") == proposal_id
+        ]
+        if len(decisions) != 1:
+            return "a provisional fill has missing or ambiguous decision evidence"
+        decision_day = decisions[0].timestamp.astimezone(NY).date()
+        fill_day = event.timestamp.astimezone(NY).date()
+        if any(decision_day < day <= fill_day for day in splits.get(item.symbol, ())):
+            return "a provisional fill crosses an unadjusted split"
+    if has_fill:
+        for instrument in packet.instruments:
+            for split_day in splits.get(instrument.symbol, ()):
+                quantity_before = 0
+                for candidate in events:
+                    if candidate.timestamp > as_of or candidate.event_type not in (
+                        DECISION,
+                        FILL,
+                    ):
+                        continue
+                    data = thaw(candidate.payload)
+                    if (
+                        candidate.event_type == DECISION
+                        and data.get("status") != "accepted"
+                    ):
+                        continue
+                    if candidate.event_type == FILL and data.get("status") != "filled":
+                        continue
+                    fill = data.get("fill")
+                    if not isinstance(fill, dict) or fill.get("security_id") != str(
+                        instrument.security_id
+                    ):
+                        continue
+                    price_id = fill.get("price_evidence_id")
+                    evidence = (
+                        _item(packet, price_id) if isinstance(price_id, str) else None
+                    )
+                    if evidence is None:
+                        return "a provisional fill has ambiguous split history"
+                    if evidence.observed_at.astimezone(NY).date() >= split_day:
+                        continue
+                    amount = fill.get("quantity")
+                    side = fill.get("side")
+                    if (
+                        type(amount) is not int
+                        or amount <= 0
+                        or side not in ("buy", "sell")
+                    ):
+                        return "a provisional fill has ambiguous split history"
+                    quantity_before += amount if side == "buy" else -amount
+                    if quantity_before < 0:
+                        return "a provisional fill has ambiguous split history"
+                if quantity_before > 0:
+                    return "provisional fill history crosses an unadjusted split"
+        _, _, _, _, _, kernel = replay(events, until=as_of)
+        try:
+            if _unadjusted_split_holdings(packet, events, kernel, as_of):
+                return "provisional holdings have an unadjusted split"
+        except ValueError:
+            return "a provisional fill has ambiguous corporate action evidence"
+    return None
+
+
+def _provisional_study_refusal_issues(
+    packet: ResearchPacket, events: tuple[AuditEvent, ...], as_of: datetime
+) -> set[str]:
+    """Identify risk refusals whose cited trade later became uncertain."""
+    from drift.information.study_costs import _require_no_visible_trade_invalidation
+
+    found: set[str] = set()
+    for event in events:
+        if event.event_type != FILL or event.timestamp > as_of:
+            continue
+        payload = thaw(event.payload)
+        proposal_id, evidence_id = (
+            payload.get("proposal_id"),
+            payload.get("price_evidence_id"),
+        )
+        if (
+            payload.get("status") != "rejected"
+            or payload.get("exploratory_receipt_sha256") is None
+            or not isinstance(proposal_id, str)
+        ):
+            continue
+        item = _item(packet, evidence_id) if isinstance(evidence_id, str) else None
+        if item is None:
+            found.add(proposal_id)
+            continue
+        try:
+            _require_no_visible_trade_invalidation(packet, item, as_of)
+        except ValueError:
+            found.add(proposal_id)
+    return found
+
+
+def _require_study_isolation(mandate: SimulationMandate, path: Path) -> None:
+    if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
+        return
+    if _pilot_book(mandate) or mandate.fill_price_source != "post_decision_execution":
+        raise ValueError("pilot or immediate-fill books cannot use study review")
+    from drift.historical.replay import assert_isolated
+
+    resolved = path.resolve()
+    if resolved.name in {"sol.sqlite", "terra.sqlite"} and resolved.parent.name in {
+        "observation",
+        "readiness",
+    }:
+        raise ValueError("study book cannot use a pilot path")
+    assert_isolated(resolved.parent)
+    if resolved.is_relative_to(Path(__file__).resolve().parents[3]):
+        raise ValueError("study book must be outside the source tree")
+
+
+def _study_review_session(
+    packet: ResearchPacket, mandate: SimulationMandate, as_of: datetime, path: Path
+) -> date | None:
+    """Map the explicit study cutoff to its prior declared session only."""
+    if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
+        return None
+    _require_study_isolation(mandate, path)
+    stamp = as_of.astimezone(UTC)
+    if stamp.time() != time(22):
+        return None
+    matches = [
+        session
+        for session in packet.sessions
+        if session.local_date == stamp.date() and session.closed_at < stamp
+    ]
+    if len(matches) != 1 or not any(
+        session.opened_at > stamp for session in packet.sessions
+    ):
+        return None
+    return matches[0].local_date
+
+
+def _study_mark_session(
+    packet: ResearchPacket, mandate: SimulationMandate, as_of: datetime, path: Path
+) -> date | None:
+    """Allow a close mark after the session and before the study cutoff."""
+    stamp = as_of.astimezone(UTC)
+    cutoff = datetime.combine(stamp.date(), time(22), tzinfo=UTC)
+    target = _study_review_session(packet, mandate, cutoff, path)
+    if target is None or stamp >= cutoff:
+        return None
+    _, session_close = _session_bounds(packet, target)
+    return target if session_close < stamp else None
+
+
+def _study_mark_is_fresh(
+    events: tuple[AuditEvent, ...],
+    packet: ResearchPacket,
+    mandate: SimulationMandate,
+    as_of: datetime,
+    path: Path,
+    book_session: date,
+) -> bool:
+    """Recheck the recorded mark's actual inputs at the review cutoff."""
+    from datetime import timedelta
+
+    if _study_review_session(packet, mandate, as_of, path) != book_session:
+        return False
+    for event in reversed(events):
+        if event.timestamp > as_of or event.event_type != MARK:
+            continue
+        if _study_mark_session(packet, mandate, event.timestamp, path) != book_session:
+            continue
+        rows = thaw(event.payload).get("mark")
+        if not isinstance(rows, list) or not rows:
+            return False
+        for row in rows:
+            if not isinstance(row, dict):
+                return False
+            evidence_id = row.get("evidence_id")
+            if not isinstance(evidence_id, str):
+                return False
+            item = _item(packet, evidence_id)
+            if (
+                item is None
+                or evidence_hash(item) != row.get("evidence_hash")
+                or item.available_at > event.timestamp
+                or as_of - citation_time(item.observed_at, item.available_at)
+                > timedelta(hours=mandate.max_evidence_age_hours)
+            ):
+                return False
+        return True
+    return False
+
+
 def _require_window_binding(packet: ResearchPacket, mandate: SimulationMandate) -> None:
     if PROSPECTIVE_SEAL_REQUIRED not in mandate.acknowledgements:
         return
@@ -147,8 +386,11 @@ def _serialize_pilot_book[**P, R](
         }:
             from drift.prospective.locking import pilot_lock
 
+            _, before_mandate, *_ = replay(self._ledger.verified_events())
+            _require_study_isolation(before_mandate, path)
             with pilot_lock(path.parent.parent):
                 packet, mandate, *_ = replay(self._ledger.verified_events())
+                _require_study_isolation(mandate, path)
                 _require_window_binding(packet, mandate)
                 if (
                     path.parent.name == "observation"
@@ -183,6 +425,7 @@ class PortfolioManager:
         cls, path: Path, packet: ResearchPacket, mandate: SimulationMandate
     ) -> tuple[PortfolioManager, Json]:
         """Create a book or reopen the same packet and mandate."""
+        _require_study_isolation(mandate, path)
         resolved = path.resolve()
         if (
             _pilot_book(mandate)
@@ -199,6 +442,7 @@ class PortfolioManager:
     def _open_locked(
         cls, path: Path, packet: ResearchPacket, mandate: SimulationMandate
     ) -> tuple[PortfolioManager, Json]:
+        _require_study_isolation(mandate, path)
         _require_window_binding(packet, mandate)
         _require_mandate_alignment(packet, mandate)
         if path.exists():
@@ -244,16 +488,88 @@ class PortfolioManager:
 
     @_serialize_pilot_book
     def propose(
-        self, proposal: InvestmentProposal, *, enforce_event_time: bool = False
+        self,
+        proposal: InvestmentProposal,
+        *,
+        enforce_event_time: bool = False,
+        expected_review_head: str | None = None,
+        recorded_at: datetime | None = None,
     ) -> Json:
         """Validate one proposal and simulate it only when it is eligible."""
         events = self._ledger.verified_events()
+        if expected_review_head is not None and _head(events) != expected_review_head:
+            raise ValueError("review head changed before proposal")
         packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
+        _require_study_isolation(mandate, self._ledger.path)
+        study_attempt_days: set[str] = set()
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            from drift.information.study_model import _study_attempt_days
+
+            study_attempt_days = _study_attempt_days(
+                events, packet, mandate, self._ledger.path
+            )
+        native_receipt_hash: str | None = None
+        if recorded_at is not None:
+            if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+                raise ValueError("recording time must be timezone-aware")
+            recorded_at = recorded_at.astimezone(UTC)
+            if expected_review_head is None or recorded_at <= max(
+                event.timestamp for event in events
+            ):
+                raise ValueError("invalid study decision recording time or reservation")
+            from drift.information.study_model import _validated_reserved_pair
+
+            _review, attempt, next_open = _validated_reserved_pair(
+                events,
+                packet,
+                mandate,
+                self._ledger.path,
+                proposal,
+                decision_recorded_at=recorded_at,
+            )
+            if expected_review_head != attempt.event_hash or recorded_at >= next_open:
+                raise ValueError("invalid study decision recording time or reservation")
+            if proposal.inference == "native_supervised":
+                from drift.information.paired_native import validate_native_for_book
+
+                native_receipt_hash = validate_native_for_book(
+                    self._ledger.path, proposal, recorded_at
+                )
         packet = packet_through(events, until=proposal.as_of)
         dedup = f"proposal:{proposal.proposal_id}"
         existing = _find(events, dedup)
         if existing is not None:
             return _duplicate_view(events, existing, proposal)
+        proposal_day = proposal.as_of.date().isoformat()
+        if (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements
+            and recorded_at is None
+            and proposal_day in study_attempt_days
+        ):
+            return _result(
+                status="rejected",
+                reasons=("reserved_attempt: use the matching scripted handoff",),
+                proposal_id=str(proposal.proposal_id),
+                snapshot=_book_at(events, proposal.as_of),
+                fill=None,
+                inference=proposal.inference,
+                model_identity=proposal.model_identity,
+            )
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements and (
+            _invalidated_executions(packet, events, proposal.as_of)
+            or _provisional_study_fill_issue(packet, events, proposal.as_of)
+        ):
+            return _result(
+                status="rejected",
+                reasons=(
+                    "invalidated_execution: provisional book state is unreliable",
+                ),
+                proposal_id=str(proposal.proposal_id),
+                snapshot=None,
+                fill=None,
+                inference=proposal.inference,
+                model_identity=proposal.model_identity,
+            )
         if _pilot_book(mandate) and not _pilot_invalidations_agree(
             self._ledger, proposal.as_of
         ):
@@ -266,7 +582,10 @@ class PortfolioManager:
                 inference=proposal.inference,
                 model_identity=proposal.model_identity,
             )
-        if enforce_event_time and proposal.as_of < max(
+        strict_event_time = enforce_event_time or (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements and recorded_at is None
+        )
+        if strict_event_time and proposal.as_of < max(
             event.timestamp for event in events
         ):
             return _result(
@@ -294,7 +613,12 @@ class PortfolioManager:
                 inference=proposal.inference,
                 model_identity=proposal.model_identity,
             )
-        target = session_for(packet, proposal.as_of)
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            target = _study_review_session(
+                packet, mandate, proposal.as_of, self._ledger.path
+            )
+        else:
+            target = session_for(packet, proposal.as_of)
         current = kernel.state.session_key.local_date
         session_ok = target is not None and target >= current
         defer_execution = mandate.fill_price_source == "post_decision_execution"
@@ -311,6 +635,33 @@ class PortfolioManager:
             session_in_future=target is None and proposal.as_of > clock,
             defer_execution=defer_execution,
         )
+        if (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements
+            and target is not None
+            and any(
+                event.event_type == DECISION
+                and (
+                    event.timestamp == proposal.as_of
+                    or (
+                        isinstance(stored := thaw(event.payload).get("proposal"), dict)
+                        and isinstance(stamp := stored.get("as_of"), str)
+                        and datetime.fromisoformat(stamp) == proposal.as_of
+                    )
+                )
+                for event in events
+            )
+        ):
+            reasons = tuple(
+                reason
+                for reason in decision.reasons
+                if not reason.startswith(("accepted:", "pending_execution:"))
+            )
+            decision = Decision(
+                status="escalated" if decision.status == "escalated" else "rejected",
+                reasons=reasons + ("one study decision is permitted per cutoff",),
+                fill_price=None,
+                price_evidence_id=None,
+            )
         if target is not None and target in packet.settlement_only_dates:
             kept = tuple(
                 reason
@@ -399,16 +750,32 @@ class PortfolioManager:
                 else model_json(proposal.system_cost)
             ),
         }
+        if native_receipt_hash is not None:
+            payload["information_completion_receipt_sha256"] = native_receipt_hash
+            payload["information_completion_origin"] = "synthetic_fixture"
         try:
-            append_manager_event(
-                self._ledger,
-                book_id=book_id,
-                event_type=DECISION,
-                dedup_key=dedup,
-                timestamp=proposal.as_of,
-                payload=payload,
-                expected_previous_hash=_head(events),
-            )
+            guard: AbstractContextManager[str | None]
+            if native_receipt_hash is not None:
+                from drift.information.paired_native import native_submission_guard
+
+                assert recorded_at is not None
+                guard = native_submission_guard(
+                    self._ledger.path, proposal, recorded_at
+                )
+            else:
+                guard = nullcontext(None)
+            with guard as guarded_receipt_hash:
+                if guarded_receipt_hash != native_receipt_hash:
+                    raise ValueError("native decision receipt changed")
+                append_manager_event(
+                    self._ledger,
+                    book_id=book_id,
+                    event_type=DECISION,
+                    dedup_key=dedup,
+                    timestamp=recorded_at or proposal.as_of,
+                    payload=payload,
+                    expected_previous_hash=_head(events),
+                )
         except DuplicateEventError as error:
             message = "proposal id was already recorded"
             raise ManagerError(message) from error
@@ -420,11 +787,18 @@ class PortfolioManager:
         appended = self._ledger.verified_events()
         appended_id = deterministic_memory_uuid7(f"manager:{dedup}")
         prefix = _events_through(appended, appended_id)
+        if (
+            prefix[-1].timestamp != (recorded_at or proposal.as_of)
+            or thaw(prefix[-1].payload) != payload
+        ):
+            raise LedgerIntegrityError(
+                "recorded decision differs from the attempted append"
+            )
         checked, _mandate, *_ignored, checked_kernel = replay(prefix)
         if take_snapshot(checked_kernel, checked) != payload["snapshot"]:
             message = "recorded decision does not replay"
             raise LedgerIntegrityError(message)
-        return _result(
+        result = _result(
             status=decision.status,
             reasons=reasons,
             proposal_id=str(proposal.proposal_id),
@@ -433,6 +807,11 @@ class PortfolioManager:
             inference=proposal.inference,
             model_identity=proposal.model_identity,
         )
+        if native_receipt_hash is not None:
+            assert isinstance(result, dict)
+            result["information_completion_origin"] = "synthetic_fixture"
+            result["information_completion_receipt_sha256"] = native_receipt_hash
+        return result
 
     @_serialize_pilot_book
     def execute_pending(
@@ -445,6 +824,15 @@ class PortfolioManager:
         """
         events = self._ledger.verified_events()
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
+        _require_study_isolation(mandate, self._ledger.path)
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            return {
+                "results": [],
+                "reasons": [
+                    "study cost accounting is not implemented; no fill attempted"
+                ],
+                "status": "rejected",
+            }
         packet = packet_through(events, until=as_of)
         if mandate.fill_price_source != "post_decision_execution":
             return {
@@ -718,6 +1106,21 @@ class PortfolioManager:
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
         opening_packet = packet
         packet = packet_through(events, until=as_of)
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements and (
+            _invalidated_executions(packet, events, as_of)
+            or _provisional_study_fill_issue(packet, events, as_of)
+        ):
+            return _result(
+                status="rejected",
+                reasons=(
+                    "invalidated_execution: provisional book state is unreliable",
+                ),
+                proposal_id=None,
+                snapshot=None,
+                fill=None,
+                inference=None,
+                model_identity=None,
+            )
         if _pilot_book(mandate):
             if not _pilot_coverage_available(self._ledger, as_of, reject_future=True):
                 return _result(
@@ -761,7 +1164,12 @@ class PortfolioManager:
                     model_identity=None,
                 )
         clock = _kernel_time(events)
-        target = session_for(packet, as_of)
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            target = _study_mark_session(packet, mandate, as_of, self._ledger.path)
+            if any(event.timestamp > as_of for event in events):
+                target = None
+        else:
+            target = session_for(packet, as_of)
         current = kernel.state.session_key.local_date
         if target is None or target < current or as_of < clock:
             return _result(
@@ -865,11 +1273,24 @@ class PortfolioManager:
             expected_previous_hash=_head(events),
         )
         replay(self._ledger.verified_events())
+        mark_reasons: tuple[str, ...] = (
+            "marked: holdings are marked from cited close observations",
+        )
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            mark_reasons += (
+                "study mark is provisional: origin and corporate actions "
+                "are not verified",
+            )
         return _result(
             status="marked",
-            reasons=("marked: holdings are marked from cited close observations",),
+            reasons=mark_reasons,
             proposal_id=None,
-            snapshot=_public_book(kernel, packet, as_of),
+            snapshot=_public_book(
+                kernel,
+                packet,
+                as_of,
+                study_cutoff_mark=INFORMATION_POST_CLOSE in mandate.acknowledgements,
+            ),
             fill=None,
             inference=None,
             model_identity=None,
@@ -887,6 +1308,34 @@ class PortfolioManager:
         events = self._ledger.verified_events()
         packet, mandate, *_rest, kernel = replay(events, until=as_of)
         packet = packet_through(events, until=as_of)
+        study_book = INFORMATION_POST_CLOSE in mandate.acknowledgements
+        study_issue = (
+            _provisional_study_fill_issue(packet, events, as_of) if study_book else None
+        )
+        refusal_issues = (
+            _provisional_study_refusal_issues(packet, events, as_of)
+            if study_book
+            else set()
+        )
+        if (
+            study_book
+            and not study_issue
+            and _invalidated_executions(packet, events, as_of)
+        ):
+            study_issue = "a provisional fill was later invalidated"
+        provisional_proposals: set[str] = set()
+        if study_issue:
+            for event in events:
+                if event.event_type != FILL or event.timestamp > as_of:
+                    continue
+                payload = thaw(event.payload)
+                identifier = payload.get("proposal_id")
+                if (
+                    payload.get("status") == "filled"
+                    and payload.get("exploratory_receipt_sha256") is not None
+                    and isinstance(identifier, str)
+                ):
+                    provisional_proposals.add(identifier)
         decisions: list[Json] = []
         feedback: list[Json] = []
         reflections: list[Json] = []
@@ -928,7 +1377,7 @@ class PortfolioManager:
                         last_flat[fill_symbol] = index
         invalidated_proposals = (
             _invalidated_execution_proposals(packet, events, as_of)
-            if _pilot_book(mandate)
+            if _pilot_book(mandate) or study_book
             else set()
         )
         expired: set[str] = set()
@@ -957,7 +1406,16 @@ class PortfolioManager:
                     proposal.get("proposal_id") if isinstance(proposal, dict) else None
                 )
                 if isinstance(proposal_id, str) and proposal_id in settlements:
-                    view = _with_settlement(view, settlements[proposal_id])
+                    settlement = settlements[proposal_id]
+                    require_qualifications = study_book and settlement.get(
+                        "status"
+                    ) in (
+                        "rejected",
+                        "expired",
+                    )
+                    view = _with_settlement(
+                        view, settlement, require_qualifications=require_qualifications
+                    )
                 if (
                     isinstance(proposal_id, str)
                     and proposal_id in expired
@@ -973,6 +1431,31 @@ class PortfolioManager:
                         **view,
                         "status": "invalidated",
                         "settlement_status": "invalidated",
+                        "fill": None,
+                    }
+                elif (
+                    study_issue
+                    and isinstance(proposal_id, str)
+                    and proposal_id in provisional_proposals
+                    and isinstance(view, dict)
+                ):
+                    view = {
+                        **view,
+                        "status": "unavailable",
+                        "settlement_status": "unavailable",
+                        "fill": None,
+                    }
+                elif (
+                    isinstance(proposal_id, str)
+                    and proposal_id in refusal_issues
+                    and isinstance(view, dict)
+                ):
+                    view = {
+                        **view,
+                        "settlement_status": "unavailable",
+                        "settlement_reason": (
+                            "risk refusal used invalidated or ambiguous evidence"
+                        ),
                         "fill": None,
                     }
                 if (
@@ -1009,7 +1492,9 @@ class PortfolioManager:
                     reflections.append(note)
         evidence: list[Json] = []
         invalidated_prices = (
-            _invalidated_trade_ids(packet, as_of) if _pilot_book(mandate) else set()
+            _invalidated_trade_ids(packet, as_of)
+            if _pilot_book(mandate) or study_book
+            else set()
         )
         from drift.prospective.trade_identity import normalize_trade_id
 
@@ -1019,7 +1504,40 @@ class PortfolioManager:
                 and normalize_trade_id(item.evidence_id) not in invalidated_prices
             ):
                 evidence.append(_evidence_context(item))
-        book = _public_book(kernel, packet, as_of)
+        study_cutoff_mark = _study_mark_is_fresh(
+            events,
+            packet,
+            mandate,
+            as_of,
+            self._ledger.path,
+            kernel.state.session_key.local_date,
+        )
+        book = _public_book(kernel, packet, as_of, study_cutoff_mark=study_cutoff_mark)
+        if (
+            not study_cutoff_mark
+            and kernel.state.holdings
+            and isinstance(book, dict)
+            and _study_review_session(packet, mandate, as_of, self._ledger.path)
+            == kernel.state.session_key.local_date
+        ):
+            book["valuation_reason"] = (
+                "no eligible fresh closing mark is available at the study cutoff"
+            )
+        if study_issue and isinstance(book, dict):
+            book.update(
+                {
+                    "cash": None,
+                    "holdings": None,
+                    "cumulative_transaction_costs": None,
+                    "realized_gross_pnl": None,
+                    "realized_net_pnl": None,
+                    "marked": False,
+                    "holdings_market_value": None,
+                    "net_asset_value": None,
+                    "valuation": "unavailable",
+                    "valuation_reason": study_issue,
+                }
+            )
         if _pilot_book(mandate):
             affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
             coverage_missing = not _pilot_coverage_available(self._ledger, as_of)
@@ -1080,6 +1598,23 @@ class PortfolioManager:
             "reflections": reflections,
             "untrusted_text": True,
         }
+        if study_cutoff_mark:
+            assert isinstance(body["limitations"], list)
+            body["limitations"].append(
+                "Study mark is provisional: price origin and corporate action "
+                "coverage are not verified."
+            )
+        if study_book and _has_provisional_study_fill(events, as_of):
+            assert isinstance(body["limitations"], list)
+            body["limitations"].append(
+                "Provisional fills use unauthenticated caller-supplied data; "
+                "they are not matched-study results."
+            )
+        if refusal_issues:
+            assert isinstance(body["limitations"], list)
+            body["limitations"].append(
+                "A provisional risk refusal used invalidated or ambiguous evidence."
+            )
         if (
             include_exact_nav
             and not _pilot_book(mandate)
@@ -1137,6 +1672,22 @@ class PortfolioManager:
                 "the requested time is outside the book's current session, "
                 "so an earlier mark is not used"
             )
+        study_issue = (
+            _provisional_study_fill_issue(packet, events, as_of)
+            if INFORMATION_POST_CLOSE in mandate.acknowledgements
+            else None
+        )
+        if (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements
+            and not study_issue
+            and _invalidated_executions(packet, events, as_of)
+        ):
+            study_issue = "a provisional fill was later invalidated"
+        study_invalidated = study_issue is not None
+        if study_issue:
+            valuation = "unavailable"
+            market = unrealized = nav = None
+            valuation_reason = study_issue
         price_benchmark = _price_benchmark(
             packet, events, as_of, nav, kernel.state.session_key.local_date
         )
@@ -1168,7 +1719,7 @@ class PortfolioManager:
                     "valuation_samples": None,
                     "limitation": valuation_reason,
                 }
-                if nav is None and _pilot_book(mandate)
+                if nav is None and (_pilot_book(mandate) or study_invalidated)
                 else _observed_drawdown(events, packet, as_of)
             ),
             "price_return_benchmark": price_benchmark,
@@ -1183,6 +1734,25 @@ class PortfolioManager:
             "valuation": valuation,
             "valuation_reason": valuation_reason,
         }
+        if (
+            INFORMATION_POST_CLOSE in mandate.acknowledgements
+            and _has_provisional_study_fill(events, as_of)
+        ):
+            assert isinstance(body["limitations"], list)
+            body["limitations"].append(
+                "Provisional fills use unauthenticated caller-supplied data; "
+                "they are not matched-study results."
+            )
+        if study_invalidated:
+            body.update(
+                {
+                    "cash": None,
+                    "positions": None,
+                    "cumulative_simulation_transaction_costs": None,
+                    "realized_gross_pnl": None,
+                    "realized_net_pnl": None,
+                }
+            )
         return body
 
     @_serialize_pilot_book
@@ -1412,6 +1982,12 @@ def _fresh(
 def _require_mandate_alignment(
     packet: ResearchPacket, mandate: SimulationMandate
 ) -> None:
+    if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+        if (
+            _pilot_book(mandate)
+            or mandate.fill_price_source != "post_decision_execution"
+        ):
+            raise ValueError("pilot or immediate-fill books cannot use study review")
     known = {item.symbol for item in packet.instruments}
     extra = sorted(set(mandate.allowed_symbols) - known)
     if extra:
@@ -1553,7 +2129,11 @@ def _book_at(events: tuple[AuditEvent, ...], as_of: datetime) -> Json:
 
 
 def _public_book(
-    kernel: PortfolioAccountingKernel, packet: ResearchPacket, as_of: datetime
+    kernel: PortfolioAccountingKernel,
+    packet: ResearchPacket,
+    as_of: datetime,
+    *,
+    study_cutoff_mark: bool = False,
 ) -> Json:
     """Caller-facing book. Unmarked or stale marks are not reported as value."""
     raw = take_snapshot(kernel, packet)
@@ -1561,7 +2141,10 @@ def _public_book(
         message = "book snapshot is not an object"
         raise ManagerError(message)
     valuation, market, _unrealized, nav, reason = _valuation(kernel)
-    if session_for(packet, as_of) != kernel.state.session_key.local_date:
+    if (
+        not study_cutoff_mark
+        and session_for(packet, as_of) != kernel.state.session_key.local_date
+    ):
         valuation = "unavailable"
         market = None
         nav = None
@@ -1762,6 +2345,10 @@ def _close_observation(
         and item.price_role == "close"
         and item.price is not None
         and session_open <= item.observed_at <= session_close
+        and (
+            INFORMATION_POST_CLOSE not in mandate.acknowledgements
+            or item.observed_at == session_close
+        )
         and item.available_at <= as_of
         and (
             not _pilot_book(mandate) or _valid_pilot_close(item, symbol, opening_packet)
@@ -1844,13 +2431,31 @@ def _settlements(
     return found
 
 
-def _with_settlement(view: Json, settlement: dict[str, Json]) -> Json:
+def _with_settlement(
+    view: Json, settlement: dict[str, Json], *, require_qualifications: bool = False
+) -> Json:
     if not isinstance(view, dict):
         return view
     updated = dict(view)
     updated["fill"] = settlement.get("fill")
     status = settlement.get("status")
     updated["settlement_status"] = status if isinstance(status, str) else None
+    for key in ("reasons", "limitations"):
+        if key not in settlement or (require_qualifications and settlement[key] == []):
+            if require_qualifications:
+                updated[f"settlement_{key}"] = None
+                if updated.get("settlement_metadata_status") != "invalid":
+                    updated["settlement_metadata_status"] = "incomplete"
+            continue
+        value = settlement[key]
+        if isinstance(value, list) and all(
+            isinstance(item, str) and (not require_qualifications or bool(item.strip()))
+            for item in value
+        ):
+            updated[f"settlement_{key}"] = value
+        else:
+            updated[f"settlement_{key}"] = None
+            updated["settlement_metadata_status"] = "invalid"
     return updated
 
 
@@ -1863,7 +2468,7 @@ def _decision_context(payload: dict[str, Json]) -> Json:
         thesis = proposal.get("thesis")
         symbol = proposal.get("symbol")
         action = proposal.get("action")
-    return {
+    result: dict[str, Json] = {
         "action": action if isinstance(action, str) else None,
         "as_of": proposal.get("as_of") if isinstance(proposal, dict) else None,
         "fill": payload.get("fill"),
@@ -1876,6 +2481,9 @@ def _decision_context(payload: dict[str, Json]) -> Json:
         "thesis": thesis if isinstance(thesis, str) else None,
         "untrusted_text": True,
     }
+    if payload.get("information_completion_origin") == "synthetic_fixture":
+        result["information_completion_origin"] = "synthetic_fixture"
+    return result
 
 
 def _position_rows(
@@ -2211,7 +2819,7 @@ def _pending_executions(
                 symbol=symbol,
                 action=cast(Literal["buy", "sell"], action),
                 quantity=quantity,
-                as_of=datetime.fromisoformat(recorded),
+                as_of=max(datetime.fromisoformat(recorded), event.timestamp),
             )
         )
     return pending, used
