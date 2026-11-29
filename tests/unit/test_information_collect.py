@@ -54,6 +54,7 @@ def test_sec_primary_text_becomes_available_only_after_its_own_receipt(tmp_path)
 
     when = datetime(2026, 11, 29, 10, tzinfo=UTC)
     payload = {
+        "cik": "0000320193",
         "filings": {
             "recent": {
                 "form": ["8-K"],
@@ -62,7 +63,7 @@ def test_sec_primary_text_becomes_available_only_after_its_own_receipt(tmp_path)
                 "items": ["2.02"],
                 "primaryDocument": ["filing.htm"],
             }
-        }
+        },
     }
     raw = json.dumps(payload).encode()
     transport = httpx.MockTransport(
@@ -97,6 +98,7 @@ def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path, identical_b
 
     when = datetime(2026, 11, 29, 10, tzinfo=UTC)
     payload = {
+        "cik": "0000320193",
         "filings": {
             "recent": {
                 "form": ["8-K"],
@@ -105,7 +107,7 @@ def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path, identical_b
                 "items": ["2.02"],
                 "primaryDocument": ["filing.htm"],
             }
-        }
+        },
     }
     filing = (
         b"<html><body>Item 2.02 Issuer reports quarterly revenue of $10. "
@@ -175,7 +177,10 @@ def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path):
         "primaryDocument": [],
     }
     names = ["CIK0000320193-submissions-001.json", "CIK0000320193-submissions-002.json"]
-    root = {"filings": {"recent": empty, "files": [{"name": n} for n in names]}}
+    root = {
+        "cik": "0000320193",
+        "filings": {"recent": empty, "files": [{"name": n} for n in names]},
+    }
 
     def page(n):
         return {
@@ -220,6 +225,10 @@ def test_sec_history_resumes_pinned_pages_and_deduplicates(tmp_path):
             "ORDER BY page_index"
         ).fetchall()
     assert len(context["evidence"]) == 2
+    assert all(
+        row["parent_receipt_key_sha256"] == first["manifest_receipt_sha256"]
+        for row in context["evidence"]
+    )
     assert [row[0] for row in page_receipts] == names
     assert all(row[1] == now.isoformat() and len(row[2]) == 64 for row in page_receipts)
     assert calls == [
@@ -242,7 +251,10 @@ def test_sec_history_retries_only_failed_page_after_interruption(tmp_path):
         "primaryDocument": [],
     }
     pages = ["CIK0000320193-submissions-001.json", "CIK0000320193-submissions-002.json"]
-    root = {"filings": {"recent": empty, "files": [{"name": p} for p in pages]}}
+    root = {
+        "cik": "0000320193",
+        "filings": {"recent": empty, "files": [{"name": p} for p in pages]},
+    }
     calls = []
 
     def response(request):
@@ -274,7 +286,10 @@ def test_sec_history_retries_only_failed_page_after_interruption(tmp_path):
 def test_sec_history_rejects_untrusted_page_names_before_following_them(tmp_path):
     from drift.information.collect import collect_sec_history
 
-    root = {"filings": {"recent": {}, "files": [{"name": "../../elsewhere"}]}}
+    root = {
+        "cik": "0000320193",
+        "filings": {"recent": {}, "files": [{"name": "../../elsewhere"}]},
+    }
     calls = []
 
     def response(request):
@@ -291,6 +306,157 @@ def test_sec_history_rejects_untrusted_page_names_before_following_them(tmp_path
     assert len(calls) == 1
 
 
+def test_sec_history_rejects_another_issuers_manifest_without_recording(tmp_path):
+    from drift.information.collect import collect_sec_history
+
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    wrong = {
+        "cik": "0000789019",
+        "tickers": ["MSFT"],
+        "filings": {"recent": empty, "files": []},
+    }
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=wrong)
+            )
+        ) as client,
+    ):
+        with pytest.raises(ValueError, match="issuer"):
+            collect_sec_history(store, "AAPL", client=client)
+        assert store.db.execute("SELECT COUNT(*) FROM receipts").fetchone() == (0,)
+        assert store.db.execute("SELECT COUNT(*) FROM sec_history").fetchone() == (0,)
+
+
+def test_sec_archive_cannot_borrow_another_issuers_manifest(tmp_path):
+    import json
+    from dataclasses import replace
+
+    from drift.information.collect import collect_sec_history
+    from drift.information.workflow import sec_events
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    name = "CIK0000320193-submissions-001.json"
+    apple = {
+        "cik": "0000320193",
+        "tickers": ["AAPL"],
+        "filings": {"recent": empty, "files": [{"name": name}]},
+    }
+    microsoft = {
+        "cik": "0000789019",
+        "tickers": ["MSFT"],
+        "filings": {"recent": empty, "files": []},
+    }
+    page = {
+        "form": ["8-K"],
+        "accessionNumber": ["0000320193-26-000001"],
+        "acceptanceDateTime": ["2026-11-27T12:00:00Z"],
+        "items": ["2.02"],
+        "primaryDocument": ["filing.htm"],
+    }
+
+    def response(request):
+        if request.url.path.endswith("CIK0000320193.json"):
+            return httpx.Response(200, json=apple)
+        if request.url.path.endswith("CIK0000789019.json"):
+            return httpx.Response(200, json=microsoft)
+        return httpx.Response(200, json=page)
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        other = collect_sec_history(store, "MSFT", client=client, clock=lambda: now)
+        (event,) = sec_events(
+            "AAPL",
+            "0000320193",
+            {"cik": "0000320193", "filings": {"recent": page}},
+            now,
+        )
+        forged = replace(
+            event, parent_receipt_key_sha256=other["manifest_receipt_sha256"]
+        )
+        with pytest.raises(ValueError, match="source.*deriv"):
+            store.record("sec", json.dumps(page).encode(), now, (forged,))
+
+
+def test_archived_sec_filing_and_exhibit_remain_bound_to_issuer_manifest(tmp_path):
+    from datetime import timedelta
+
+    from drift.information.collect import (
+        collect_sec_exhibit,
+        collect_sec_history,
+        collect_sec_text,
+    )
+
+    now = datetime(2026, 11, 29, 10, tzinfo=UTC)
+    empty = {
+        "form": [],
+        "accessionNumber": [],
+        "acceptanceDateTime": [],
+        "items": [],
+        "primaryDocument": [],
+    }
+    page_name = "CIK0000320193-submissions-001.json"
+    root = {
+        "cik": "0000320193",
+        "tickers": ["AAPL"],
+        "filings": {"recent": empty, "files": [{"name": page_name}]},
+    }
+    page = {
+        "form": ["8-K"],
+        "accessionNumber": ["0000320193-26-000001"],
+        "acceptanceDateTime": ["2026-11-27T12:00:00Z"],
+        "items": ["2.02"],
+        "primaryDocument": ["filing.htm"],
+    }
+    filing = (
+        b"<html>Item 2.02 See Exhibit 99.1. <table><tr><td>99.1</td>"
+        b'<td><a href="ex99.htm">Press release</a></td></tr></table></html>'
+    )
+
+    def response(request):
+        if request.url.path.endswith("CIK0000320193.json"):
+            return httpx.Response(200, json=root)
+        if request.url.path.endswith(page_name):
+            return httpx.Response(200, json=page)
+        if request.url.path.endswith("filing.htm"):
+            return httpx.Response(200, content=filing)
+        return httpx.Response(200, content=b"<html>Issuer revenue $10.</html>")
+
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(transport=httpx.MockTransport(response)) as client,
+    ):
+        result = collect_sec_history(store, "AAPL", client=client, clock=lambda: now)
+        event_id = "sec:AAPL:0000320193-26-000001"
+        metadata = review(store, now, "reassessment", event_id=event_id)["evidence"][0]
+        assert (
+            metadata["parent_receipt_key_sha256"] == result["manifest_receipt_sha256"]
+        )
+        first = now + timedelta(minutes=1)
+        second = now + timedelta(minutes=2)
+        collect_sec_text(store, event_id, client=client, clock=lambda: first)
+        collect_sec_exhibit(store, event_id, client=client, clock=lambda: second)
+        item = review(store, second, "reassessment", event_id=event_id)["evidence"][0]
+        assert "Issuer revenue $10" in item["summary"]
+
+
 def test_sec_history_refuses_cursor_without_page_receipt(tmp_path):
     from drift.information.collect import collect_sec_history
 
@@ -303,7 +469,10 @@ def test_sec_history_refuses_cursor_without_page_receipt(tmp_path):
         "primaryDocument": [],
     }
     names = ["CIK0000320193-submissions-001.json", "CIK0000320193-submissions-002.json"]
-    root = {"filings": {"recent": empty, "files": [{"name": n} for n in names]}}
+    root = {
+        "cik": "0000320193",
+        "filings": {"recent": empty, "files": [{"name": n} for n in names]},
+    }
 
     def response(request):
         return httpx.Response(
@@ -337,7 +506,10 @@ def test_new_history_generation_cannot_reuse_previous_generation_receipts(tmp_pa
         "primaryDocument": [],
     }
     page = "CIK0000320193-submissions-001.json"
-    root = {"filings": {"recent": empty, "files": [{"name": page}]}}
+    root = {
+        "cik": "0000320193",
+        "filings": {"recent": empty, "files": [{"name": page}]},
+    }
 
     def response(request):
         return httpx.Response(
@@ -369,7 +541,10 @@ def test_losing_concurrent_sec_page_does_not_publish_its_events(tmp_path):
         "primaryDocument": [],
     }
     pages = ["CIK0000320193-submissions-001.json", "CIK0000320193-submissions-002.json"]
-    root = {"filings": {"recent": empty, "files": [{"name": p} for p in pages]}}
+    root = {
+        "cik": "0000320193",
+        "filings": {"recent": empty, "files": [{"name": p} for p in pages]},
+    }
 
     def page(n):
         return {
@@ -429,7 +604,7 @@ def test_identical_sec_manifest_restart_records_new_generation_receipt(tmp_path)
         "items": [],
         "primaryDocument": [],
     }
-    root = {"filings": {"recent": empty, "files": []}}
+    root = {"cik": "0000320193", "filings": {"recent": empty, "files": []}}
     with (
         Store(tmp_path / "research.sqlite") as store,
         httpx.Client(
@@ -457,6 +632,7 @@ def test_losing_concurrent_sec_manifest_does_not_publish_events(tmp_path):
 
     def root(n):
         return {
+            "cik": "0000320193",
             "filings": {
                 "recent": {
                     "form": ["8-K"],
@@ -466,7 +642,7 @@ def test_losing_concurrent_sec_manifest_does_not_publish_events(tmp_path):
                     "primaryDocument": [f"filing{n}.htm"],
                 },
                 "files": [],
-            }
+            },
         }
 
     db = tmp_path / "research.sqlite"

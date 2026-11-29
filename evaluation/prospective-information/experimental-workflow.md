@@ -31,14 +31,19 @@ SEC filing and exhibit excerpts must also reproduce their linked parent chain.
 Older cache records without the needed parent linkage fail closed. Keep them as
 historical evidence and re-collect into a separate cache rather than inventing
 a past receipt or rewriting the original record.
+Caches created before observation history was made complete also fail closed:
+their omitted repeated observations cannot be reconstructed safely.
 
 The SEC collector reads current submissions for one configured company and
 detects 8-K Item 2.02 metadata. The separate history command pins a received
 submissions manifest and resumes its bounded older-page list after failures.
 Its `complete` flag applies only to that manifest's pages; `--restart` may
 capture a new manifest only after the previous one completes. Each page keeps
-its own receipt. The SEC user agent requires a real operational contact before
-unattended requests.
+its own receipt. The manifest's CIK and any stated ticker must match the
+configured issuer; archive pages are linked to that manifest and expected page
+name. Archive page bodies may not independently identify the issuer, and hashes
+are not provider authentication. The SEC user agent requires a real operational
+contact before unattended requests.
 The separate filing and exhibit commands require an already received event and
 an unambiguous Exhibit 99.1 press-release link in the primary filing. They
 record separate receipts and use bounded excerpts, which may omit important
@@ -48,8 +53,11 @@ bounded set of current entries, not complete archives. BLS feed timestamps are
 not verified release times. Revisions to BLS data require retained vintage
 records; downloaded current bytes cannot authenticate prior vintages. Duplicate
 content is retained once; changed normalized event content gets a new version.
-Each observed transition is retained, including a return to an earlier
-normalized revision. Changes can also reflect parser changes, not solely provider revisions. `changes`
+Distinct receipt observations are retained, including repeats and returns to an
+earlier normalized revision; identical receipt records are deduplicated.
+Conflicting revisions with identical receipt times fail
+closed rather than assuming their order. `changes` reports effective visible
+transitions, which can reflect parser changes as well as provider revisions. `changes`
 reports versions whose availability is in `(since, as_of]`; it does not create
 or schedule a reassessment. The context adapter keeps at most three recent
 items per source and symbol and reports the omitted count.

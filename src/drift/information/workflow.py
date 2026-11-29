@@ -141,6 +141,25 @@ def sec_events(
         raise ValueError("invalid SEC identity")
     if not isinstance(payload, dict):
         raise ValueError("invalid SEC response")
+    from drift.research.universe import universe_by_symbol
+
+    issuer = payload.get("cik")
+    if (
+        symbol not in universe_by_symbol()
+        or universe_by_symbol()[symbol].cik != cik
+        or isinstance(issuer, bool)
+        or not isinstance(issuer, (str, int))
+        or not str(issuer).isdigit()
+        or str(issuer).zfill(10) != cik
+    ):
+        raise ValueError("SEC submissions issuer does not match requested identity")
+    tickers = payload.get("tickers")
+    if tickers is not None and (
+        not isinstance(tickers, list)
+        or not all(isinstance(ticker, str) for ticker in tickers)
+        or symbol not in tickers
+    ):
+        raise ValueError("SEC submissions issuer ticker does not match")
     filings = payload.get("filings")
     recent = filings.get("recent") if isinstance(filings, dict) else None
     if not isinstance(recent, dict):
@@ -215,13 +234,28 @@ class Store:
                 path.resolve().as_uri() + "?mode=ro", uri=True
             ) as existing:
                 application_id = existing.execute("PRAGMA application_id").fetchone()[0]
-            if application_id != 0x44524946:
-                raise ValueError("not an experimental information database")
+                if application_id != 0x44524946:
+                    raise ValueError("not an experimental information database")
+                schema_version = existing.execute("PRAGMA user_version").fetchone()[0]
+                has_versions = existing.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'versions'"
+                ).fetchone()
+                version_count = (
+                    existing.execute("SELECT COUNT(*) FROM versions").fetchone()[0]
+                    if has_versions
+                    else 0
+                )
+            if schema_version not in {0, 2}:
+                raise ValueError("unsupported information cache version")
+            if schema_version == 0 and version_count:
+                raise ValueError("legacy cache has incomplete observation history")
         else:
             path.touch(exist_ok=False)
         self.db = sqlite3.connect(path)
         self.db.executescript("""
             PRAGMA application_id = 1146243398;
+            PRAGMA user_version = 2;
             CREATE TABLE IF NOT EXISTS receipts (
                 hash TEXT PRIMARY KEY, source TEXT NOT NULL,
                 received_at TEXT NOT NULL, body BLOB NOT NULL
@@ -339,19 +373,24 @@ class Store:
                 datetime.fromisoformat(prior[1])
             ):
                 raise ValueError("event receipt precedes a later recorded observation")
-            if prior is None or prior[0] != revision:
-                self.db.execute(
-                    "INSERT OR IGNORE INTO version_observations "
-                    "(event_id, revision, received_at, available_at, receipt_hash) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (
-                        event.event_id,
-                        revision,
-                        received.isoformat(),
-                        _aware(event.available_at).isoformat(),
-                        digest,
-                    ),
-                )
+            if (
+                prior is not None
+                and received == _aware(datetime.fromisoformat(prior[1]))
+                and prior[0] != revision
+            ):
+                raise ValueError("different revisions have identical receipt times")
+            self.db.execute(
+                "INSERT OR IGNORE INTO version_observations "
+                "(event_id, revision, received_at, available_at, receipt_hash) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    event.event_id,
+                    revision,
+                    received.isoformat(),
+                    _aware(event.available_at).isoformat(),
+                    digest,
+                ),
+            )
 
 
 def review(
@@ -490,8 +529,28 @@ def changes(store: Store, since: datetime, as_of: datetime) -> list[str]:
     if since > as_of:
         raise ValueError("change window is inverted")
     rows = store.db.execute(
-        "SELECT DISTINCT event_id FROM version_observations WHERE available_at > ? "
-        "AND available_at <= ? ORDER BY event_id",
+        "SELECT DISTINCT event_id, available_at FROM version_observations "
+        "WHERE available_at > ? AND available_at <= ? ORDER BY available_at, event_id",
         (since.isoformat(), as_of.isoformat()),
     ).fetchall()
-    return [row[0] for row in rows]
+    changed: set[str] = set()
+    for identity, available in rows:
+        previous = store.db.execute(
+            "SELECT revision FROM version_observations WHERE event_id = ? "
+            "AND available_at < ? ORDER BY received_at DESC, sequence DESC LIMIT 1",
+            (identity, available),
+        ).fetchone()
+        current = store.db.execute(
+            "SELECT revision FROM version_observations WHERE event_id = ? "
+            "AND available_at <= ? ORDER BY received_at DESC, sequence DESC LIMIT 1",
+            (identity, available),
+        ).fetchone()
+        if current is not None and current != previous:
+            review(
+                store,
+                datetime.fromisoformat(available),
+                "reassessment",
+                event_id=identity,
+            )
+            changed.add(identity)
+    return sorted(changed)

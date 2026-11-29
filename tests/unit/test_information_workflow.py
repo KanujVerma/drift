@@ -25,6 +25,102 @@ def _fed_fixture(entries):
     return f"<rss><channel>{items}</channel></rss>".encode()
 
 
+def test_late_duplicate_observation_prevents_out_of_order_revision(tmp_path):
+    original = _fed_fixture([("one", "Original", NOW - timedelta(days=1))])
+    revised = original.replace(b"Original", b"Changed")
+    with Store(tmp_path / "research.sqlite") as store:
+        for stamp, body in ((NOW, original), (NOW + timedelta(minutes=20), original)):
+            store.record("fed", body, stamp, feed_events("fed", body, stamp))
+        late = NOW + timedelta(minutes=15)
+        with pytest.raises(ValueError, match="precedes"):
+            store.record("fed", revised, late, feed_events("fed", revised, late))
+        assert (
+            review(store, NOW + timedelta(minutes=20), "daily")["evidence"][0][
+                "summary"
+            ]
+            == "Original"
+        )
+
+
+def test_different_revisions_at_identical_receipt_time_are_rejected(tmp_path):
+    original = _fed_fixture([("one", "Original", NOW - timedelta(days=1))])
+    revised = original.replace(b"Original", b"Changed")
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", original, NOW, feed_events("fed", original, NOW))
+        with pytest.raises(ValueError, match="identical.*receipt"):
+            store.record("fed", revised, NOW, feed_events("fed", revised, NOW))
+        assert review(store, NOW, "daily")["evidence"][0]["summary"] == "Original"
+
+
+def test_older_observation_becoming_available_late_does_not_trigger_stale_change(
+    tmp_path,
+):
+    from drift.information.workflow import changes
+
+    later_release = _fed_fixture([("one", "Older", NOW + timedelta(minutes=5))])
+    newer = _fed_fixture([("one", "Newer", NOW)])
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", later_release, NOW, feed_events("fed", later_release, NOW))
+        later = NOW + timedelta(minutes=1)
+        store.record("fed", newer, later, feed_events("fed", newer, later))
+        assert review(store, later, "daily")["evidence"][0]["summary"] == "Newer"
+        assert changes(store, later, NOW + timedelta(minutes=5)) == []
+
+
+def test_sec_submissions_reject_issuer_mismatch():
+    payload = {
+        "cik": "0000789019",
+        "tickers": ["MSFT"],
+        "filings": {
+            "recent": {
+                "form": ["8-K"],
+                "accessionNumber": ["0000789019-26-000001"],
+                "acceptanceDateTime": ["2026-11-27T12:00:00Z"],
+                "items": ["2.02"],
+                "primaryDocument": ["release.htm"],
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="issuer"):
+        sec_events("AAPL", "0000320193", payload, NOW)
+
+
+def test_sec_archived_rows_cannot_be_used_without_manifest_binding(tmp_path):
+    import json
+    from dataclasses import replace
+
+    page = {
+        "form": ["8-K"],
+        "accessionNumber": ["0000789019-26-000001"],
+        "acceptanceDateTime": ["2026-11-27T12:00:00Z"],
+        "items": ["2.02"],
+        "primaryDocument": ["release.htm"],
+    }
+    wrapped = {"cik": "0000320193", "filings": {"recent": page}}
+    events = tuple(
+        replace(event, parent_receipt_key_sha256="0" * 64)
+        for event in sec_events("AAPL", "0000320193", wrapped, NOW)
+    )
+    with Store(tmp_path / "research.sqlite") as store:
+        with pytest.raises(ValueError, match="source.*deriv"):
+            store.record("sec", json.dumps(page).encode(), NOW, events)
+
+
+def test_legacy_cache_with_unrecorded_duplicate_history_fails_closed(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "research.sqlite"
+    body = _fed_fixture([("one", "Original", NOW - timedelta(days=1))])
+    with Store(path) as store:
+        store.record("fed", body, NOW, feed_events("fed", body, NOW))
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA user_version = 0")
+    with pytest.raises(ValueError, match="legacy.*observation"):
+        Store(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM versions").fetchone() == (1,)
+
+
 def test_fed_and_bls_receipt_and_revision_are_visible_only_after_receipt(tmp_path):
     from drift.information.workflow import changes
 
@@ -123,6 +219,7 @@ def test_sec_earnings_detection_uses_item_and_preserves_acceptance_and_receipt(
     import json
 
     payload = {
+        "cik": "0000320193",
         "filings": {
             "recent": {
                 "form": ["8-K", "8-K"],
@@ -131,7 +228,7 @@ def test_sec_earnings_detection_uses_item_and_preserves_acceptance_and_receipt(
                 "items": ["2.02,9.01", "5.02"],
                 "primaryDocument": ["release.htm", "other.htm"],
             }
-        }
+        },
     }
     events = sec_events("AAPL", "0000320193", payload, NOW)
     assert len(events) == 1
@@ -150,6 +247,7 @@ def test_sec_metadata_cannot_claim_a_fact_absent_from_its_receipt(tmp_path):
     from dataclasses import replace
 
     payload = {
+        "cik": "0000320193",
         "filings": {
             "recent": {
                 "form": ["8-K"],
@@ -158,7 +256,7 @@ def test_sec_metadata_cannot_claim_a_fact_absent_from_its_receipt(tmp_path):
                 "items": ["2.02"],
                 "primaryDocument": ["release.htm"],
             }
-        }
+        },
     }
     (event,) = sec_events("AAPL", "0000320193", payload, NOW)
     with Store(tmp_path / "research.sqlite") as store:

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -47,7 +47,9 @@ def _parent(store: Store, event: Event) -> tuple[Event, bytes]:
         raw["received_at"], raw["available_at"] = row[1], row[2]
         parent = _event(raw)
         if event.limitations.startswith("Primary filing excerpt only"):
-            if parent.parent_receipt_key_sha256 is not None:
+            if not parent.limitations.startswith(
+                "SEC acceptance is not confirmed publication time; metadata only"
+            ):
                 continue
         elif event.limitations.startswith("Issuer earnings and filing excerpts"):
             if not parent.limitations.startswith("Primary filing excerpt only"):
@@ -72,6 +74,10 @@ def sec_metadata_ancestor(store: Store, row: dict[str, object]) -> dict[str, obj
     """Walk a verified filing/exhibit chain back to its metadata receipt."""
     current = _event({field.name: row[field.name] for field in fields(Event)})
     for _ in range(3):
+        if current.limitations.startswith(
+            "SEC acceptance is not confirmed publication time; metadata only"
+        ):
+            return row
         receipt = current.parent_receipt_key_sha256
         if receipt is None:
             if current.source != "sec" or current.classification != "announcement":
@@ -87,6 +93,56 @@ def sec_metadata_ancestor(store: Store, row: dict[str, object]) -> dict[str, obj
         row["receipt_key_sha256"] = receipt
         current = parent
     raise ValueError("SEC metadata ancestry too deep")
+
+
+def _verify_sec_archive(
+    store: Store, body: bytes, event: Event, symbol: str, cik: str
+) -> None:
+    """Require the page receipt to link to a matching issuer manifest."""
+    from drift.information.collect import _sec_file_names
+
+    parent = event.parent_receipt_key_sha256
+    if not parent:
+        raise ValueError("SEC archive lacks its issuer manifest receipt")
+    page_hash = hashlib.sha256(b"sec\0" + body).hexdigest()
+    rows = store.db.execute(
+        "SELECT p.page_index, p.page_name, p.received_at, m.received_at, "
+        "r.source, r.received_at, r.body FROM sec_history_pages p "
+        "JOIN sec_history_manifests m ON m.generation = p.generation "
+        "AND m.symbol = p.symbol AND m.manifest_receipt = p.manifest_receipt "
+        "JOIN receipts r ON r.hash = m.manifest_receipt "
+        "WHERE p.symbol = ? AND p.manifest_receipt = ? AND p.receipt_hash = ? "
+        "AND p.received_at = ?",
+        (symbol, parent, page_hash, _aware(event.received_at).isoformat()),
+    ).fetchall()
+    for (
+        index,
+        name,
+        page_time,
+        manifest_time,
+        source,
+        first_time,
+        manifest_body,
+    ) in rows:
+        if (
+            source != "sec"
+            or hashlib.sha256(b"sec\0" + manifest_body).hexdigest() != parent
+        ):
+            continue
+        manifest = json.loads(manifest_body)
+        sec_events(symbol, cik, manifest, _aware(datetime.fromisoformat(manifest_time)))
+        names = _sec_file_names(manifest, cik)
+        if (
+            isinstance(index, int)
+            and 0 <= index < len(names)
+            and names[index] == name
+            and _aware(datetime.fromisoformat(page_time))
+            >= _aware(datetime.fromisoformat(manifest_time))
+            and _aware(datetime.fromisoformat(manifest_time))
+            >= _aware(datetime.fromisoformat(first_time))
+        ):
+            return
+    raise ValueError("SEC archive does not match an issuer manifest receipt")
 
 
 def verify_source_event(
@@ -113,15 +169,27 @@ def verify_source_event(
                 payload = None
             if isinstance(payload, dict):
                 if "filings" not in payload:
-                    payload = {"filings": {"recent": payload}}
-                candidates = sec_events(symbol, cik, payload, received)
+                    _verify_sec_archive(store, body, event, symbol, cik)
+                    payload = {"cik": cik, "filings": {"recent": payload}}
+                    candidates = tuple(
+                        replace(
+                            candidate,
+                            parent_receipt_key_sha256=event.parent_receipt_key_sha256,
+                        )
+                        for candidate in sec_events(symbol, cik, payload, received)
+                    )
+                else:
+                    candidates = sec_events(symbol, cik, payload, received)
             else:
                 parent, parent_body = _parent(store, event)
                 verify_source_event(store, parent_body, parent, depth=depth + 1)
                 if event.source_at != parent.source_at or event.symbol != symbol:
                     raise ValueError("SEC child source identity differs")
                 if event.limitations.startswith("Primary filing excerpt only"):
-                    if parent.parent_receipt_key_sha256 is not None:
+                    if not parent.limitations.startswith(
+                        "SEC acceptance is not confirmed publication time; "
+                        "metadata only"
+                    ):
                         raise ValueError("SEC primary parent is not filing metadata")
                     excerpt = filing_excerpt(body.decode("utf-8", errors="replace"))
                     if not excerpt.casefold().startswith("item 2.02"):

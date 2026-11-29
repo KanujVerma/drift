@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
@@ -192,7 +193,12 @@ def collect_sec_history(
         body = _fetch_bytes(client, url)
         received = clock()
         raw_page = json.loads(body)
-        events = sec_events(symbol, cik, {"filings": {"recent": raw_page}}, received)
+        events = tuple(
+            replace(event, parent_receipt_key_sha256=digest)
+            for event in sec_events(
+                symbol, cik, {"cik": cik, "filings": {"recent": raw_page}}, received
+            )
+        )
         with store.db:
             cursor = store.db.execute(
                 "UPDATE sec_history SET next_index = ? "
@@ -202,7 +208,6 @@ def collect_sec_history(
             )
             if cursor.rowcount != 1:
                 raise ValueError("SEC history state changed")
-            store._record("sec", body, received, events)
             page_receipt = hashlib.sha256(b"sec\0" + body).hexdigest()
             store.db.execute(
                 "INSERT INTO sec_history_pages "
@@ -219,6 +224,7 @@ def collect_sec_history(
                     received.astimezone(UTC).isoformat(),
                 ),
             )
+            store._record("sec", body, received, events)
         index += 1
         fetched += 1
     return {
