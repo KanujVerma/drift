@@ -1,0 +1,235 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from drift.information.workflow import (
+    Store,
+    feed_events,
+    review,
+    sec_events,
+)
+
+NOW = datetime(2026, 11, 29, 10, tzinfo=UTC)
+
+
+def test_fed_and_bls_receipt_and_revision_are_visible_only_after_receipt(tmp_path):
+    fed = b"""<rss>
+<channel>
+<item>
+<guid>fed-1</guid>
+<title>FOMC statement</title>
+<link>
+https://www.federalreserve.gov/newsevents/pressreleases/monetary20261118a.htm
+</link>
+<pubDate>Wed, 18 Nov 2026 19:00:00 GMT</pubDate>
+</item>
+</channel>
+</rss>"""
+    bls = b"""<rss>
+<channel>
+<item>
+<guid>bls-1</guid>
+<title>Consumer Price Index</title>
+<link>https://www.bls.gov/news.release/cpi.htm</link>
+<pubDate>Tue, 10 Nov 2026 13:30:00 GMT</pubDate>
+</item>
+</channel>
+</rss>"""
+    with Store(tmp_path / "research.sqlite") as store:
+        for source, body in (("fed", fed), ("bls", bls)):
+            store.record(source, body, NOW, feed_events(source, body, NOW))
+        assert not review(store, NOW - timedelta(seconds=1), "daily")["evidence"]
+        context = review(store, NOW, "daily")
+        assert {row["source"] for row in context["evidence"]} == {"fed", "bls"}
+        assert all(
+            row["classification"] == "announcement" for row in context["evidence"]
+        )
+        assert all(
+            row["available_at"] == NOW.isoformat() for row in context["evidence"]
+        )
+        store.record(
+            "fed",
+            fed,
+            NOW + timedelta(minutes=1),
+            feed_events("fed", fed, NOW + timedelta(minutes=1)),
+        )
+        assert len(review(store, NOW + timedelta(minutes=1), "daily")["evidence"]) == 2
+        revised = fed.replace(b"FOMC statement", b"Revised FOMC statement")
+        later = NOW + timedelta(minutes=2)
+        store.record("fed", revised, later, feed_events("fed", revised, later))
+        assert (
+            next(
+                row
+                for row in review(store, NOW, "daily")["evidence"]
+                if row["source"] == "fed"
+            )["summary"]
+            == "FOMC statement"
+        )
+        assert (
+            next(
+                row
+                for row in review(store, later, "daily")["evidence"]
+                if row["source"] == "fed"
+            )["summary"]
+            == "Revised FOMC statement"
+        )
+        targeted = review(store, later, "reassessment", event_id="fed:fed-1")
+        assert [row["event_id"] for row in targeted["evidence"]] == ["fed:fed-1"]
+
+
+def test_sec_earnings_detection_uses_item_and_preserves_acceptance_and_receipt(
+    tmp_path,
+):
+    payload = {
+        "filings": {
+            "recent": {
+                "form": ["8-K", "8-K"],
+                "accessionNumber": ["0000320193-26-000001", "0000320193-26-000002"],
+                "acceptanceDateTime": ["2026-11-27T12:00:00Z", "2026-11-27T13:00:00Z"],
+                "items": ["2.02,9.01", "5.02"],
+                "primaryDocument": ["release.htm", "other.htm"],
+            }
+        }
+    }
+    events = sec_events("AAPL", "0000320193", payload, NOW)
+    assert len(events) == 1
+    assert events[0].source_at == datetime(2026, 11, 27, 12, tzinfo=UTC)
+    assert events[0].available_at == NOW
+    assert "acceptance" in events[0].limitations
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("sec", b"fixture", NOW, events)
+        context = review(store, NOW, "reassessment", event_id=events[0].event_id)
+        assert context["evidence"][0]["symbol"] == "AAPL"
+        assert context["evidence"][0]["classification"] == "announcement"
+
+
+def test_untrusted_feed_links_and_undated_items_fail_closed():
+    bad = b"<rss><channel><item><guid>x</guid><title>Test</title><link>https://evil.example/a</link></item></channel></rss>"
+    assert feed_events("fed", bad, NOW) == ()
+    with pytest.raises(ValueError):
+        feed_events("other", bad, NOW)
+
+
+def test_store_refuses_an_existing_unrelated_database(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "research.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE owned_by_user (value TEXT)")
+        db.execute("INSERT INTO owned_by_user VALUES ('preserve')")
+    with pytest.raises(ValueError, match="experimental"):
+        Store(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT value FROM owned_by_user").fetchone() == ("preserve",)
+        assert (
+            db.execute(
+                "SELECT name FROM sqlite_master WHERE name='receipts'"
+            ).fetchone()
+            is None
+        )
+
+
+def test_bls_atom_uses_published_and_revision_times():
+    body = b"""<feed xmlns="http://www.w3.org/2005/Atom">
+<entry>
+<id>cpi-1</id>
+<title>CPI rises</title>
+<link href="https://www.bls.gov/news.release/archives/cpi_11102026.htm"/>
+<published>2026-11-10T07:55:47-05:00</published>
+<updated>2026-11-29T10:30:00Z</updated>
+</entry>
+</feed>"""
+    (event,) = feed_events("bls", body, NOW)
+    assert event.source_at == datetime(2026, 11, 10, 12, 55, 47, tzinfo=UTC)
+    assert event.available_at == datetime(2026, 11, 29, 10, 30, tzinfo=UTC)
+    assert "not verified" in event.limitations
+
+
+def test_daily_context_limits_old_events_and_reassessment_selects_one(tmp_path):
+    from drift.information.workflow import Event, decision_context
+
+    with Store(tmp_path / "research.sqlite") as store:
+        events = tuple(
+            Event(
+                event_id=f"fed:{i}",
+                source="fed",
+                symbol=None,
+                source_at=NOW - timedelta(days=i),
+                received_at=NOW,
+                available_at=NOW,
+                url=f"https://www.federalreserve.gov/{i}",
+                summary=f"announcement {i}",
+                classification="announcement",
+                limitations="fixture",
+            )
+            for i in range(5)
+        )
+        store.record("fed", b"fixture", NOW, events)
+        context = decision_context(store, {"book": {"cash": "10000"}}, NOW, "daily")
+        assert context["book"]["cash"] == "10000"
+        assert len(context["research_information"]["evidence"]) == 3
+        assert context["research_information"]["omitted_count"] == 2
+        assert [
+            row["event_id"] for row in context["research_information"]["evidence"]
+        ] == ["fed:0", "fed:1", "fed:2"]
+        targeted = decision_context(store, {}, NOW, "reassessment", event_id="fed:4")
+        assert targeted["research_information"]["evidence"][0]["event_id"] == "fed:4"
+
+
+def test_new_event_detection_respects_both_receipt_and_source_clock(tmp_path):
+    from drift.information.workflow import Event, changes
+
+    future = NOW + timedelta(minutes=5)
+    event = Event(
+        event_id="fed:future",
+        source="fed",
+        symbol=None,
+        source_at=future,
+        received_at=NOW,
+        available_at=future,
+        url="https://www.federalreserve.gov/example",
+        summary="future",
+        classification="announcement",
+        limitations="fixture",
+    )
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", b"future", NOW, (event,))
+        assert changes(store, NOW - timedelta(seconds=1), NOW) == []
+        assert changes(store, NOW, future) == ["fed:future"]
+
+
+def test_store_rejects_event_available_before_receipt(tmp_path):
+    from drift.information.workflow import Event
+
+    event = Event(
+        event_id="fed:1",
+        source="fed",
+        symbol=None,
+        source_at=NOW - timedelta(days=1),
+        received_at=NOW,
+        available_at=NOW - timedelta(hours=1),
+        url="https://www.federalreserve.gov/example",
+        summary="example",
+        classification="announcement",
+        limitations="fixture",
+    )
+    with Store(tmp_path / "research.sqlite") as store:
+        with pytest.raises(ValueError, match="availability"):
+            store.record("fed", b"fixture", NOW, (event,))
+        assert not review(store, NOW, "daily")["evidence"]
+
+
+def test_bls_atom_carries_bounded_attributed_release_content():
+    body = b"""<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>cpi-2</id>
+<title>CPI release</title><link href="https://www.bls.gov/news.release/cpi.htm"/>
+<published>2026-11-10T12:00:00Z</published><updated>2026-11-10T12:00:00Z</updated>
+<content>Prices rose 0.4 percent.</content></entry></feed>"""
+    (event,) = feed_events("bls", body, NOW)
+    assert event.summary == "CPI release. Prices rose 0.4 percent."
+    assert event.classification == "announcement"
+
+
+def test_feed_rejects_dtd_in_untrusted_xml():
+    body = b'<!DOCTYPE rss [<!ENTITY x "expanded">]><rss><channel/></rss>'
+    with pytest.raises(ValueError, match="DTD"):
+        feed_events("fed", body, NOW)

@@ -14,8 +14,8 @@ Measure the incremental value of information, not a difference in models:
 compare two independently accounted $10,000 simulated books using the same
 authenticated GPT-6.2 Sol extra-high subscription and decision instructions.
 One receives the permitted, timestamped research packet; the other receives the
-same prices, positions and decision history, but no news, filings, macro or
-commentary. Each sees only its own ledger and decisions. A deterministic
+same price data and types of portfolio and decision history, but no news,
+filings, macro or commentary. Each sees only its own ledger and decisions. A deterministic
 price-only momentum book, capped passive SPY and cash are separate controls.
 Use the existing 13-name authorized pilot cohort and existing simulation mandate;
 no research-universe change grants trading permission. Preserve the existing
@@ -32,10 +32,12 @@ retention and actual model use are prerequisites, not assumed entitlements.
 ## Timing and data
 
 Run for 250 consecutive scheduled exchange sessions from a start fixed before
-any study decisions. Never drop sessions based on returns or outcomes. Make
-scheduled decisions at the same predeclared times in both Sol books; an
-information-triggered reassessment occurs in both books at the same time and
-uses each book's own state, with the price-only arm blinded to the event content.
+any study decisions. Never drop sessions based on returns or outcomes. The
+proposed common review cutoff is 22:00 UTC on each session; both books have at
+most one model request at that cutoff. Newly eligible events can focus that
+day's review but do not create an extra request. The price-only arm is blinded
+to event content and is told only that this is its scheduled review. No model
+request is sent until the shared request budget and billing checks are verified.
 Record all prompts, refusal and no-action decisions and the reason for each
 trigger. Apply the same call cap, validation, execution window, whole-share
 rules, risk constraints and independently maintained cash and holdings. A
@@ -54,9 +56,15 @@ corporate-action and identity uncertainty, and source availability as gaps.
 
 Use the existing monthly momentum rule in
 [the exploratory control protocol](../momentum-control/protocol.md), with the
-same cohort, caps, cash floor, whole-share rule, initial cash, timestamps and
-execution assumptions as the Sol books. Resolve its open implementation and
-point-in-time adjustment questions before start. Use the same source and clock
+same cohort, cash floor, whole-share rule, initial cash, timestamps and
+execution assumptions as the Sol books. All arms use the existing pilot's
+cost-basis-denominator rule: a buy's projected position cost including its fee
+must not exceed 25% of cash plus existing cost basis before the buy, and cash
+after the buy must be at least $2,000. This differs from the exploratory
+momentum simulator's market-value cap and must be implemented and tested in the
+control before start; the old control outputs remain unchanged. Apply the same
+rule to all arms, and report market-value exposure separately. Resolve remaining
+implementation and point-in-time adjustment questions before start. Use the same source and clock
 for every book's marks and execution; if a required price or corporate action
 is unresolved, preserve the gap and mark the affected comparison indeterminate.
 Record decision cutoff, observed market time, receipt and hypothetical fill
@@ -80,11 +88,18 @@ outcomes for independently defined market declines and recoveries are
 descriptive unless those periods and rules were fixed before observation.
 
 Record each decision's timestamp, evidence IDs and available information,
-position, thesis, uncertainty, action and no-action alternatives. Before
-outcomes are examined, define independent blinded scoring of evidence validity,
-claim attribution, decision consistency and risk compliance; retain scores and
-disagreements. These are decision-quality measures, not realized returns. The
-necessary annotation rubric and independent rater process remain prerequisites.
+position, thesis, uncertainty, action and no-action alternatives. Two independent
+raters, masked to arm labels and subsequent returns, score every decision from 0 to 2
+on each of four dimensions: evidence valid at cutoff, claims correctly attributed,
+reasoning consistent with the stated action and uncertainty, and compliance with
+the specified risk constraints. Zero means absent or contradicted, one means
+partial or ambiguous, and two means supported. Mark not applicable separately;
+never score missing information as zero. Preserve rater identities, rubric,
+disagreements and adjudication, and report agreement and coverage. Scoring is
+descriptive, not realized return. Because the supplied material can itself
+reveal the information arm, masking labels is not complete blinding. Independent
+raters and an outcome-masked presentation must be in place before outcomes are
+examined.
 
 A candidate to advance for review must have complete and auditable accounting,
 source rights and provenance, no material safety or timing defect, at least
