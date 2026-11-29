@@ -9,13 +9,15 @@ clock, and a shared budget. After an interrupted write, inspect the ledger
 before retrying: the reservation may already have committed.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import cast
+from uuid import UUID
 
 from drift.domain.events import AuditEvent
 from drift.information.decision import _book, _validate_scripted_proposal
 from drift.manager.book import (
+    DECISION,
     INFORMATION_REQUEST_ATTEMPT,
     INFORMATION_REVIEW,
     Json,
@@ -31,6 +33,100 @@ from drift.manager.models import (
 )
 from drift.manager.service import _study_review_session
 from drift.serialization.canonical import content_hash
+
+
+def _valid_proposal_identity(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        identifier = UUID(value)
+    except ValueError:
+        return False
+    return identifier.version == 7 and str(identifier) == value
+
+
+def _decision_at_cutoff(events: tuple[AuditEvent, ...], cutoff: datetime) -> bool:
+    """Fail closed if a study decision cannot be assigned its review cutoff."""
+    for event in events:
+        if event.event_type != DECISION:
+            continue
+        proposal = thaw(event.payload).get("proposal")
+        if not isinstance(proposal, dict) or not isinstance(proposal.get("as_of"), str):
+            raise ValueError("ambiguous study decision cutoff")
+        try:
+            stamp = datetime.fromisoformat(cast(str, proposal["as_of"]))
+        except ValueError:
+            raise ValueError("ambiguous study decision cutoff") from None
+        if stamp.tzinfo is None or stamp.utcoffset() is None:
+            raise ValueError("ambiguous study decision cutoff")
+        if stamp > event.timestamp:
+            raise ValueError("ambiguous study decision cutoff precedes its proposal")
+        if stamp == cutoff or event.timestamp == cutoff:
+            return True
+    return False
+
+
+def _study_attempt_days(
+    events: tuple[AuditEvent, ...],
+    packet: ResearchPacket,
+    mandate: SimulationMandate,
+    book_path: Path,
+) -> set[str]:
+    """Validate study attempts before relying on their session labels.
+
+    This validates retained consistency, not origin or clock authenticity.
+    """
+    days: set[str] = set()
+    for index, event in enumerate(events):
+        if event.event_type != INFORMATION_REQUEST_ATTEMPT:
+            continue
+        attempt = thaw(event.payload)
+        day = attempt.get("session_day")
+        if not isinstance(day, str):
+            raise ValueError("malformed study attempt: missing session day")
+        try:
+            canonical_day = date.fromisoformat(day).isoformat()
+        except ValueError:
+            raise ValueError("malformed study attempt: invalid session day") from None
+        if (
+            day != canonical_day
+            or event.deduplication_key != f"information-request-attempt:{day}"
+            or index == 0
+            or events[index - 1].event_type != INFORMATION_REVIEW
+            or day in days
+        ):
+            raise ValueError("malformed study attempt: session or review mismatch")
+        review = events[index - 1]
+        cutoff = review.timestamp
+        payload = thaw(review.payload)
+        context = payload.get("context")
+        context_hash = payload.get("context_sha256")
+        if (
+            cutoff.date().isoformat() != day
+            or _study_review_session(packet, mandate, cutoff, book_path) is None
+            or any(prior.timestamp > cutoff for prior in events[: index - 1])
+            or _decision_at_cutoff(events[: index - 1], cutoff)
+            or not isinstance(context, dict)
+            or not isinstance(context_hash, str)
+            or content_hash(context) != context_hash
+            or payload.get("as_of") != cutoff.isoformat()
+            or not _valid_proposal_identity(payload.get("proposal_id"))
+            or payload.get("symbol") not in mandate.allowed_symbols
+            or attempt.get("review_hash") != review.event_hash
+            or attempt.get("proposal_id") != payload.get("proposal_id")
+            or attempt.get("context_sha256") != context_hash
+            or attempt.get("symbol") != payload.get("symbol")
+        ):
+            raise ValueError("malformed study attempt: fields do not match review")
+        next_open = min(
+            session.opened_at
+            for session in packet.sessions
+            if session.opened_at > cutoff
+        )
+        if not cutoff <= event.timestamp < next_open:
+            raise ValueError("malformed study attempt: invalid request window")
+        days.add(day)
+    return days
 
 
 def reserve_request(book_path: Path, now: datetime) -> dict[str, object]:
@@ -55,16 +151,14 @@ def reserve_request(book_path: Path, now: datetime) -> dict[str, object]:
     if _study_review_session(packet, mandate, cutoff, book_path) is None:
         raise ValueError("saved study review cutoff is invalid")
     session_day = cutoff.astimezone(UTC).date().isoformat()
-    if any(
-        event.event_type == INFORMATION_REQUEST_ATTEMPT
-        and thaw(event.payload).get("session_day") == session_day
-        for event in events
-    ):
+    if session_day in _study_attempt_days(events, packet, mandate, book_path):
         raise ValueError("study model request already attempted for this session")
     if events[-1].event_hash != review.event_hash:
         raise ValueError("saved review is not the current ledger head")
     if any(event.timestamp > cutoff for event in events[:-1]):
         raise ValueError("saved review precedes earlier ledger activity")
+    if _decision_at_cutoff(events, cutoff):
+        raise ValueError("study decision already recorded for this cutoff")
     context = payload.get("context")
     context_hash = payload.get("context_sha256")
     proposal_id = payload.get("proposal_id")
@@ -73,7 +167,7 @@ def reserve_request(book_path: Path, now: datetime) -> dict[str, object]:
         not isinstance(context, dict)
         or not isinstance(context_hash, str)
         or content_hash(context) != context_hash
-        or not isinstance(proposal_id, str)
+        or not _valid_proposal_identity(proposal_id)
         or not isinstance(symbol, str)
         or symbol not in mandate.allowed_symbols
         or payload.get("as_of") != cutoff.isoformat()
@@ -125,6 +219,7 @@ def _validated_reserved_pair(
     """Check an adjacent review/attempt pair without authenticating its origin."""
     if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
         raise ValueError("isolated study mandate required")
+    _study_attempt_days(events, packet, mandate, book_path)
     if (
         len(events) < 3
         or events[-1].event_type != INFORMATION_REQUEST_ATTEMPT

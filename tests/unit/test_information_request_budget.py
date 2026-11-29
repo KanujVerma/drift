@@ -590,3 +590,302 @@ def test_prior_session_reservation_does_not_block_next_session_direct_review(tmp
         )
     )
     assert result["status"] == "accepted"
+
+
+def _append_synthetic_legacy_review(ledger, proposal_id):
+    """Reproduce a review previously appended after a same-cutoff decision."""
+    from drift.manager.book import (
+        INFORMATION_REVIEW,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+
+    events = ledger.verified_events()
+    source = next(event for event in events if event.event_type == INFORMATION_REVIEW)
+    payload = thaw(source.payload)
+    payload["proposal_id"] = str(proposal_id)
+    _, _, _, _, book_id, _ = replay(events)
+    return append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key=f"synthetic-legacy-review:{proposal_id}",
+        timestamp=CUTOFF,
+        payload=payload,
+        expected_previous_hash=events[-1].event_hash,
+    )
+
+
+def test_reservation_refuses_a_decision_already_recorded_at_cutoff(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_model import reserve_request
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    path, _ = _prepared(tmp_path)
+    assert (
+        PortfolioManager.recover(path).propose(_proposal(as_of=CUTOFF))["status"]
+        == "accepted"
+    )
+    ledger = SQLiteLedger(path, create_schema=False)
+    _append_synthetic_legacy_review(ledger, deterministic_memory_uuid7("later-review"))
+    before = ledger.verified_events()[-1].event_hash
+    with pytest.raises(ValueError, match="decision.*already"):
+        reserve_request(path, CUTOFF)
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_malformed_same_time_attempt_blocks_direct_study_decision(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.manager.book import (
+        INFORMATION_REQUEST_ATTEMPT,
+        append_manager_event,
+        replay,
+    )
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    malformed = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REQUEST_ATTEMPT,
+        dedup_key="synthetic-wrong-key",
+        timestamp=CUTOFF,
+        payload={},
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="malformed|ambiguous"):
+        PortfolioManager.recover(path).propose(_proposal(as_of=CUTOFF))
+    assert ledger.verified_events()[-1].event_hash == malformed.event_hash
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_quote_refuses_attempt_after_existing_same_cutoff_decision(tmp_path, malformed):
+    from test_manager_cycle import _proposal
+
+    from drift.information.study_costs import quote_recorded_trade
+    from drift.manager.book import (
+        INFORMATION_REQUEST_ATTEMPT,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+    from drift.manager.models import EvidenceItem
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    observed = datetime(2026, 1, 6, 15, tzinfo=UTC)
+    trade = EvidenceItem(
+        evidence_id="synthetic-trade-after-attempt",
+        kind="observation",
+        symbol="ACME",
+        observed_at=observed,
+        available_at=observed + timedelta(seconds=1),
+        limitations=("Synthetic, source not authenticated.",),
+        summary="Synthetic trade",
+        source_label="fixture",
+        price="99.9",
+        price_role="trade",
+    )
+    packet = _packet()
+    packet = packet.model_copy(update={"evidence": packet.evidence + (trade,)})
+    path, _ = _prepared(tmp_path, packet=packet)
+    assert (
+        PortfolioManager.recover(path).propose(_proposal(as_of=CUTOFF))["status"]
+        == "accepted"
+    )
+    ledger = SQLiteLedger(path, create_schema=False)
+    _append_synthetic_legacy_review(
+        ledger, deterministic_memory_uuid7("review-after-decision")
+    )
+    events = ledger.verified_events()
+    review = events[-1]
+    review_payload = thaw(review.payload)
+    _, _, _, _, book_id, _ = replay(events)
+    attempt = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REQUEST_ATTEMPT,
+        dedup_key="synthetic-wrong-key"
+        if malformed
+        else "information-request-attempt:2026-01-05",
+        timestamp=CUTOFF,
+        payload={}
+        if malformed
+        else {
+            "session_day": "2026-01-05",
+            "review_hash": review.event_hash,
+            "proposal_id": review_payload["proposal_id"],
+            "context_sha256": review_payload["context_sha256"],
+            "symbol": review_payload["symbol"],
+        },
+        expected_previous_hash=review.event_hash,
+    )
+    with pytest.raises(ValueError, match="attempt|decision|review|malformed|ambiguous"):
+        quote_recorded_trade(
+            path, BUY_ID, trade.evidence_id, observed + timedelta(seconds=1), 10
+        )
+    assert ledger.verified_events()[-1].event_hash == attempt.event_hash
+
+
+@pytest.mark.parametrize("corruption", ["wrong_key", "wrong_day", "wrong_review_hash"])
+def test_inconsistent_attempt_fields_block_study_decisions(tmp_path, corruption):
+    from test_manager_cycle import _proposal
+
+    from drift.manager.book import (
+        INFORMATION_REQUEST_ATTEMPT,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    review = events[-1]
+    payload = thaw(review.payload)
+    day = "2026-01-06" if corruption == "wrong_day" else "2026-01-05"
+    key = (
+        "synthetic-wrong-key"
+        if corruption == "wrong_key"
+        else f"information-request-attempt:{day}"
+    )
+    _, _, _, _, book_id, _ = replay(events)
+    attempt = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REQUEST_ATTEMPT,
+        dedup_key=key,
+        timestamp=CUTOFF,
+        payload={
+            "session_day": day,
+            "review_hash": "0" * 64
+            if corruption == "wrong_review_hash"
+            else review.event_hash,
+            "proposal_id": payload["proposal_id"],
+            "context_sha256": payload["context_sha256"],
+            "symbol": payload["symbol"],
+        },
+        expected_previous_hash=review.event_hash,
+    )
+    with pytest.raises(ValueError, match="malformed.*attempt"):
+        PortfolioManager.recover(path).propose(_proposal(as_of=CUTOFF))
+    assert ledger.verified_events()[-1].event_hash == attempt.event_hash
+
+
+def test_study_review_is_not_prepared_after_same_cutoff_decision(tmp_path):
+    from test_manager_cycle import _proposal
+
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    path, _ = _prepared(tmp_path)
+    assert (
+        PortfolioManager.recover(path).propose(_proposal(as_of=CUTOFF))["status"]
+        == "accepted"
+    )
+    ledger = SQLiteLedger.open_existing(path)
+    before = ledger.verified_events()[-1].event_hash
+    with Store(tmp_path / "research.sqlite") as store:
+        with pytest.raises(ValueError, match="already"):
+            prepare_review(
+                store,
+                path,
+                deterministic_memory_uuid7("review-after-recorded"),
+                CUTOFF,
+                "daily",
+                symbol="ACME",
+            )
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_study_review_is_not_prepared_after_same_cutoff_reservation(tmp_path):
+    from drift.information.study_model import reserve_request
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    path, _ = _prepared(tmp_path)
+    attempt = reserve_request(path, CUTOFF)
+    with Store(tmp_path / "research.sqlite") as store:
+        with pytest.raises(ValueError, match="already"):
+            prepare_review(
+                store,
+                path,
+                deterministic_memory_uuid7("review-after-reservation"),
+                CUTOFF,
+                "daily",
+                symbol="ACME",
+            )
+    assert (
+        SQLiteLedger.open_existing(path).verified_events()[-1].event_hash
+        == attempt["attempt_hash"]
+    )
+
+
+def test_completed_session_allows_a_fresh_review_and_reservation_next_session(tmp_path):
+    from datetime import date
+
+    from test_manager_cycle import _proposal, _session
+
+    from drift.information.study_model import (
+        reserve_request,
+        submit_reserved_scripted_proposal,
+    )
+    from drift.memory.recorder import deterministic_memory_uuid7
+
+    packet = _packet()
+    packet = packet.model_copy(
+        update={"sessions": packet.sessions + (_session(date(2026, 1, 7)),)}
+    )
+    path, _ = _prepared(tmp_path, packet=packet)
+    reserve_request(path, CUTOFF)
+    first = submit_reserved_scripted_proposal(
+        path, _proposal(as_of=CUTOFF), recorded_at=CUTOFF + timedelta(seconds=1)
+    )
+    assert first["decision"]["status"] == "accepted"
+    next_cutoff = datetime(2026, 1, 6, 22, tzinfo=UTC)
+    with Store(tmp_path / "research.sqlite") as store:
+        prepare_review(
+            store,
+            path,
+            deterministic_memory_uuid7("next-study-review"),
+            next_cutoff,
+            "daily",
+            symbol="ACME",
+        )
+    second = reserve_request(path, next_cutoff + timedelta(seconds=1))
+    assert second["request_status"] == "reserved_no_model_call"
+    events = SQLiteLedger.open_existing(path).verified_events()
+    assert (
+        sum(event.event_type == "information.request_attempt" for event in events) == 2
+    )
+
+
+def test_reservation_refuses_malformed_review_proposal_identity(tmp_path):
+    from drift.information.study_model import reserve_request
+    from drift.manager.book import (
+        INFORMATION_REVIEW,
+        append_manager_event,
+        replay,
+        thaw,
+    )
+
+    path, _ = _prepared(tmp_path)
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    payload = thaw(events[-1].payload)
+    payload["proposal_id"] = "not-a-uuid"
+    _, _, _, _, book_id, _ = replay(events)
+    review = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=INFORMATION_REVIEW,
+        dedup_key="synthetic-review-with-invalid-proposal",
+        timestamp=CUTOFF,
+        payload=payload,
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="identity"):
+        reserve_request(path, CUTOFF)
+    assert ledger.verified_events()[-1].event_hash == review.event_hash

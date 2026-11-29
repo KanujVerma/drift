@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -21,6 +21,7 @@ from drift.manager.book import (
     thaw,
 )
 from drift.manager.models import (
+    INFORMATION_POST_CLOSE,
     PROSPECTIVE_READINESS,
     PROSPECTIVE_SEAL_REQUIRED,
     EvidenceItem,
@@ -66,6 +67,19 @@ def prepare_review(
     events = ledger.verified_events()
     _, mandate, _, _, book_id, _ = replay(events)
     packet = packet_through(events)
+    if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+        if as_of.tzinfo is None or as_of.utcoffset() is None:
+            raise ValueError("study review time must be timezone-aware")
+        from drift.information.study_model import (
+            _decision_at_cutoff,
+            _study_attempt_days,
+        )
+
+        if _decision_at_cutoff(events, as_of) or (
+            as_of.astimezone(UTC).date().isoformat()
+            in _study_attempt_days(events, packet, mandate, book_path)
+        ):
+            raise ValueError("study decision or reservation already recorded")
     if symbol not in mandate.allowed_symbols:
         raise ValueError("symbol is outside the simulation mandate")
     if any(e.timestamp > as_of for e in events):

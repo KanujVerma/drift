@@ -28,7 +28,6 @@ from drift.manager.book import (
     DECISION,
     FEEDBACK,
     FILL,
-    INFORMATION_REQUEST_ATTEMPT,
     INGEST,
     MARK,
     OPENED,
@@ -357,6 +356,13 @@ class PortfolioManager:
             raise ValueError("review head changed before proposal")
         packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
         _require_study_isolation(mandate, self._ledger.path)
+        study_attempt_days: set[str] = set()
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            from drift.information.study_model import _study_attempt_days
+
+            study_attempt_days = _study_attempt_days(
+                events, packet, mandate, self._ledger.path
+            )
         if recorded_at is not None:
             if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
                 raise ValueError("recording time must be timezone-aware")
@@ -381,15 +387,7 @@ class PortfolioManager:
         if (
             INFORMATION_POST_CLOSE in mandate.acknowledgements
             and recorded_at is None
-            and any(
-                event.event_type == INFORMATION_REQUEST_ATTEMPT
-                and (
-                    event.deduplication_key
-                    == f"information-request-attempt:{proposal_day}"
-                    or thaw(event.payload).get("session_day") == proposal_day
-                )
-                for event in events
-            )
+            and proposal_day in study_attempt_days
         ):
             return _result(
                 status="rejected",

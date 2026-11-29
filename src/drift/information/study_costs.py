@@ -15,7 +15,6 @@ from drift.information.decision import _book
 from drift.manager.book import (
     DECISION,
     FILL,
-    INFORMATION_REQUEST_ATTEMPT,
     evidence_hash,
     identity_hash,
     packet_through,
@@ -154,15 +153,14 @@ def quote_recorded_trade(
     _, mandate, *_ = replay(events)
     index = events.index(decision)
     session_day = parsed.as_of.date().isoformat()
-    prior_reservation = INFORMATION_POST_CLOSE in mandate.acknowledgements and any(
-        event.event_type == INFORMATION_REQUEST_ATTEMPT
-        and (
-            event.deduplication_key == f"information-request-attempt:{session_day}"
-            or thaw(event.payload).get("session_day") == session_day
+    reserved = False
+    if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+        from drift.information.study_model import _study_attempt_days
+
+        reserved = session_day in _study_attempt_days(
+            events, packet, mandate, ledger.path
         )
-        for event in events[:index]
-    )
-    if parsed.as_of != decision.timestamp or prior_reservation:
+    if parsed.as_of != decision.timestamp or reserved:
         from drift.information.study_model import _validated_reserved_pair
 
         _review, attempt, next_open = _validated_reserved_pair(
