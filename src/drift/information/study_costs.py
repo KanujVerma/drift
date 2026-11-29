@@ -84,10 +84,12 @@ def quote_study_fill(
         "flat_fee": "1",
         "variable_fee": money_text(variable),
         "total_fee": money_text(total_fee),
-        "allowed": not reasons,
+        "passes_quoted_limits": not reasons,
         "reasons": list(reasons),
         "limitations": [
             "Unbound hypothetical price; no execution or book change.",
+            "Pending orders, source timing, corporate actions and liquidity "
+            "are not checked.",
             "This quote does not certify matched-study readiness.",
         ],
     }
