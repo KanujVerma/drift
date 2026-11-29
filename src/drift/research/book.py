@@ -36,7 +36,12 @@ from drift.manager.models import (
 from drift.memory.recorder import deterministic_memory_uuid7
 from drift.prospective.collect import UserSuggestion
 from drift.prospective.config import MODELS, mandate
-from drift.research.compact import compact_evidence, follow_ups, size_report
+from drift.research.compact import (
+    compact_evidence,
+    follow_ups,
+    size_report,
+    visible_through,
+)
 from drift.research.prompt import render_discovery_prompt
 from drift.research.screen import (
     MIN_MEDIAN_DOLLAR_VOLUME,
@@ -162,11 +167,18 @@ def assemble_book(
         if row.shortlisted or row.trading_authorized or row.symbol in holdings
     )
     symbols = frozenset(row.symbol for row in rows if row.research_eligible)
-    compact = compact_evidence(cache, symbols=symbols, deep=deep, as_of=as_of)
+    compact = compact_evidence(
+        cache, symbols=symbols, deep=deep, as_of=as_of, require_filing_receipt=True
+    )
     kinds = {item.symbol: item.kind for item in names.values()}
     missing = follow_ups(cache, deep=deep, kinds=kinds, as_of=as_of)
     brief_context = _context(cache, as_of)
-    brief = research_brief(cast(ReplayJson, brief_context), as_of, policy="research")
+    brief = research_brief(
+        cast(ReplayJson, brief_context),
+        as_of,
+        policy="research",
+        require_filing_receipt=True,
+    )
     shown = _context(compact, as_of)
     proposal_ids = {
         model: str(
@@ -194,7 +206,10 @@ def assemble_book(
     ]
     baseline_context = _context(baseline_evidence, as_of)
     baseline_brief = research_brief(
-        cast(ReplayJson, baseline_context), as_of, policy="research"
+        cast(ReplayJson, baseline_context),
+        as_of,
+        policy="research",
+        require_filing_receipt=True,
     )
     baseline_json = json.dumps(baseline_context, indent=2, sort_keys=True)
     baseline_prompts = {
@@ -261,8 +276,8 @@ def review_prompts(
     """Screen the full series. Cite only rows the ledger already holds."""
     names = universe_by_symbol()
     as_of = decision_time(review_day)
-    visible = [dict(item) for item in series if _visible_at(dict(item), as_of)]
-    registered = [dict(item) for item in ledger if _visible_at(dict(item), as_of)]
+    visible = visible_through(series, as_of, require_filing_receipt=True)
+    registered = visible_through(ledger, as_of, require_filing_receipt=True)
     registered_ids = {
         str(item["evidence_id"])
         for item in registered
@@ -305,7 +320,13 @@ def review_prompts(
     )
     symbols = frozenset(row.symbol for row in rows if row.research_eligible)
     compact = _retain_displayed(
-        compact_evidence(registered, symbols=symbols, deep=deep, as_of=as_of),
+        compact_evidence(
+            registered,
+            symbols=symbols,
+            deep=deep,
+            as_of=as_of,
+            require_filing_receipt=True,
+        ),
         registered,
         rows,
     )
@@ -320,6 +341,7 @@ def review_prompts(
         as_of,
         policy="research",
         citable_ids=citable_ids,
+        require_filing_receipt=True,
     )
     proposal_ids = {
         model: str(

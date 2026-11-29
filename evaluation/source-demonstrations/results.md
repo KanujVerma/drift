@@ -37,6 +37,23 @@ Alpaca news queries for CAT in April 2024 and for three names in October 2025
 returned no articles; those responses do not establish entitlement or coverage.
 No paid subscription was created; any existing service billing is unknown.
 
+Historical replay prompts and isolated research views now reject malformed
+SEC metadata and require a receipt and matching text digest for filing text.
+The receipt is a local record, not authenticated historical provenance. The
+general-purpose compact and brief helpers keep a compatibility mode for the
+prospective workflow, which was not changed or deployed in this work. A
+caller using that mode can still present legacy filing-text rows without a
+verified receipt; it must not be treated as safe for historical replay.
+Moreover, content whose SEC origin is concealed behind an unrelated identity
+and lacks a recognizable excerpt marker cannot be attributed from text alone.
+Authenticated source identity and broader ingestion controls remain open.
+
+The model catalog listed GPT-6.2 Sol at extra high on Codex and the ChatGPT
+plan during this work, but that listing did not establish zero incremental
+cost. The retained 2024 source text was retrieved in 2026, so the conditions
+for a matched historical Sol test were not met. No investment-model call was
+made.
+
 The local receipt cache and Federal Reserve body live in the task's sibling
 `source-demo` folder. `official.py --state ../source-demo` repeats the cache
 check and fetches the Federal Reserve page again. It may create a new response

@@ -22,6 +22,7 @@ from drift.historical.sources import (
     fetch_json,
     filing_archive_url,
     filing_excerpt,
+    has_excerpt_receipt,
     load_alpaca_bars,
     load_alpaca_news,
     parse_company_facts,
@@ -155,8 +156,14 @@ def collect_excerpts(
     symbols: frozenset[str],
 ) -> tuple[tuple[TextInput, ...], tuple[str, ...]]:
     """Attach one short excerpt to the latest filing of each requested symbol."""
+    safe = [item for item in texts if has_excerpt_receipt(item)]
+    gaps = [
+        f"{item.symbol} filing evidence: invalid metadata or missing receipt"
+        for item in texts
+        if not has_excerpt_receipt(item)
+    ]
     latest: dict[str, TextInput] = {}
-    for item in texts:
+    for item in safe:
         if item.symbol not in symbols or item.document_name is None:
             continue
         if item.source_label != "sec-submissions":
@@ -165,12 +172,11 @@ def collect_excerpts(
         if current is None or item.observed_at > current.observed_at:
             latest[item.symbol] = item
     if not latest:
-        return tuple(texts), ()
+        return tuple(safe), tuple(gaps)
     cik = {item.symbol: item.cik for item in RESEARCH_UNIVERSE}
-    gaps: list[str] = []
     updated: list[TextInput] = []
     chosen_ids = {item.evidence_id for item in latest.values()}
-    for item in texts:
+    for item in safe:
         if item.evidence_id not in chosen_ids or item.document_name is None:
             updated.append(item)
             continue

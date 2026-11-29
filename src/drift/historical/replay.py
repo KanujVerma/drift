@@ -18,7 +18,12 @@ from zoneinfo import ZoneInfo
 
 from drift.domain.evaluator_portfolio import decimal_context
 from drift.historical.select import Window
-from drift.historical.sources import PriceBar, TextInput, has_excerpt_receipt
+from drift.historical.sources import (
+    PriceBar,
+    TextInput,
+    has_excerpt_receipt,
+    safe_filing_row,
+)
 from drift.manager.book import packet_through
 from drift.manager.evidence_validity import (
     CitationRow,
@@ -227,6 +232,7 @@ def prepare_review(
     manager.mark(decision_time(day))
     context = _record_report(root, manager, study, window, day)
     shown = shown_context(context, book)
+    shown = _filter_historical_filing_evidence(shown, decision_time(day))
     if study.workflow == "current13":
         from drift.prospective.discovery import review_context
 
@@ -978,6 +984,28 @@ def render_decision_prompt(
     return "\n".join(lines)
 
 
+def _filter_historical_filing_evidence(context: Json, as_of: datetime) -> Json:
+    """Exclude unreceipted or mislabelled filing rows from historical prompts."""
+    if not isinstance(context, dict) or not isinstance(context.get("evidence"), list):
+        return context
+    original = cast(list[Json], context["evidence"])
+    safe: list[Json] = []
+    for row in original:
+        if not isinstance(row, dict) or not safe_filing_row(row, require_receipt=True):
+            continue
+        observed = _stamp(row.get("observed_at"))
+        available = _stamp(row.get("available_at"))
+        if observed is None or available is None or max(observed, available) > as_of:
+            continue
+        safe.append(row)
+    if len(safe) == len(original):
+        return context
+    result = dict(context)
+    result["evidence"] = safe
+    result["unsafe_evidence_omitted"] = len(original) - len(safe)
+    return result
+
+
 def _write_prompt(
     root: Path,
     window: Window,
@@ -989,6 +1017,7 @@ def _write_prompt(
     workflow: Literal["legacy", "current13"] = "legacy",
     review_exit_conditions: bool = False,
 ) -> None:
+    context = _filter_historical_filing_evidence(context, decision_time(day))
     identity = MODELS[model]
     proposal_id = str(
         deterministic_memory_uuid7(
@@ -1013,7 +1042,9 @@ def _write_prompt(
             "Decision text was omitted. Do not invent a prior thesis. "
             "Positions are the book."
         )
-    brief = research_brief(context, decision_time(day), policy="research")
+    brief = research_brief(
+        context, decision_time(day), policy="research", require_filing_receipt=True
+    )
     prompt = render_decision_prompt(
         identity=identity,
         proposal_id=proposal_id,
@@ -1058,6 +1089,7 @@ def research_brief(
     *,
     policy: str = "research",
     citable_ids: frozenset[str] | None = None,
+    require_filing_receipt: bool = False,
 ) -> str:
     """Compact indicators from evidence the book can already see.
 
@@ -1077,6 +1109,8 @@ def research_brief(
     citation_rows: list[CitationRow] = []
     for item in rows:
         if not isinstance(item, dict):
+            continue
+        if not safe_filing_row(item, require_receipt=require_filing_receipt):
             continue
         symbol = item.get("symbol")
         available = _stamp(item.get("available_at"))

@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 
+from drift.historical.sources import safe_filing_row
 from drift.manager.evidence_validity import CitationRow, citation_refusal
 
 MAX_HEADLINES = 3
@@ -30,9 +31,14 @@ def compact_evidence(
     symbols: frozenset[str],
     deep: frozenset[str],
     as_of: datetime,
+    require_filing_receipt: bool = False,
 ) -> list[dict[str, object]]:
     """Return the citable slice, preserving ids the full series already uses."""
-    visible = [dict(item) for item in evidence if _visible(item, as_of)]
+    visible = [
+        dict(item)
+        for item in evidence
+        if _visible(item, as_of, require_filing_receipt=require_filing_receipt)
+    ]
     kept: dict[str, dict[str, object]] = {}
     for symbol in sorted(symbols):
         closes = _closes(visible, symbol)
@@ -115,10 +121,17 @@ def size_report(full_text: str, compact_text: str) -> dict[str, int | str]:
 
 
 def visible_through(
-    evidence: Sequence[Mapping[str, object]], as_of: datetime
+    evidence: Sequence[Mapping[str, object]],
+    as_of: datetime,
+    *,
+    require_filing_receipt: bool = False,
 ) -> list[dict[str, object]]:
     """Rows whose clocks are at or before the active decision."""
-    return [dict(item) for item in evidence if _visible(item, as_of)]
+    return [
+        dict(item)
+        for item in evidence
+        if _visible(item, as_of, require_filing_receipt=require_filing_receipt)
+    ]
 
 
 def lookup_matches(
@@ -151,7 +164,14 @@ def lookup_evidence(
     return None
 
 
-def _visible(item: Mapping[str, object], as_of: datetime) -> bool:
+def _visible(
+    item: Mapping[str, object],
+    as_of: datetime,
+    *,
+    require_filing_receipt: bool = False,
+) -> bool:
+    if not safe_filing_row(item, require_receipt=require_filing_receipt):
+        return False
     observed = _time(item.get("observed_at"))
     available = _time(item.get("available_at"))
     if available is None or available > as_of:

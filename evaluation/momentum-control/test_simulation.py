@@ -82,6 +82,35 @@ def test_one_missing_rank_endpoint_is_reported_when_other_names_can_trade() -> N
     )
 
 
+def test_insufficient_ranking_marks_cash_book_indeterminate() -> None:
+    bars = {symbol: {"2022-01-03": ("10", "10")} for symbol in COHORT}
+    result = simulate(bars, {}, [], 2022, "momentum", 0)
+    assert result["fills"] == 0
+    assert result["indeterminate"]
+    assert any("momentum" in warning for warning in result["warnings"])
+
+
+def test_insufficient_ranking_marks_held_book_indeterminate() -> None:
+    bars = {
+        symbol: {
+            "2020-12-31": ("10", "10"),
+            "2021-11-30": ("12", "12"),
+            "2021-12-31": ("13", "13"),
+            "2022-01-03": ("13", "13"),
+            "2022-01-31": ("13", "13"),
+            "2022-02-01": ("13", "13"),
+        }
+        for symbol in COHORT
+    }
+    adjusted = {symbol: dict(rows) for symbol, rows in bars.items()}
+    for symbol in COHORT[:3]:
+        adjusted[symbol]["2021-01-29"] = ("10", "10")
+    result = simulate(bars, adjusted, [], 2022, "momentum", 0)
+    assert result["fills"] == 4 and len(result["shares"]) == 4
+    assert result["indeterminate"]
+    assert any("2022-01-31" in warning for warning in result["warnings"])
+
+
 @pytest.mark.parametrize("kind", ["stock_mergers", "cash_mergers"])
 def test_identified_acquirer_merger_for_cohort_is_reported(
     tmp_path: Path, kind: str

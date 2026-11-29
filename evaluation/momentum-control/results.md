@@ -13,7 +13,7 @@ These results are retrospective development evidence, not proof of an edge.
 | 2021 | Capped SPY | 6.31% / 6.29% / 6.25% | 24.8% | -1.33% | 0.23x |
 | 2021 | Unrestricted SPY | 27.37% / 27.28% / 27.13% | 97.5% | -5.01% | 0.98x |
 | 2021 | Passive basket | 22.97% / 22.90% / 22.78% | 75.9% | -5.74% | 0.74x |
-| 2021 | Momentum, incomplete warm-up | 3.91% / 3.79% / 3.74% | 32.9% | -5.88% | 1.26x |
+| 2021 | Momentum, incomplete warm-up and indeterminate | 3.91% / 3.79% / 3.74% | 32.9% | -5.88% | 1.26x |
 | 2022 | Cash | 0.00% / 0.00% / 0.00% | 0.0% | 0.00% | 0.00x |
 | 2022 | Capped SPY | -4.39% / -4.41% / -4.45% | 21.1% | -5.83% | 0.24x |
 | 2022 | Unrestricted SPY | -17.52% / -17.61% / -17.75% | 94.1% | -23.30% | 0.95x |
@@ -30,7 +30,8 @@ These results are retrospective development evidence, not proof of an edge.
 | 2024 | Passive basket | 12.89% / 12.81% / 12.70% | 76.4% | -5.63% | 0.75x |
 | 2024 | Momentum, indeterminate | 15.53% / 15.31% / 15.26% | 75.0% | -9.38% | 2.18x |
 
-The 2023 and 2024 momentum figures are diagnostics, not accepted performance.
+The 2021, 2023 and 2024 momentum figures are diagnostics, not accepted
+performance. The 2021 strategy skipped rebalances during missing warm-up.
 The Alpaca action record identifies a March 2023 LIN reorganization without a
 successor ticker. An [SEC filing](https://www.sec.gov/Archives/edgar/data/1707925/000119312523055949/d459315d8k12b.htm)
 and [Linde's announcement](https://www.linde.com/news-and-media/2023/linde-plc-linde-prepares-for-last-day-of-trading-on-frankfurt-stock-exchange)
@@ -71,8 +72,8 @@ Unrestricted SPY and the low-exposure controls differ materially in exposure.
 The first source query omitted payments processed in early 2025; the source
 query was supplemented with 2024 ex-date records whose payments were processed
 in January–March 2025 before the final artifact was written. The two added
-records affected MDY and SPY. The SHA-256 of the reviewed-and-rerun JSON is
-`e79e0656fa176a7ac032c3add6c30f397e2817edf40373318bd392a6a21b9140`.
+records affected MDY and SPY. The SHA-256 of the current rerun JSON is
+`37d79fb5121758d040bf4d43c33da68b25d86f1cebc846e4deed22034deea57d`.
 Raw local input hashes and the individual transactions are inside that JSON.
 The connected account returned these observations; subscription cost and
 redistribution rights were not independently established. No model call,
@@ -81,14 +82,16 @@ order, paid subscription, or real-capital transaction was made for this run.
 Independent review identified two gaps in the first implementation: partial
 missing ranking inputs and mergers with a named acquirer were not always
 reported. The rerun records missing endpoint symbols and marks a book
-indeterminate when it trades on a partial ranking. It also flags unsupported
+indeterminate when inputs are missing, including when a rebalance is skipped.
+It also flags unsupported
 corporate actions when the affected security belongs to the cohort, regardless
 of whether an acquirer is named. The 2021 warm-up had missing endpoints for
 all names and the book stayed in cash; no partial rankings occurred in the
 retained 2022–2024 inputs. The only unsupported action affecting a cohort
 security in the retained response was the already-flagged LIN event, which
 had a blank acquirer symbol. The corrected and earlier outputs have identical
-financial fields and transactions; the updated output adds explicit warnings.
+financial fields and transactions; the updated output adds explicit warnings
+and marks all three 2021 momentum cost scenarios indeterminate.
 
 Run from this checkout with the locally retained `momentum-inputs` directory:
 

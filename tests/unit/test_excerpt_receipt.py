@@ -2,13 +2,23 @@
 
 import json
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from drift.historical.__main__ import _cache_study, _load
-from drift.historical.replay import Study, _text_item
+from drift.historical.replay import (
+    Json,
+    Study,
+    _filter_historical_filing_evidence,
+    _text_item,
+    _write_prompt,
+    research_brief,
+    texts_for_window,
+)
+from drift.historical.select import Window
 from drift.historical.sources import TextInput, received_filing_excerpt
 from drift.manager.evidence_validity import CitationRow, citation_refusal
 from drift.research.collect import collect_excerpts
@@ -51,6 +61,7 @@ def test_collected_excerpt_requires_its_own_receipt_before_compaction(
         symbols=frozenset({"CAT"}),
         deep=frozenset({"CAT"}),
         as_of=historical_cutoff,
+        require_filing_receipt=True,
     )
     assert {item["evidence_id"] for item in compact} == {metadata.evidence_id}
     visible_later = compact_evidence(
@@ -58,6 +69,7 @@ def test_collected_excerpt_requires_its_own_receipt_before_compaction(
         symbols=frozenset({"CAT"}),
         deep=frozenset({"CAT"}),
         as_of=after,
+        require_filing_receipt=True,
     )
     assert text.evidence_id in {item["evidence_id"] for item in visible_later}
 
@@ -76,6 +88,265 @@ def test_excerpt_without_receipt_cannot_be_converted_to_citable_evidence() -> No
     )
     with pytest.raises(ValueError, match="receipt"):
         _text_item(text)
+
+
+@pytest.mark.parametrize(
+    ("label", "identity", "summary"),
+    [
+        (
+            "sec-submissions",
+            "sec:filing:abc",
+            "8-K accession abc report 2024-04-25. Excerpt: Revenue 10.",
+        ),
+        (
+            "sec-submissions",
+            "sec:filing:abc",
+            "8-K accession abc report 2024-04-25. Revenue rose 10%.",
+        ),
+        ("sec-submissions", "sec:filing:other", "8-K accession abc report 2024-04-25."),
+        ("sec-submissions", "sec:filing:abc", "8-K accession abc report 2024-02-31."),
+        (
+            "alpaca-news",
+            "sec:filing:abc",
+            "8-K accession abc report 2024-04-25. Excerpt: Revenue 10.",
+        ),
+        ("yahoo-rss", "news:abc", "SEC Excerpt: Revenue 10."),
+    ],
+)
+def test_mislabelled_filing_text_is_not_collected_or_compacted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    identity: str,
+    summary: str,
+) -> None:
+    stamp = datetime(2024, 4, 25, 10, tzinfo=UTC)
+    bad = TextInput(
+        evidence_id=identity,
+        symbol="CAT",
+        kind="news",
+        observed_at=stamp,
+        available_at=stamp,
+        summary=summary,
+        source_label=label,
+        limitations=(),
+        document_name="abc.htm",
+    )
+
+    def no_fetch(_url: str) -> bytes:
+        pytest.fail("invalid metadata must not trigger a document fetch")
+
+    monkeypatch.setattr("drift.research.collect.fetch_bytes", no_fetch)
+    rows, gaps = collect_excerpts(tmp_path, (bad,), frozenset({"CAT"}))
+    assert not rows and gaps
+    window = Window(
+        regime="fixture",
+        warmup_day=date(2024, 4, 24),
+        decision_days=(date(2024, 4, 25),),
+        settlement_day=date(2024, 4, 26),
+        threshold_index=0,
+        total_return=Decimal(0),
+        max_drawdown=Decimal(0),
+        max_runup=Decimal(0),
+    )
+    assert not texts_for_window((bad,), window, symbols=("CAT",))
+    with pytest.raises(ValueError, match="receipt|metadata"):
+        _text_item(bad)
+    forged: dict[str, Json] = {
+        "evidence_id": identity,
+        "symbol": "CAT",
+        "kind": "news",
+        "observed_at": stamp.isoformat(),
+        "available_at": stamp.isoformat(),
+        "summary": summary,
+        "source_label": label,
+    }
+    assert not compact_evidence(
+        [forged],
+        symbols=frozenset({"CAT"}),
+        deep=frozenset({"CAT"}),
+        as_of=stamp + timedelta(hours=1),
+        require_filing_receipt=True,
+    )
+    assert "Revenue" not in research_brief(
+        {"evidence": [forged]},
+        stamp + timedelta(hours=1),
+        require_filing_receipt=True,
+    )
+
+
+def test_strict_compaction_excludes_legacy_unreceipted_text() -> None:
+    stamp = datetime(2024, 4, 25, 10, tzinfo=UTC)
+    legacy: dict[str, Json] = {
+        "evidence_id": "sec:filing:abc",
+        "symbol": "CAT",
+        "kind": "news",
+        "observed_at": stamp.isoformat(),
+        "available_at": stamp.isoformat(),
+        "summary": "8-K accession abc report 2024-04-25. Excerpt: Unknown text.",
+        "source_label": "sec-filing-text",
+        "limitations": [],
+    }
+    assert not compact_evidence(
+        [legacy],
+        symbols=frozenset({"CAT"}),
+        deep=frozenset({"CAT"}),
+        as_of=stamp + timedelta(hours=1),
+        require_filing_receipt=True,
+    )
+    filtered = _filter_historical_filing_evidence(
+        {"evidence": [legacy]}, stamp + timedelta(hours=1)
+    )
+    assert isinstance(filtered, dict)
+    assert filtered["evidence"] == []
+    assert filtered["unsafe_evidence_omitted"] == 1
+    assert "Unknown text" not in research_brief(
+        {"evidence": [legacy]},
+        stamp + timedelta(hours=1),
+        require_filing_receipt=True,
+    )
+
+
+def test_receipted_text_with_relabelled_or_mismatched_identity_is_rejected() -> None:
+    stamp = datetime(2024, 4, 25, 10, tzinfo=UTC)
+    filing = TextInput(
+        evidence_id="sec:filing:abc",
+        symbol="CAT",
+        kind="news",
+        observed_at=stamp,
+        summary="8-K accession abc report 2024-04-25.",
+        source_label="sec-submissions",
+        limitations=(),
+    )
+    receipt = received_filing_excerpt(filing, "Revenue text.", stamp)
+    for invalid in (
+        replace(receipt, source_label="sec-submissions"),
+        replace(receipt, source_label="alpaca-news"),
+        replace(receipt, evidence_id="sec:excerpt:OTHER:sec:filing:abc"),
+        replace(receipt, excerpt_received_at=stamp + timedelta(seconds=1)),
+        replace(receipt, excerpt_received_at=stamp.replace(tzinfo=None)),
+        replace(receipt, excerpt_sha256=None),
+        replace(receipt, limitations=(*receipt.limitations, "Excerpt: extra text")),
+    ):
+        with pytest.raises(ValueError, match="receipt|metadata"):
+            _text_item(invalid)
+
+
+def test_metadata_with_wrong_kind_or_naive_time_is_rejected() -> None:
+    stamp = datetime(2024, 4, 25, 10, tzinfo=UTC)
+    filing = TextInput(
+        evidence_id="sec:filing:abc",
+        symbol="CAT",
+        kind="news",
+        observed_at=stamp,
+        summary="8-K accession abc report 2024-04-25.",
+        source_label="sec-submissions",
+        limitations=(),
+    )
+    for invalid in (
+        replace(filing, kind="fundamental"),
+        replace(filing, observed_at=stamp.replace(tzinfo=None)),
+        replace(filing, available_at=stamp - timedelta(seconds=1)),
+    ):
+        with pytest.raises(ValueError, match="receipt|metadata"):
+            _text_item(invalid)
+
+
+def test_metadata_cannot_smuggle_excerpt_through_limitations() -> None:
+    stamp = datetime(2024, 4, 25, 10, tzinfo=UTC)
+    filing = TextInput(
+        evidence_id="sec:filing:abc",
+        symbol="CAT",
+        kind="news",
+        observed_at=stamp,
+        summary="8-K accession abc report 2024-04-25.",
+        source_label="sec-submissions",
+        limitations=("Excerpt: Revenue 10",),
+    )
+    with pytest.raises(ValueError, match="receipt|metadata"):
+        _text_item(filing)
+    forged: dict[str, Json] = {
+        "evidence_id": filing.evidence_id,
+        "symbol": filing.symbol,
+        "kind": filing.kind,
+        "observed_at": stamp.isoformat(),
+        "available_at": stamp.isoformat(),
+        "summary": filing.summary,
+        "source_label": filing.source_label,
+        "limitations": list(filing.limitations),
+    }
+    assert not compact_evidence(
+        [forged],
+        symbols=frozenset({"CAT"}),
+        deep=frozenset({"CAT"}),
+        as_of=stamp + timedelta(hours=1),
+        require_filing_receipt=True,
+    )
+
+
+def test_historical_prompt_filters_forged_and_legacy_text_but_keeps_receipted(
+    tmp_path: Path,
+) -> None:
+    stamp = datetime(2024, 4, 25, 10, tzinfo=UTC)
+    filing = TextInput(
+        evidence_id="sec:filing:good",
+        symbol="AAPL",
+        kind="news",
+        observed_at=stamp,
+        summary="8-K accession good report 2024-04-25.",
+        source_label="sec-submissions",
+        limitations=(),
+    )
+    text = received_filing_excerpt(filing, "VERIFIED SAMPLE", stamp)
+    good = _text_item(text).model_dump(mode="json")
+    bad = dict(good)
+    bad.update(
+        {
+            "evidence_id": "sec:filing:bad",
+            "source_label": "sec-submissions",
+            "summary": "8-K accession bad report 2024-04-25. FORGED SAMPLE",
+        }
+    )
+    legacy = dict(good)
+    legacy.update(
+        {
+            "evidence_id": "sec:filing:legacy",
+            "limitations": [],
+            "summary": "8-K accession legacy report 2024-04-25. Excerpt: LEGACY SAMPLE",
+        }
+    )
+    late_filing = replace(
+        filing,
+        evidence_id="sec:filing:late",
+        summary="8-K accession late report 2024-04-25.",
+    )
+    late = _text_item(
+        received_filing_excerpt(late_filing, "LATE SAMPLE", stamp + timedelta(days=1))
+    ).model_dump(mode="json")
+    window = Window(
+        regime="fixture",
+        warmup_day=date(2024, 4, 24),
+        decision_days=(date(2024, 4, 25),),
+        settlement_day=date(2024, 4, 26),
+        threshold_index=0,
+        total_return=Decimal(0),
+        max_drawdown=Decimal(0),
+        max_runup=Decimal(0),
+    )
+    _write_prompt(
+        tmp_path,
+        window,
+        "nomemory",
+        "sol",
+        date(2024, 4, 25),
+        {"evidence": [good, bad, legacy, late]},
+    )
+    output = (tmp_path / "prompt.txt").read_text(encoding="utf-8")
+    context = json.loads((tmp_path / "context.json").read_text(encoding="utf-8"))
+    assert "VERIFIED SAMPLE" in output
+    assert "FORGED SAMPLE" not in output and "LEGACY SAMPLE" not in output
+    assert "LATE SAMPLE" not in output
+    assert context["unsafe_evidence_omitted"] == 3
 
 
 def test_amendment_supersedes_metadata_and_excerpt_from_same_filing() -> None:

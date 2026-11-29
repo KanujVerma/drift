@@ -113,8 +113,7 @@ def simulate(
         ranked = _rank(adjusted, when, missing)
         if missing:
             warnings.add(f"missing momentum endpoints at {when}: {', '.join(missing)}")
-            if len(ranked) >= 4:
-                indeterminate = True
+            indeterminate = True
         return ranked
 
     if strategy == "momentum" and before_days:
@@ -123,6 +122,9 @@ def simulate(
             pending = ranked[:4]
         else:
             warnings.add("initial signal lacks full twelve-month history")
+    elif strategy == "momentum":
+        warnings.add("initial signal has no prior benchmark session")
+        indeterminate = True
 
     def mark(field: int, day: str) -> Decimal | None:
         result = D("0")

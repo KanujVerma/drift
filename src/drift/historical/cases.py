@@ -9,6 +9,7 @@ from pathlib import Path
 
 from drift.historical.replay import (
     Study,
+    _filter_historical_filing_evidence,
     decision_time,
     prepare_review,
     render_decision_prompt,
@@ -174,9 +175,16 @@ def _excerpts(
 
 
 def _write_uniform(root: Path, day: date) -> None:
-    context = json.loads((root / "context.json").read_text(encoding="utf-8"))
+    context = _filter_historical_filing_evidence(
+        json.loads((root / "context.json").read_text(encoding="utf-8")),
+        decision_time(day),
+    )
+    if not isinstance(context, dict):
+        raise ValueError("historical case context is not an object")
     receipt = json.loads((root / "receipt.json").read_text(encoding="utf-8"))
-    brief = research_brief(context, decision_time(day), policy="uniform_age")
+    brief = research_brief(
+        context, decision_time(day), policy="uniform_age", require_filing_receipt=True
+    )
     prompt = render_decision_prompt(
         identity=str(receipt["model_identity"]),
         proposal_id=str(receipt["proposal_id"]),
