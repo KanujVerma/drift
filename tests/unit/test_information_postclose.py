@@ -245,3 +245,140 @@ def test_postclose_research_decision_can_be_quoted_against_next_session(tmp_path
     assert outcome["status"] == "rejected"
     assert any("study cost" in reason for reason in outcome["reasons"])
     assert SQLiteLedger.open_existing(path).verified_events()[-1].event_hash == before
+
+
+def _study_with_synthetic_holding(tmp_path, close_observed, close_available):
+    """Seed a synthetic fill directly: the study execution path is still disabled."""
+    from test_manager_cycle import ACME, BUY_AT
+
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import (
+        FILL,
+        append_manager_event,
+        apply_fill_json,
+        replay,
+        take_snapshot,
+    )
+    from drift.manager.models import EvidenceItem
+
+    packet = _packet()
+    close = EvidenceItem(
+        evidence_id="synthetic-session-close",
+        kind="observation",
+        symbol="ACME",
+        observed_at=close_observed,
+        available_at=close_available,
+        limitations=("Synthetic fixture; source origin is not authenticated.",),
+        summary="Synthetic closing price",
+        source_label="fixture",
+        price="110",
+        price_role="close",
+    )
+    packet = packet.model_copy(update={"evidence": (close,)})
+    path = tmp_path / "study.sqlite"
+    manager, _ = PortfolioManager.open(path, packet, _study_mandate())
+    ledger = SQLiteLedger(path, create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, kernel = replay(events)
+    fill = {
+        "fill_price": "100",
+        "quantity": 10,
+        "security_id": str(ACME),
+        "side": "buy",
+        "transaction_costs": "1",
+    }
+    apply_fill_json(kernel, fill)
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=FILL,
+        dedup_key="synthetic-test-fill",
+        timestamp=BUY_AT,
+        payload={
+            "status": "filled",
+            "advances": [],
+            "fill": fill,
+            "mark": None,
+            "snapshot": take_snapshot(kernel, packet),
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    return manager, ledger
+
+
+def test_study_marks_close_received_after_market_close_at_review_cutoff(tmp_path):
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, _ = _study_with_synthetic_holding(
+        tmp_path, close, close + timedelta(minutes=5)
+    )
+    result = manager.mark(cutoff)
+    assert result["status"] == "marked"
+    context = manager.context(cutoff)
+    assert context["book"]["valuation"] == "marked"
+    assert context["book"]["net_asset_value"] == "10099"
+    assert any("corporate action" in item for item in context["limitations"])
+    assert manager.report(cutoff)["net_asset_value"] is None
+
+
+def test_study_refuses_a_close_observed_before_the_actual_close(tmp_path):
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, ledger = _study_with_synthetic_holding(
+        tmp_path, close - timedelta(minutes=1), close
+    )
+    before = ledger.verified_events()[-1].event_hash
+    assert manager.mark(cutoff)["status"] == "rejected"
+    assert ledger.verified_events()[-1].event_hash == before
+
+
+def test_study_does_not_use_close_available_after_cutoff(tmp_path):
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, ledger = _study_with_synthetic_holding(
+        tmp_path, close, cutoff + timedelta(seconds=1)
+    )
+    before = ledger.verified_events()[-1].event_hash
+    assert manager.mark(cutoff)["status"] == "rejected"
+    assert ledger.verified_events()[-1].event_hash == before
+    assert manager.context(cutoff)["book"]["net_asset_value"] is None
+
+
+def test_study_mark_does_not_extend_review_time_or_reuse_the_mark(tmp_path):
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, ledger = _study_with_synthetic_holding(
+        tmp_path, close, close + timedelta(minutes=5)
+    )
+    before = ledger.verified_events()[-1].event_hash
+    assert manager.mark(close)["status"] == "rejected"
+    assert ledger.verified_events()[-1].event_hash == before
+    assert manager.mark(cutoff)["status"] == "marked"
+    assert (
+        manager.context(cutoff + timedelta(seconds=1))["book"]["net_asset_value"]
+        is None
+    )
+
+
+def test_postclose_review_retains_provisional_mark_in_decision_context(tmp_path):
+    from test_information_decision import _feed
+    from test_manager_cycle import BUY_ID
+
+    from drift.information.decision import prepare_review
+    from drift.information.workflow import Store
+
+    close = datetime(2026, 1, 5, 21, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 5, 22, tzinfo=UTC)
+    manager, _ = _study_with_synthetic_holding(
+        tmp_path, close, close + timedelta(minutes=5)
+    )
+    assert manager.mark(cutoff - timedelta(seconds=1))["status"] == "marked"
+    body, event = _feed("postclose-mark", "Synthetic release", close)
+    with Store(tmp_path / "research.sqlite") as store:
+        store.record("fed", body, close, (event,))
+        prepared = prepare_review(
+            store, tmp_path / "study.sqlite", BUY_ID, cutoff, "daily", symbol="ACME"
+        )
+    context = prepared["context"]
+    assert context["book"]["net_asset_value"] == "10099"
+    assert any("corporate action" in item for item in context["limitations"])

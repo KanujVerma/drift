@@ -157,6 +157,19 @@ def _study_review_session(
     return matches[0].local_date
 
 
+def _study_mark_session(
+    packet: ResearchPacket, mandate: SimulationMandate, as_of: datetime, path: Path
+) -> date | None:
+    """Allow a close mark after the session and through the study cutoff."""
+    stamp = as_of.astimezone(UTC)
+    cutoff = datetime.combine(stamp.date(), time(22), tzinfo=UTC)
+    target = _study_review_session(packet, mandate, cutoff, path)
+    if target is None or stamp > cutoff:
+        return None
+    _, session_close = _session_bounds(packet, target)
+    return target if session_close < stamp else None
+
+
 def _require_window_binding(packet: ResearchPacket, mandate: SimulationMandate) -> None:
     if PROSPECTIVE_SEAL_REQUIRED not in mandate.acknowledgements:
         return
@@ -847,7 +860,12 @@ class PortfolioManager:
                     model_identity=None,
                 )
         clock = _kernel_time(events)
-        target = session_for(packet, as_of)
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            target = _study_mark_session(packet, mandate, as_of, self._ledger.path)
+            if any(event.timestamp > as_of for event in events):
+                target = None
+        else:
+            target = session_for(packet, as_of)
         current = kernel.state.session_key.local_date
         if target is None or target < current or as_of < clock:
             return _result(
@@ -951,11 +969,24 @@ class PortfolioManager:
             expected_previous_hash=_head(events),
         )
         replay(self._ledger.verified_events())
+        mark_reasons: tuple[str, ...] = (
+            "marked: holdings are marked from cited close observations",
+        )
+        if INFORMATION_POST_CLOSE in mandate.acknowledgements:
+            mark_reasons += (
+                "study mark is provisional: origin and corporate actions "
+                "are not verified",
+            )
         return _result(
             status="marked",
-            reasons=("marked: holdings are marked from cited close observations",),
+            reasons=mark_reasons,
             proposal_id=None,
-            snapshot=_public_book(kernel, packet, as_of),
+            snapshot=_public_book(
+                kernel,
+                packet,
+                as_of,
+                study_cutoff_mark=INFORMATION_POST_CLOSE in mandate.acknowledgements,
+            ),
             fill=None,
             inference=None,
             model_identity=None,
@@ -1105,7 +1136,16 @@ class PortfolioManager:
                 and normalize_trade_id(item.evidence_id) not in invalidated_prices
             ):
                 evidence.append(_evidence_context(item))
-        book = _public_book(kernel, packet, as_of)
+        study_cutoff_mark = _study_review_session(
+            packet, mandate, as_of, self._ledger.path
+        ) == kernel.state.session_key.local_date and any(
+            e.event_type == MARK
+            and e.timestamp <= as_of
+            and _study_mark_session(packet, mandate, e.timestamp, self._ledger.path)
+            == kernel.state.session_key.local_date
+            for e in events
+        )
+        book = _public_book(kernel, packet, as_of, study_cutoff_mark=study_cutoff_mark)
         if _pilot_book(mandate):
             affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
             coverage_missing = not _pilot_coverage_available(self._ledger, as_of)
@@ -1166,6 +1206,12 @@ class PortfolioManager:
             "reflections": reflections,
             "untrusted_text": True,
         }
+        if study_cutoff_mark:
+            assert isinstance(body["limitations"], list)
+            body["limitations"].append(
+                "Study mark is provisional: price origin and corporate action "
+                "coverage are not verified."
+            )
         if (
             include_exact_nav
             and not _pilot_book(mandate)
@@ -1645,7 +1691,11 @@ def _book_at(events: tuple[AuditEvent, ...], as_of: datetime) -> Json:
 
 
 def _public_book(
-    kernel: PortfolioAccountingKernel, packet: ResearchPacket, as_of: datetime
+    kernel: PortfolioAccountingKernel,
+    packet: ResearchPacket,
+    as_of: datetime,
+    *,
+    study_cutoff_mark: bool = False,
 ) -> Json:
     """Caller-facing book. Unmarked or stale marks are not reported as value."""
     raw = take_snapshot(kernel, packet)
@@ -1653,7 +1703,10 @@ def _public_book(
         message = "book snapshot is not an object"
         raise ManagerError(message)
     valuation, market, _unrealized, nav, reason = _valuation(kernel)
-    if session_for(packet, as_of) != kernel.state.session_key.local_date:
+    if (
+        not study_cutoff_mark
+        and session_for(packet, as_of) != kernel.state.session_key.local_date
+    ):
         valuation = "unavailable"
         market = None
         nav = None
@@ -1854,6 +1907,10 @@ def _close_observation(
         and item.price_role == "close"
         and item.price is not None
         and session_open <= item.observed_at <= session_close
+        and (
+            INFORMATION_POST_CLOSE not in mandate.acknowledgements
+            or item.observed_at == session_close
+        )
         and item.available_at <= as_of
         and (
             not _pilot_book(mandate) or _valid_pilot_close(item, symbol, opening_packet)
