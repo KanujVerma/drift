@@ -787,6 +787,13 @@ class PortfolioManager:
         appended = self._ledger.verified_events()
         appended_id = deterministic_memory_uuid7(f"manager:{dedup}")
         prefix = _events_through(appended, appended_id)
+        if (
+            prefix[-1].timestamp != (recorded_at or proposal.as_of)
+            or thaw(prefix[-1].payload) != payload
+        ):
+            raise LedgerIntegrityError(
+                "recorded decision differs from the attempted append"
+            )
         checked, _mandate, *_ignored, checked_kernel = replay(prefix)
         if take_snapshot(checked_kernel, checked) != payload["snapshot"]:
             message = "recorded decision does not replay"

@@ -745,3 +745,190 @@ def test_concurrent_native_submissions_terminate_and_preserve_one_decision_per_a
             tmp_path / arm / "book.sqlite"
         ).verified_events()
         assert sum(event.event_type == DECISION for event in events) == 1
+
+
+@pytest.mark.parametrize("late_seconds", [0, 1])
+def test_native_pair_rejects_a_late_first_decision_before_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_seconds: int
+) -> None:
+    from datetime import UTC, datetime
+
+    from drift.errors import LedgerIntegrityError
+    from drift.information.paired_native import submit_paired_native
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager import service
+    from drift.manager.book import DECISION, append_manager_event
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    original = append_manager_event
+    late = datetime(2026, 1, 6, 14, 30, tzinfo=UTC) + timedelta(seconds=late_seconds)
+
+    def late_append(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("event_type") == DECISION:
+            kwargs["timestamp"] = late
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "append_manager_event", late_append)
+        with pytest.raises(LedgerIntegrityError, match="recorded decision differs"):
+            submit_paired_native(
+                budget, "price", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+            )
+    other = SQLiteLedger.open_existing(tmp_path / "research" / "book.sqlite")
+    before = other.verified_events()[-1].event_hash
+    with pytest.raises(ValueError, match="history|time"):
+        submit_paired_native(
+            budget, "research", CUTOFF, recorded_at=CUTOFF + timedelta(seconds=5)
+        )
+    assert other.verified_events()[-1].event_hash == before
+
+
+@pytest.mark.parametrize("offsets", [(2,), (4,), (6, 5)])
+def test_native_replay_rejects_backdated_post_decision_history(
+    tmp_path: Path, offsets: tuple[int, ...]
+) -> None:
+    from drift.information.paired_native import (
+        submit_paired_native,
+        validate_native_for_book,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import REFLECTION, append_manager_event, thaw
+    from drift.manager.models import InvestmentProposal
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    for arm in ("price", "research"):
+        submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    book = tmp_path / "price" / "book.sqlite"
+    ledger = SQLiteLedger(book, create_schema=False)
+    events = ledger.verified_events()
+    decision = events[-1]
+    proposal = InvestmentProposal.model_validate_json(
+        json.dumps(thaw(decision.payload)["proposal"])
+    )
+    head = decision.event_hash
+    for index, offset in enumerate(offsets):
+        appended = append_manager_event(
+            ledger,
+            book_id=events[0].entity_id,
+            event_type=REFLECTION,
+            dedup_key=f"backdated-after-native:{index}",
+            timestamp=CUTOFF + timedelta(seconds=offset),
+            payload={},
+            expected_previous_hash=head,
+        )
+        head = appended.event_hash
+    with pytest.raises(ValueError, match="history|time"):
+        validate_native_for_book(
+            book, proposal, decision.timestamp, allow_settled_history=True
+        )
+
+
+def test_paired_native_completions_reject_duplicate_response_ids(
+    tmp_path: Path,
+) -> None:
+    from drift.information.paired_budget import _paired_request_transaction
+    from drift.information.paired_native import _record_native_completion
+
+    budget = _budget(tmp_path)
+    for arm in ("price", "research"):
+        if arm == "research":
+            with pytest.raises(ValueError, match="completion already"):
+                with _paired_request_transaction(budget, arm, CUTOFF) as (snapshot, db):
+                    _record_native_completion(
+                        db,
+                        snapshot,
+                        _result(snapshot, response_id="same-response"),
+                        expected_subject_hash="a" * 64,
+                        expected_client_id="oaiapp_fixture",
+                        recorded_at=CUTOFF + timedelta(seconds=3),
+                    )
+        else:
+            with _paired_request_transaction(budget, arm, CUTOFF) as (snapshot, db):
+                _record_native_completion(
+                    db,
+                    snapshot,
+                    _result(snapshot, response_id="same-response"),
+                    expected_subject_hash="a" * 64,
+                    expected_client_id="oaiapp_fixture",
+                    recorded_at=CUTOFF + timedelta(seconds=3),
+                )
+
+
+@pytest.mark.parametrize(
+    "event_kind", ["hidden-mark-fill", "unrelated-fill", "reflection"]
+)
+def test_native_replay_refuses_unvalidated_later_history(
+    tmp_path: Path, event_kind: str
+) -> None:
+    from test_manager_cycle import ACME
+
+    from drift.information.paired_native import (
+        submit_paired_native,
+        validate_native_for_book,
+    )
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import (
+        FILL,
+        MARK,
+        REFLECTION,
+        Json,
+        append_manager_event,
+        apply_fill_json,
+        replay,
+        take_snapshot,
+        thaw,
+    )
+    from drift.manager.models import InvestmentProposal
+
+    budget = _budget(tmp_path)
+    _record_two_synthetic_completions(budget)
+    for arm in ("price", "research"):
+        submit_paired_native(
+            budget, arm, CUTOFF, recorded_at=CUTOFF + timedelta(seconds=4)
+        )
+    book = tmp_path / "price" / "book.sqlite"
+    ledger = SQLiteLedger(book, create_schema=False)
+    events = ledger.verified_events()
+    decision = events[-1]
+    proposal = InvestmentProposal.model_validate_json(
+        json.dumps(thaw(decision.payload)["proposal"])
+    )
+    packet, _, _, _, book_id, kernel = replay(events)
+    if event_kind == "reflection":
+        event_type = REFLECTION
+        payload: dict[str, Json] = {}
+    else:
+        fill: dict[str, Json] = {
+            "fill_price": "100",
+            "quantity": 1,
+            "security_id": str(ACME),
+            "side": "buy",
+            "transaction_costs": "1",
+        }
+        apply_fill_json(kernel, fill)
+        event_type = MARK if event_kind == "hidden-mark-fill" else FILL
+        payload = {
+            "status": "filled",
+            "proposal_id": "unrelated",
+            "advances": [],
+            "fill": fill,
+            "mark": None,
+            "snapshot": take_snapshot(kernel, packet),
+        }
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=event_type,
+        dedup_key=f"synthetic-later:{event_kind}",
+        timestamp=CUTOFF + timedelta(seconds=5),
+        payload=payload,
+        expected_previous_hash=decision.event_hash,
+    )
+    with pytest.raises(ValueError, match="history"):
+        validate_native_for_book(
+            book, proposal, decision.timestamp, allow_settled_history=True
+        )

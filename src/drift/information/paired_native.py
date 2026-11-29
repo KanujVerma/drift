@@ -232,7 +232,16 @@ def _load_validated_pair(
     from drift.information.study_matching import compare_price_inputs
     from drift.information.study_model import _study_attempt_days
     from drift.ledger.sqlite import SQLiteLedger
-    from drift.manager.book import DECISION, INFORMATION_REQUEST_ATTEMPT, replay, thaw
+    from drift.manager.book import (
+        DECISION,
+        FILL,
+        INFORMATION_REQUEST_ATTEMPT,
+        INGEST,
+        MARK,
+        replay,
+        security_for,
+        thaw,
+    )
 
     if cutoff.tzinfo is None or cutoff.utcoffset() is None:
         raise ValueError("aware paired completion cutoff required")
@@ -285,6 +294,9 @@ def _load_validated_pair(
         contexts: dict[str, Mapping[str, object]] = {}
         symbols: dict[str, str] = {}
         proposals: dict[str, tuple[InvestmentProposal, datetime, str]] = {}
+        deadlines: dict[str, datetime] = {}
+        session_closes: dict[str, datetime] = {}
+        security_ids: dict[str, str] = {}
         suffixes: dict[str, tuple[AuditEvent, ...]] = {}
         mapping: dict[str, str] = {}
         subject_hash = None
@@ -429,6 +441,13 @@ def _load_validated_pair(
             contexts[name] = context
             symbols[name] = proposal.symbol
             proposals[name] = (proposal, completed_at, receipt_hash)
+            deadlines[name] = next_open
+            session_closes[name] = next(
+                session.closed_at
+                for session in packet.sessions
+                if session.opened_at == next_open
+            )
+            security_ids[name] = str(security_for(packet, proposal.symbol))
             suffixes[name] = events[index + 1 :]
         assert subject_hash is not None and client_id is not None
         _require_matching_completed_account(db, subject_hash, client_id)
@@ -451,6 +470,7 @@ def _load_validated_pair(
             decision_data = thaw(decision.payload)
             if (
                 decision.timestamp <= completion_time
+                or decision.timestamp >= deadlines[name]
                 or decision_data.get("proposal")
                 != proposals[name][0].model_dump(mode="json")
                 or decision_data.get("information_completion_receipt_sha256")
@@ -460,6 +480,70 @@ def _load_validated_pair(
                 or (len(suffix) > 1 and not allow_settled_history)
             ):
                 raise ValueError("paired completion decision history changed")
+            previous = decision.timestamp
+            settlement_seen = False
+            for later in suffix[1:]:
+                if later.timestamp <= decision.timestamp or later.timestamp < previous:
+                    raise ValueError("paired completion decision history time changed")
+                data = thaw(later.payload)
+                if later.event_type == MARK:
+                    if data.get("fill") is not None:
+                        raise ValueError("paired completion decision history changed")
+                elif later.event_type == FILL:
+                    order = proposals[name][0]
+                    status = data.get("status")
+                    fill = data.get("fill")
+                    if (
+                        settlement_seen
+                        or decision_data.get("status") != "accepted"
+                        or decision_data.get("fill_state") != "pending"
+                        or order.action not in ("buy", "sell")
+                        or later.deduplication_key != f"fill:{order.proposal_id}"
+                        or data.get("proposal_id") != str(order.proposal_id)
+                        or later.timestamp < deadlines[name]
+                        or status not in ("filled", "rejected", "expired")
+                    ):
+                        raise ValueError("paired completion decision history changed")
+                    if status == "filled":
+                        evidence_id = data.get("price_evidence_id")
+                        if (
+                            not isinstance(fill, dict)
+                            or fill.get("side") != order.action
+                            or type(fill.get("quantity")) is not int
+                            or fill.get("quantity") != order.quantity
+                            or fill.get("security_id") != security_ids[name]
+                            or not isinstance(evidence_id, str)
+                            or not evidence_id
+                            or fill.get("price_evidence_id") != evidence_id
+                            or not isinstance(fill.get("fill_price"), str)
+                            or not isinstance(fill.get("transaction_costs"), str)
+                        ):
+                            raise ValueError(
+                                "paired completion decision history changed"
+                            )
+                    elif fill is not None:
+                        raise ValueError("paired completion decision history changed")
+                    if status in ("filled", "rejected"):
+                        source_hash = data.get("exploratory_receipt_sha256")
+                        evidence_id = data.get("price_evidence_id")
+                        if (
+                            not isinstance(evidence_id, str)
+                            or not evidence_id
+                            or not isinstance(source_hash, str)
+                            or re.fullmatch(r"[0-9a-f]{64}", source_hash) is None
+                        ):
+                            raise ValueError(
+                                "paired completion decision history changed"
+                            )
+                    elif (
+                        later.timestamp <= session_closes[name]
+                        or data.get("price_evidence_id") is not None
+                    ):
+                        raise ValueError("paired completion decision history changed")
+                    settlement_seen = True
+                elif later.event_type != INGEST:
+                    raise ValueError("paired completion decision history changed")
+                previous = later.timestamp
         return proposals
 
 
