@@ -53,6 +53,9 @@ receivables from ex-date and credit cash at payment; the engine handles the
 observed ordinary forward splits. Action-feed completeness, changes in
 source data, other corporate actions, dividend withholding and share identity
 are not independently established.
+The 2023 basket assumes its JNJ shares were not tendered into the
+[Kenvue exchange offer](https://www.sec.gov/Archives/edgar/data/200406/000162828023030298/a425-pressrelease08232023.htm);
+it does not model an election to exchange them or any related tax effect.
 
 The IEX daily bars are single-venue observations, not official market-wide
 opening-auction fills. Sizing uses the observed next open, so a real order
