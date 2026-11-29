@@ -106,7 +106,7 @@ def test_case_records_gap_when_news_arrived_after_decision(tmp_path, monkeypatch
     )
     monkeypatch.setattr(cases, "_filings_and_facts", lambda: ())
     monkeypatch.setattr(
-        cases, "load_alpaca_news", lambda *a: ((eligible, *later), None)
+        cases, "load_alpaca_news", lambda *a: ((eligible, *later), "partial page")
     )
     monkeypatch.setattr(cases, "_excerpts", lambda state, kept: ((), []))
     monkeypatch.setattr(cases, "_study", lambda bars, texts, *a: captured.append(texts))
@@ -114,6 +114,7 @@ def test_case_records_gap_when_news_arrived_after_decision(tmp_path, monkeypatch
     cases.write_cases(tmp_path)
     gap = json.loads((tmp_path / "case-gaps.json").read_text())["news_gap"]
     assert gap is not None and "decision" in gap.lower()
+    assert "partial page" in gap
     assert all(texts == (eligible,) for texts in captured)
 
 
@@ -166,3 +167,101 @@ def test_news_cutoff_distinguishes_timely_unknown_and_future_items():
         )
         is None
     )
+
+
+def test_research_prepare_records_late_receipt_and_preserves_fetch_gap(
+    tmp_path, monkeypatch
+):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    from drift.historical.replay import decision_time
+    from drift.historical.sources import TextInput
+    from drift.research import __main__ as research
+
+    day = date(2026, 11, 27)
+    cutoff = decision_time(day)
+    late = TextInput(
+        "alpaca:news:late:AAPL",
+        "AAPL",
+        "news",
+        cutoff,
+        "headline",
+        "alpaca-news",
+        ("fixture",),
+        available_at=cutoff + timedelta(hours=1),
+    )
+    captured = {}
+    monkeypatch.setattr(
+        research, "RESEARCH_UNIVERSE", (SimpleNamespace(symbol="AAPL"),)
+    )
+    monkeypatch.setattr(
+        research,
+        "collect_prices",
+        lambda *a: ((SimpleNamespace(symbol="AAPL"),), "fixture", ()),
+    )
+    monkeypatch.setattr(research, "collect_statements", lambda *a: ((), ()))
+    monkeypatch.setattr(research, "_suggestions", lambda *a: ())
+    monkeypatch.setattr(
+        research, "choose_sessions", lambda *a: (day, day + timedelta(days=1))
+    )
+    monkeypatch.setattr(research, "_deep_symbols", lambda *a, **k: frozenset({"AAPL"}))
+    monkeypatch.setattr(
+        research, "collect_news", lambda *a: ((late,), ("partial page",))
+    )
+    monkeypatch.setattr(
+        research, "collect_excerpts", lambda state, texts, deep: (texts, ())
+    )
+    monkeypatch.setattr(
+        research, "assemble_book", lambda *a, **k: captured.update(k) or object()
+    )
+    monkeypatch.setattr(research, "_write", lambda *a: None)
+    monkeypatch.setattr(research, "_open", lambda *a: None)
+    monkeypatch.setattr(research, "_summary", lambda *a: {})
+    research.prepare(tmp_path, now=cutoff)
+    assert "partial page" in captured["gaps"]
+    assert any("decision cutoff" in gap for gap in captured["gaps"])
+
+
+def test_window_keeps_eligible_headlines_for_each_decision():
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from test_historical_replay import FIRST, SECOND, _study
+
+    from drift.historical.replay import _items_through, decision_time, texts_for_window
+    from drift.historical.sources import TextInput
+
+    study, window = _study()
+    first_cutoff = decision_time(FIRST)
+    old = TextInput(
+        "alpaca:news:old:AAPL",
+        "AAPL",
+        "news",
+        first_cutoff - timedelta(days=10),
+        "old",
+        "alpaca-news",
+        ("fixture",),
+        available_at=first_cutoff,
+    )
+    late = tuple(
+        replace(
+            old,
+            evidence_id=f"alpaca:news:late{i}:AAPL",
+            observed_at=first_cutoff - timedelta(days=4 - i),
+            available_at=first_cutoff + timedelta(hours=1),
+        )
+        for i in range(3)
+    )
+    selected = texts_for_window((old, *late), window, symbols=("AAPL",))
+    study = replace(study, texts=selected)
+    first_ids = {
+        item.evidence_id for item in _items_through(study, window, first_cutoff)
+    }
+    second_ids = {
+        item.evidence_id
+        for item in _items_through(study, window, decision_time(SECOND))
+    }
+    assert old.evidence_id in first_ids
+    assert all(item.evidence_id not in first_ids for item in late)
+    assert all(item.evidence_id in second_ids for item in late)

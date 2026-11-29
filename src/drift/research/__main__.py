@@ -25,7 +25,7 @@ from drift.historical.replay import (
     historical_session,
     normalize_proposal_json,
 )
-from drift.historical.sources import PriceBar
+from drift.historical.sources import PriceBar, news_cutoff_gap
 from drift.manager.models import InvestmentProposal
 from drift.manager.service import ManagerError, PortfolioManager
 from drift.prospective.collect import UserSuggestion, load_suggestions
@@ -148,6 +148,11 @@ def prepare(state: Path, *, now: datetime | None = None) -> dict[str, object]:
         ),
         state,
     )
+    cutoff_gap = news_cutoff_gap(
+        tuple(item for item in news if item.source_label == "alpaca-news"), cutoff
+    )
+    if cutoff_gap:
+        news_gaps = (*news_gaps, cutoff_gap)
     texts, excerpt_gaps = collect_excerpts(state, (*statements, *news), deep)
     gaps = (
         *price_gaps,
