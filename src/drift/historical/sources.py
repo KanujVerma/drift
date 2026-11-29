@@ -1019,6 +1019,7 @@ def load_alpaca_news(
     start: str,
     end: str,
     allowed: frozenset[str],
+    decision_cutoffs: tuple[datetime, ...] = (),
 ) -> tuple[tuple[TextInput, ...], str | None]:
     """Headlines in one window. An empty page is a coverage gap, not silence."""
     if credential_names() is None:
@@ -1027,6 +1028,12 @@ def load_alpaca_news(
             "No new credential was created."
         )
     found: list[TextInput] = []
+    if any(
+        cutoff.tzinfo is None or cutoff.utcoffset() is None
+        for cutoff in decision_cutoffs
+    ):
+        raise ValueError("news decision cutoffs must be timezone-aware")
+    late_page = False
     token: str | None = None
     seen_tokens: set[str] = set()
     for _page in range(5):
@@ -1041,8 +1048,15 @@ def load_alpaca_news(
         payload, status, received_at = _alpaca_json_timed("/v1beta1/news", query)
         if status != 200 or payload is None:
             return tuple(found), f"Alpaca news returned HTTP {status}."
-        if received_at is None or received_at.tzinfo is None:
+        if (
+            received_at is None
+            or received_at.tzinfo is None
+            or received_at.utcoffset() is None
+        ):
             return tuple(found), "Alpaca news page has no valid receipt time."
+        late_page = late_page or any(
+            received_at > cutoff for cutoff in decision_cutoffs
+        )
         if not isinstance(payload, dict) or not isinstance(payload.get("news"), list):
             return tuple(found), "Alpaca news page has an invalid response shape."
         found.extend(
@@ -1065,6 +1079,12 @@ def load_alpaca_news(
                 return (), (
                     "Alpaca news returned no articles for this window. "
                     "An empty page is not proof that nothing was published."
+                )
+            if late_page:
+                return (
+                    tuple(found),
+                    "News page received after a decision cutoff; "
+                    "coverage at that cutoff is unverified.",
                 )
             return tuple(found), None
         if raw_token in seen_tokens:

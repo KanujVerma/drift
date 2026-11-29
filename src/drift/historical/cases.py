@@ -58,6 +58,7 @@ def write_cases(state: Path) -> dict[str, object]:
             _stamp(day - timedelta(days=20)),
             decision_time(day).strftime("%Y-%m-%dT%H:%M:%SZ"),
             frozenset(symbols),
+            (decision_time(day),),
         )
         cutoff = decision_time(day)
         cutoff_gap = news_cutoff_gap(news, cutoff)

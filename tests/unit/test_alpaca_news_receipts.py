@@ -58,6 +58,56 @@ def test_news_repeated_page_token_reports_incomplete(
     assert gap is not None and "repeated" in gap
 
 
+@pytest.mark.parametrize("late_rows", [[], [{"id": 2, "headline": "invalid"}]])
+@pytest.mark.parametrize("seconds_after_cutoff", [0, 1])
+def test_window_reports_late_empty_or_filtered_terminal_page(
+    monkeypatch: pytest.MonkeyPatch,
+    late_rows: list[dict[str, object]],
+    seconds_after_cutoff: int,
+) -> None:
+    from datetime import timedelta
+
+    from test_historical_replay import _study
+
+    from drift.historical import __main__ as historical
+    from drift.historical.replay import decision_time
+
+    _, window = _study()
+    cutoff = decision_time(window.decision_days[0])
+    pages = iter(
+        (
+            (
+                {
+                    "news": [
+                        {
+                            "id": 1,
+                            "headline": "News",
+                            "symbols": ["AAPL"],
+                            "created_at": "2020-01-01T00:00:00Z",
+                        }
+                    ],
+                    "next_page_token": "next",
+                },
+                200,
+                cutoff - timedelta(hours=1),
+            ),
+            (
+                {"news": late_rows},
+                200,
+                cutoff + timedelta(seconds=seconds_after_cutoff),
+            ),
+        )
+    )
+    monkeypatch.setattr(sources, "credential_names", lambda: ("key", "secret"))
+    monkeypatch.setattr(sources, "_alpaca_json_timed", lambda *a: next(pages))
+    rows, gap = historical._news_for_windows(("AAPL",), {"case": window})
+    assert len(rows) == 1
+    if seconds_after_cutoff:
+        assert gap is not None and "cutoff" in gap.lower()
+    else:
+        assert gap is None
+
+
 def test_news_without_receipt_is_a_gap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sources, "credential_names", lambda: ("key", "secret"))
     monkeypatch.setattr(
