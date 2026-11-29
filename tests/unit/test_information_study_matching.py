@@ -9,11 +9,20 @@ from test_manager_cycle import OPEN, _packet
 
 from drift.information.study_execution import configure_exploratory_costs
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.models import BenchmarkPoint, EvidenceItem
+from drift.manager.models import CENT_BASIS_ALLOCATION, BenchmarkPoint, EvidenceItem
 from drift.manager.service import PortfolioManager
 
 
-def _books(tmp_path, *, extra=(), bps=10, no_prices=False, benchmark=()):
+def _books(
+    tmp_path,
+    *,
+    extra=(),
+    bps=10,
+    no_prices=False,
+    benchmark=(),
+    left_cent=False,
+    right_cent=False,
+):
     left = tmp_path / "left"
     right = tmp_path / "right"
     left.mkdir()
@@ -28,11 +37,22 @@ def _books(tmp_path, *, extra=(), bps=10, no_prices=False, benchmark=()):
                 )
             }
         )
-    PortfolioManager.open(a, packet, _study_mandate())
+    left_packet = packet.model_copy(
+        update={
+            "limitations": packet.limitations
+            + ((CENT_BASIS_ALLOCATION,) if left_cent else ())
+        }
+    )
+    PortfolioManager.open(a, left_packet, _study_mandate())
     PortfolioManager.open(
         b,
         packet.model_copy(
-            update={"evidence": packet.evidence + extra, "benchmark": benchmark}
+            update={
+                "evidence": packet.evidence + extra,
+                "benchmark": benchmark,
+                "limitations": packet.limitations
+                + ((CENT_BASIS_ALLOCATION,) if right_cent else ()),
+            }
         ),
         _study_mandate(),
     )
@@ -154,3 +174,24 @@ def test_visible_benchmark_difference_is_a_mismatch(tmp_path):
     result = compare_price_inputs(left, right, CUTOFF)
     assert result["status"] == "mismatch"
     assert "visible benchmark inputs differ" in result["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("left_cent", "right_cent", "expected"),
+    [
+        (False, True, "mismatch"),
+        (True, False, "mismatch"),
+        (True, True, "matched_provisional"),
+        (False, False, "matched_provisional"),
+    ],
+)
+def test_effective_partial_sale_basis_rule_must_match(
+    tmp_path, left_cent, right_cent, expected
+):
+    from drift.information.study_matching import compare_price_inputs
+
+    left, right = _books(tmp_path, left_cent=left_cent, right_cent=right_cent)
+    result = compare_price_inputs(left, right, CUTOFF)
+    assert result["status"] == expected
+    if left_cent != right_cent:
+        assert "partial-sale accounting rules differ" in result["reasons"]

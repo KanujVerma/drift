@@ -12,7 +12,11 @@ from pathlib import Path
 from drift.information.decision import _book
 from drift.information.study_execution import _cost_profile
 from drift.manager.book import identity_hash, packet_through, replay
-from drift.manager.models import INFORMATION_POST_CLOSE, ResearchPacket
+from drift.manager.models import (
+    CENT_BASIS_ALLOCATION,
+    INFORMATION_POST_CLOSE,
+    ResearchPacket,
+)
 from drift.manager.service import _require_study_isolation, _study_review_session
 
 _QUALITY_SOURCES = frozenset({"alpaca-trade-invalidation", "alpaca-corporate-action"})
@@ -89,6 +93,10 @@ def compare_price_inputs(
         b.settlement_only_dates,
     ):
         differences.append("opening terms or calendar differ")
+    if (CENT_BASIS_ALLOCATION in a.limitations) != (
+        CENT_BASIS_ALLOCATION in b.limitations
+    ):
+        differences.append("partial-sale accounting rules differ")
     if left_profile != right_profile:
         differences.append("cost scenarios or feeds differ")
     if prices_a != prices_b:
