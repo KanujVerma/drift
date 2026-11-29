@@ -163,8 +163,7 @@ def test_sec_primary_text_becomes_available_only_after_its_own_receipt(tmp_path)
     assert after["evidence"][0]["received_at"] == later.isoformat()
 
 
-@pytest.mark.parametrize("identical_bytes", [False, True])
-def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path, identical_bytes):
+def test_exhibit_refusal_preserves_primary_filing_history(tmp_path):
     import json
     from datetime import timedelta
 
@@ -190,16 +189,9 @@ def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path, identical_b
         b'<table><tr><td>99.1</td><td><a href="ex99.htm">'
         b"Press release</a></td></tr></table></body></html>"
     )
-    exhibit = (
-        filing
-        if identical_bytes
-        else b"<html><body>Issuer reports quarterly revenue of $10.</body></html>"
-    )
 
     def respond(request):
-        return httpx.Response(
-            200, content=exhibit if request.url.path.endswith("ex99.htm") else filing
-        )
+        return httpx.Response(200, content=filing)
 
     with (
         Store(tmp_path / "research.sqlite") as store,
@@ -217,13 +209,14 @@ def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path, identical_b
             clock=lambda: first,
         )
         before = review(store, first, "reassessment", event_id=events[0].event_id)
-        collect_sec_exhibit(
-            store,
-            events[0].event_id,
-            client=client,
-            contact="qa@university.edu",
-            clock=lambda: second,
-        )
+        with pytest.raises(ValueError, match="rights"):
+            collect_sec_exhibit(
+                store,
+                events[0].event_id,
+                client=client,
+                contact="qa@university.edu",
+                clock=lambda: second,
+            )
         after = review(store, second, "reassessment", event_id=events[0].event_id)
         third = when + timedelta(minutes=3)
         collect_sec_text(
@@ -234,15 +227,36 @@ def test_exhibit_has_distinct_receipt_and_preserves_parent(tmp_path, identical_b
             clock=lambda: third,
         )
         revisited = review(store, third, "reassessment", event_id=events[0].event_id)
-    parent = before["evidence"][0]["receipt_key_sha256"]
     result = after["evidence"][0]
-    assert result["parent_receipt_key_sha256"] == parent
-    assert result["received_at"] == second.isoformat()
-    assert "quarterly revenue" in result["summary"]
+    assert result == before["evidence"][0]
     assert revisited["evidence"][0]["limitations"].startswith(
         "Primary filing excerpt only"
     )
     assert revisited["evidence"][0]["received_at"] == third.isoformat()
+
+
+def test_exhibit_collection_refuses_before_network_without_rights(tmp_path):
+    from drift.information.collect import collect_sec_exhibit
+
+    calls = []
+    with (
+        Store(tmp_path / "research.sqlite") as store,
+        httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: calls.append(request) or httpx.Response(200)
+            )
+        ) as client,
+    ):
+        before = store.db.execute("SELECT count(*) FROM receipts").fetchone()
+        with pytest.raises(ValueError, match="rights"):
+            collect_sec_exhibit(
+                store,
+                "sec:AAPL:0000320193-26-000001",
+                client=client,
+                contact="qa@university.edu",
+            )
+        assert store.db.execute("SELECT count(*) FROM receipts").fetchone() == before
+    assert calls == []
 
 
 def test_exhibit_selection_requires_99_1_row():
@@ -517,7 +531,7 @@ def test_sec_archive_cannot_borrow_another_issuers_manifest(tmp_path):
             store.record("sec", json.dumps(page).encode(), now, (forged,))
 
 
-def test_archived_sec_filing_and_exhibit_remain_bound_to_issuer_manifest(tmp_path):
+def test_archived_sec_filing_remains_bound_to_issuer_manifest(tmp_path):
     from datetime import timedelta
 
     from drift.information.collect import (
@@ -582,15 +596,16 @@ def test_archived_sec_filing_and_exhibit_remain_bound_to_issuer_manifest(tmp_pat
             contact="qa@university.edu",
             clock=lambda: first,
         )
-        collect_sec_exhibit(
-            store,
-            event_id,
-            client=client,
-            contact="qa@university.edu",
-            clock=lambda: second,
-        )
+        with pytest.raises(ValueError, match="rights"):
+            collect_sec_exhibit(
+                store,
+                event_id,
+                client=client,
+                contact="qa@university.edu",
+                clock=lambda: second,
+            )
         item = review(store, second, "reassessment", event_id=event_id)["evidence"][0]
-        assert "Issuer revenue $10" in item["summary"]
+        assert item["limitations"].startswith("Primary filing excerpt only")
 
 
 def test_sec_history_refuses_cursor_without_page_receipt(tmp_path):

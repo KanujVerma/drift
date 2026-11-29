@@ -12,7 +12,6 @@ uv run python -m drift.information --state /path/to/new-research-state collect b
 uv run python -m drift.information --state /path/to/new-research-state collect sec --symbol AAPL
 uv run python -m drift.information --state /path/to/new-research-state collect-sec-history --symbol AAPL --max-pages 5
 uv run python -m drift.information --state /path/to/new-research-state collect-filing --event-id sec:AAPL:ACCESSION
-uv run python -m drift.information --state /path/to/new-research-state collect-exhibit --event-id sec:AAPL:ACCESSION
 uv run python -m drift.information --state /path/to/new-research-state changes --since 2026-11-29T10:00:00+00:00
 uv run python -m drift.information --state /path/to/new-research-state review --mode daily --context /path/to/synthetic-context.json
 uv run python -m drift.information --state /path/to/new-research-state review --mode reassessment --event-id sec:AAPL:ACCESSION --context /path/to/synthetic-context.json
@@ -44,10 +43,12 @@ configured issuer; archive pages are linked to that manifest and expected page
 name. Archive page bodies may not independently identify the issuer, and hashes
 are not provider authentication. The SEC user agent requires a real operational
 contact before unattended requests.
-The separate filing and exhibit commands require an already received event and
-an unambiguous Exhibit 99.1 press-release link in the primary filing. They
-record separate receipts and use bounded excerpts, which may omit important
-context. They do not claim that SEC acceptance is publication or establish
+The filing command requires an already received event and records a receipt.
+Its bounded excerpt may omit important context. Exhibit collection is disabled
+until the rights to retain and use issuer-supplied content are established.
+The low-level store is not a general rights-enforcement boundary: establish
+rights for each source and permitted use before collecting or retaining bytes.
+The workflow does not claim that SEC acceptance is publication or establish
 prior byte availability. The BLS CPI and Fed monetary RSS/Atom feeds contain a
 bounded set of current entries, not complete archives. BLS feed timestamps are
 not verified release times. Revisions to BLS data require retained vintage
