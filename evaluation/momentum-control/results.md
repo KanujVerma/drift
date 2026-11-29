@@ -1,5 +1,7 @@
 # Exploratory monthly momentum controls
 
+**Historical, superseded output:** the table below double-counted ambiguous LIN dividend records in the 2023 momentum book. Do not use it as a corrected result. See the [identity sensitivity](identity-sensitivity.md) and the separately retained corrected diagnostic.
+
 The fixed [protocol](protocol.md) was committed at `b3e5f49c` before the
 return paths were retrieved. Its SHA-256 is
 `e5a6a9b9c099eab80c9ee93f1232a13ecbddc214d16beae0f7b82fe4ff2a0fe5`.

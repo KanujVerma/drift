@@ -51,6 +51,23 @@ def test_open_purchase_on_ex_date_has_no_dividend_entitlement() -> None:
     assert result["ending_equity"] == Decimal("9999")
 
 
+def test_ambiguous_same_day_dividends_are_not_double_credited() -> None:
+    bars = {"SPY": {"2023-01-03": ("100", "100"), "2023-01-04": ("100", "100")}}
+    dividend = {
+        "type": "dividend",
+        "symbol": "SPY",
+        "ex_date": "2023-01-04",
+        "payable_date": "2023-01-10",
+        "rate": "1",
+    }
+    result = simulate(bars, bars, [dividend, dict(dividend)], 2023, "limited_spy", 0)
+    assert result["indeterminate"]
+    assert result["receivable"] == 0
+    assert any(
+        "ambiguous" in warning and "SPY" in warning for warning in result["warnings"]
+    )
+
+
 def test_rank_does_not_use_a_price_after_the_signal_cutoff() -> None:
     adjusted = {
         "AAPL": {"2022-01-31": ("10", "10"), "2022-12-30": ("20", "20")},
@@ -60,6 +77,33 @@ def test_rank_does_not_use_a_price_after_the_signal_cutoff() -> None:
     adjusted["MSFT"]["2023-02-01"] = ("1000", "1000")
     assert before == ["AAPL", "MSFT"]
     assert _rank(adjusted, date(2023, 1, 31)) == before
+
+
+def test_restricted_cohort_excludes_unverified_identity_from_ranking() -> None:
+    adjusted = {
+        "LIN": {"2022-01-31": ("10", "10"), "2022-12-30": ("30", "30")},
+        "AAPL": {"2022-01-31": ("10", "10"), "2022-12-30": ("20", "20")},
+    }
+    assert _rank(adjusted, date(2023, 1, 31), cohort=("AAPL",)) == ["AAPL"]
+
+
+def test_restricted_cohort_excludes_identity_from_book_and_warnings() -> None:
+    bars = {
+        symbol: {
+            "2021-12-31": ("10", "10"),
+            "2022-11-30": ("12", "12"),
+            "2022-12-30": ("13", "13"),
+            "2023-01-03": ("13", "13"),
+            "2023-03-01": ("13", "13"),
+        }
+        for symbol in COHORT
+    }
+    cohort = tuple(symbol for symbol in COHORT if symbol != "LIN")
+    actions = [{"type": "unresolved", "symbol": "LIN", "ex_date": "2023-03-01"}]
+    result = simulate(bars, bars, actions, 2023, "momentum", 0, cohort)
+    assert result["fills"] > 0
+    assert all(fill["symbol"] != "LIN" for fill in result["transactions"])
+    assert not any("LIN identity" in warning for warning in result["warnings"])
 
 
 def test_one_missing_rank_endpoint_is_reported_when_other_names_can_trade() -> None:

@@ -7,6 +7,7 @@ import calendar
 import hashlib
 import json
 from bisect import bisect_right
+from collections import Counter
 from datetime import date
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
@@ -56,10 +57,11 @@ def _rank(
     adjusted: dict[str, dict[str, tuple[str, str]]],
     when: date,
     missing: list[str] | None = None,
+    cohort: tuple[str, ...] = COHORT,
 ) -> list[str]:
     start, end = _month_before(when, 12), _month_before(when, 1)
     ranked = []
-    for symbol in COHORT:
+    for symbol in cohort:
         rows = adjusted.get(symbol, {})
         old = _price_at_or_before(rows, start)
         recent = _price_at_or_before(rows, end)
@@ -77,6 +79,7 @@ def simulate(
     year: int,
     strategy: str,
     basis_points: int,
+    cohort: tuple[str, ...] = COHORT,
 ) -> dict[str, Any]:
     """Simulate an annual book with next-open fills and dividend receivables."""
     if strategy not in {
@@ -106,11 +109,16 @@ def simulate(
     first = True
     pending: list[str] | None = None
     before_days = sorted(day for day in raw.get("SPY", {}) if day < days[0])
+    dividend_counts = Counter(
+        (action["symbol"], action["ex_date"])
+        for action in actions
+        if action["type"] == "dividend"
+    )
 
     def rank_with_gaps(when: date) -> list[str]:
         nonlocal indeterminate
         missing: list[str] = []
-        ranked = _rank(adjusted, when, missing)
+        ranked = _rank(adjusted, when, missing, cohort)
         if missing:
             warnings.add(f"missing momentum endpoints at {when}: {', '.join(missing)}")
             indeterminate = True
@@ -165,10 +173,15 @@ def simulate(
     for index, day in enumerate(days):
         for action in actions:
             if action["type"] == "unresolved":
-                if strategy == "momentum" and action["ex_date"][:4] in {
-                    str(year),
-                    str(year - 1),
-                }:
+                if (
+                    strategy == "momentum"
+                    and action["symbol"] in cohort
+                    and action["ex_date"][:4]
+                    in {
+                        str(year),
+                        str(year - 1),
+                    }
+                ):
                     warnings.add(
                         f"unresolved {action['symbol']} identity action "
                         "may affect momentum signals"
@@ -197,6 +210,12 @@ def simulate(
                     )
                 holdings[symbol] = int(new)
             elif action["type"] == "dividend":
+                if dividend_counts[(symbol, day)] > 1:
+                    warnings.add(
+                        f"ambiguous {symbol} dividends on {day}; none credited"
+                    )
+                    indeterminate = True
+                    continue
                 receivables.append(
                     (action["payable_date"], D(qty) * D(action["rate"]), symbol)
                 )
@@ -399,10 +418,20 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--exclude-lin",
+        action="store_true",
+        help="Use the post-hoc identity sensitivity cohort in every year",
+    )
     args = parser.parse_args()
     raw, adjusted, actions, hashes = _load_inputs(args.inputs)
+    cohort = (
+        tuple(symbol for symbol in COHORT if symbol != "LIN")
+        if args.exclude_lin
+        else COHORT
+    )
     results = [
-        simulate(raw, adjusted, actions, year, strategy, bps)
+        simulate(raw, adjusted, actions, year, strategy, bps, cohort)
         for year in (2021, 2022, 2023, 2024)
         for strategy in (
             "cash",
@@ -417,6 +446,7 @@ def main() -> None:
         json.dumps(
             {
                 "protocol": "evaluation/momentum-control/protocol.md",
+                "momentum_cohort": cohort,
                 "input_sha256": hashes,
                 "results": results,
             },
