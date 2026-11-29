@@ -107,3 +107,111 @@ def test_shared_budget_copy_cannot_be_used_as_a_fresh_authority(tmp_path):
     with pytest.raises(ValueError, match="authority"):
         reserve_pair_attempt(clone, "price", CUTOFF)
     assert reserve_pair_attempt(budget, "price", CUTOFF)["arm"] == "price"
+
+
+def test_shared_budget_refuses_missing_unique_constraint(tmp_path):
+    import sqlite3
+
+    from drift.information.paired_budget import create_budget, reserve_pair_attempt
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    with sqlite3.connect(budget) as db:
+        db.execute("DROP TABLE attempts")
+        db.execute(
+            "CREATE TABLE attempts (day TEXT NOT NULL, arm TEXT NOT NULL, "
+            "review_hash TEXT NOT NULL, attempt_hash TEXT NOT NULL, "
+            "context_hash TEXT NOT NULL)"
+        )
+    with pytest.raises(ValueError, match="schema"):
+        reserve_pair_attempt(budget, "price", CUTOFF)
+
+
+def test_shared_budget_holds_book_write_lock_until_commit(tmp_path, monkeypatch):
+    import threading
+
+    from drift.information import paired_budget
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import REFLECTION, append_manager_event
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    paired_budget.create_budget(budget, research_book=a, price_book=b)
+    original = paired_budget._book_identity
+    completed = threading.Event()
+    calls = 0
+    writers = []
+    errors = []
+
+    def write_event():
+        try:
+            ledger = SQLiteLedger(b, create_schema=False)
+            events = ledger.verified_events()
+            append_manager_event(
+                ledger,
+                book_id=events[0].entity_id,
+                event_type=REFLECTION,
+                dedup_key="concurrent-test",
+                timestamp=CUTOFF + timedelta(seconds=2),
+                payload={},
+                expected_previous_hash=events[-1].event_hash,
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    def identity_with_writer(path):
+        nonlocal calls
+        calls += 1
+        result = original(path)
+        if calls == 3:
+            writer = threading.Thread(target=write_event)
+            writers.append(writer)
+            writer.start()
+            assert not completed.wait(0.3), "ledger changed before budget commit"
+        return result
+
+    monkeypatch.setattr(paired_budget, "_book_identity", identity_with_writer)
+    try:
+        paired_budget.reserve_pair_attempt(budget, "price", CUTOFF)
+    finally:
+        for writer in writers:
+            writer.join(timeout=10)
+    assert completed.is_set()
+    assert not errors
+
+
+@pytest.mark.parametrize(
+    "sql", ["DELETE FROM attempts", "UPDATE attempts SET arm = 'research'"]
+)
+def test_shared_attempts_cannot_be_deleted_or_rewritten(tmp_path, sql):
+    import sqlite3
+
+    from drift.information.paired_budget import create_budget, reserve_pair_attempt
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    reserve_pair_attempt(budget, "price", CUTOFF)
+    with sqlite3.connect(budget) as db, pytest.raises(sqlite3.IntegrityError):
+        db.execute(sql)
+    with pytest.raises(ValueError, match="already"):
+        reserve_pair_attempt(budget, "price", CUTOFF)
+
+
+def test_shared_attempt_cannot_be_replaced_by_insert(tmp_path):
+    import sqlite3
+
+    from drift.information.paired_budget import create_budget, reserve_pair_attempt
+
+    a, b = _reserved_books(tmp_path)
+    budget = tmp_path / "budget.sqlite"
+    create_budget(budget, research_book=a, price_book=b)
+    reserve_pair_attempt(budget, "price", CUTOFF)
+    with sqlite3.connect(budget) as db, pytest.raises(sqlite3.IntegrityError):
+        db.execute(
+            "INSERT OR REPLACE INTO attempts VALUES (?, ?, ?, ?, ?)",
+            (CUTOFF.date().isoformat(), "price", "fake", "fake", "fake"),
+        )

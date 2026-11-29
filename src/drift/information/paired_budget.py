@@ -25,6 +25,55 @@ from drift.manager.models import INFORMATION_POST_CLOSE
 
 Arm = Literal["research", "price"]
 
+_TABLES = {
+    "books": (
+        "CREATE TABLE books (arm TEXT PRIMARY KEY, path TEXT NOT NULL, "
+        "device INTEGER NOT NULL, inode INTEGER NOT NULL, opening TEXT NOT NULL)"
+    ),
+    "attempts": (
+        "CREATE TABLE attempts (day TEXT NOT NULL, arm TEXT NOT NULL, "
+        "review_hash TEXT NOT NULL, attempt_hash TEXT NOT NULL, "
+        "context_hash TEXT NOT NULL, PRIMARY KEY (day, arm))"
+    ),
+    "authority": (
+        "CREATE TABLE authority (path TEXT NOT NULL, device INTEGER NOT NULL, "
+        "inode INTEGER NOT NULL)"
+    ),
+}
+_TRIGGERS = {
+    f"{table}_no_{operation.lower()}": (
+        table,
+        f"CREATE TRIGGER {table}_no_{operation.lower()} "
+        f"BEFORE {operation} ON {table} BEGIN "
+        "SELECT RAISE(ABORT, 'budget is append-only'); END",
+    )
+    for table, operations in {
+        "books": ("INSERT", "UPDATE", "DELETE"),
+        "authority": ("INSERT", "UPDATE", "DELETE"),
+        "attempts": ("UPDATE", "DELETE"),
+    }.items()
+    for operation in operations
+}
+_TRIGGERS["attempts_no_replace"] = (
+    "attempts",
+    "CREATE TRIGGER attempts_no_replace BEFORE INSERT ON attempts "
+    "WHEN EXISTS (SELECT 1 FROM attempts WHERE day = NEW.day AND arm = NEW.arm) "
+    "BEGIN SELECT RAISE(ABORT, 'budget is append-only'); END",
+)
+
+
+def _verify_budget_schema(db: sqlite3.Connection) -> None:
+    rows = db.execute(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema "
+        "WHERE name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    expected = {("table", name, name, sql) for name, sql in _TABLES.items()}
+    expected |= {
+        ("trigger", name, table, sql) for name, (table, sql) in _TRIGGERS.items()
+    }
+    if set(rows) != expected:
+        raise ValueError("invalid budget schema")
+
 
 def _book_identity(path: Path) -> tuple[str, int, int, str]:
     path = path.resolve(strict=True)
@@ -70,20 +119,8 @@ def create_budget(path: Path, *, research_book: Path, price_book: Path) -> None:
         with db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "CREATE TABLE books (arm TEXT PRIMARY KEY, path TEXT NOT NULL, "
-                "device INTEGER NOT NULL, inode INTEGER NOT NULL, "
-                "opening TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE attempts (day TEXT NOT NULL, arm TEXT NOT NULL, "
-                "review_hash TEXT NOT NULL, attempt_hash TEXT NOT NULL, "
-                "context_hash TEXT NOT NULL, PRIMARY KEY (day, arm))"
-            )
-            db.execute(
-                "CREATE TABLE authority (path TEXT NOT NULL, device INTEGER NOT NULL, "
-                "inode INTEGER NOT NULL)"
-            )
+            for sql in _TABLES.values():
+                db.execute(sql)
             db.execute(
                 "INSERT INTO authority VALUES (?, ?, ?)",
                 (str(path.resolve()), info.st_dev, info.st_ino),
@@ -92,6 +129,8 @@ def create_budget(path: Path, *, research_book: Path, price_book: Path) -> None:
                 "INSERT INTO books VALUES (?, ?, ?, ?, ?)",
                 [("research", *research), ("price", *price)],
             )
+            for _, sql in _TRIGGERS.values():
+                db.execute(sql)
 
 
 def reserve_pair_attempt(path: Path, arm: Arm, cutoff: datetime) -> dict[str, str]:
@@ -103,17 +142,29 @@ def reserve_pair_attempt(path: Path, arm: Arm, cutoff: datetime) -> dict[str, st
     cutoff = cutoff.astimezone(UTC)
     with closing(_open_budget(path)) as db, db:
         db.execute("PRAGMA synchronous=FULL")
-        db.execute("BEGIN IMMEDIATE")
-        info = path.stat()
-        authority = db.execute("SELECT path, device, inode FROM authority").fetchall()
-        if authority != [(str(path.resolve()), info.st_dev, info.st_ino)]:
-            raise ValueError("budget authority changed")
+        _verify_budget_schema(db)
         row = db.execute(
             "SELECT path, device, inode, opening FROM books WHERE arm = ?", (arm,)
         ).fetchone()
         if row is None:
             raise ValueError("budget arm is missing")
         book_path = Path(row[0])
+        if _book_identity(book_path) != tuple(row):
+            raise ValueError("registered study book changed")
+        db.execute(
+            "ATTACH DATABASE ? AS study_book", (book_path.as_uri() + "?mode=rw",)
+        )
+        db.execute("BEGIN IMMEDIATE")
+        _verify_budget_schema(db)
+        info = path.stat()
+        authority = db.execute("SELECT path, device, inode FROM authority").fetchall()
+        if authority != [(str(path.resolve()), info.st_dev, info.st_ino)]:
+            raise ValueError("budget authority changed")
+        current_row = db.execute(
+            "SELECT path, device, inode, opening FROM books WHERE arm = ?", (arm,)
+        ).fetchone()
+        if current_row != row:
+            raise ValueError("budget arm changed")
         if _book_identity(book_path) != tuple(row):
             raise ValueError("registered study book changed")
         ledger, _ = _book(book_path)
