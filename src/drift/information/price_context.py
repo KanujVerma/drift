@@ -24,6 +24,11 @@ def price_context(book_path: Path, cutoff: datetime) -> dict[str, object]:
     events = ledger.verified_events()
     packet, mandate, *_ = replay(events)
     _require_study_isolation(mandate, ledger.path)
+    if (
+        events[0].timestamp != packet.sessions[0].opened_at
+        or events[0].timestamp > cutoff
+    ):
+        raise ValueError("invalid or future opening event")
     if INFORMATION_POST_CLOSE not in mandate.acknowledgements:
         raise ValueError("isolated study mandate required")
     if _study_review_session(packet, mandate, cutoff, ledger.path) is None:

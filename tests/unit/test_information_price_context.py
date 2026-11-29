@@ -65,3 +65,47 @@ def test_price_view_rejects_ambiguous_identical_price_rows(tmp_path):
     _, book = _books(tmp_path, extra=(first, second))
     with pytest.raises(ValueError, match="duplicate"):
         price_context(book, CUTOFF)
+
+
+def test_price_view_refuses_opening_event_after_cutoff(tmp_path):
+    import pytest
+
+    from drift.information.price_context import price_context
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import append_manager_event, thaw
+
+    original, _ = _books(tmp_path)
+    opening = SQLiteLedger.open_existing(original).verified_events()[0]
+    path = tmp_path / "future-opening.sqlite"
+    ledger = SQLiteLedger(path)
+    append_manager_event(
+        ledger,
+        book_id=opening.entity_id,
+        event_type=opening.event_type,
+        dedup_key=opening.deduplication_key,
+        timestamp=CUTOFF + timedelta(seconds=1),
+        payload=thaw(opening.payload),
+    )
+    with pytest.raises(ValueError, match="opening"):
+        price_context(path, CUTOFF)
+
+
+def test_equivalent_timestamp_offsets_are_duplicate_prices(tmp_path):
+    from datetime import timezone
+
+    import pytest
+
+    from drift.information.price_context import price_context
+
+    first = _extra().model_copy(update={"evidence_id": "first"})
+    offset = timezone(timedelta(hours=-5))
+    second = first.model_copy(
+        update={
+            "evidence_id": "second",
+            "observed_at": first.observed_at.astimezone(offset),
+            "available_at": first.available_at.astimezone(offset),
+        }
+    )
+    _, book = _books(tmp_path, extra=(first, second))
+    with pytest.raises(ValueError, match="duplicate"):
+        price_context(book, CUTOFF)
