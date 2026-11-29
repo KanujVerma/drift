@@ -416,7 +416,14 @@ def texts_for_window(
         headlines.sort(key=lambda item: item.observed_at)
         kept.extend(_latest_by_concept(fundamentals))
         kept.extend(filings[-3:])
-        kept.extend(headlines[-3:])
+        # A later receipt must not displace a headline eligible at an earlier
+        # review. Keep the latest candidates visible at each session boundary.
+        for day in (window.warmup_day, *window.decision_days, window.settlement_day):
+            for cutoff in (open_time(day), decision_time(day)):
+                visible = [
+                    item for item in headlines if _ready_at(item, window) <= cutoff
+                ]
+                kept.extend(visible[-3:])
     kept.extend(during)
     unique: dict[str, TextInput] = {}
     for item in kept:
