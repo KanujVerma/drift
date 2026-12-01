@@ -16,10 +16,13 @@ from pathlib import Path
 from typing import Literal, cast
 from uuid import UUID
 
-from drift.domain.events import AuditEvent
+from drift.domain.common import ImmutableJSON
+from drift.domain.events import AuditEvent, UnsignedAuditEvent
+from drift.ledger.hashing import build_audit_event
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     DECISION,
+    ENTITY_TYPE,
     FILL,
     INGEST,
     PROSPECTIVE_CA_STATUS,
@@ -29,6 +32,10 @@ from drift.manager.book import (
     PROSPECTIVE_REQUEST_COMPLETION,
     PROSPECTIVE_REVIEW,
     PROSPECTIVE_SEAL,
+    PROSPECTIVE_STAGE,
+    PROSPECTIVE_SUPERVISION_ENABLED,
+    PROSPECTIVE_SUPERVISOR_REVIEW,
+    SCHEMA_VERSION,
     append_manager_event,
     packet_through,
     replay,
@@ -469,7 +476,7 @@ def pending_observation_reviews(state: Path) -> list[str]:
         if not events:
             raise ValueError(f"{name} ledger is empty")
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
-        resolved = set(barriers) | _expired_review_ids(events)
+        resolved = set(barriers) | _resolved_review_ids(events)
         for event in events:
             if event.event_type != PROSPECTIVE_REVIEW:
                 continue
@@ -630,7 +637,7 @@ def pending_reviews_expired(state: Path, names: list[str], now: datetime) -> boo
         ledger = SQLiteLedger(root / f"{name}.sqlite", create_schema=False)
         events = ledger.verified_events()
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
-        resolved = set(barriers) | _expired_review_ids(events)
+        resolved = set(barriers) | _resolved_review_ids(events)
         pending = [
             event
             for event in events
@@ -652,6 +659,212 @@ def _review_context_time(event: AuditEvent) -> datetime:
     if value.tzinfo is None or value > event.timestamp:
         raise ValueError("review context timestamp follows its record")
     return value.astimezone(UTC)
+
+
+def _require_live_review(review: AuditEvent, decision_at: datetime) -> None:
+    """Check wall time for a new decision, independently of supplied timestamps."""
+    now = datetime.now(UTC)
+    if (
+        now < max(review.timestamp, decision_at)
+        or observation_date(now) != observation_date(review.timestamp)
+        or submission_is_late(review.timestamp, now)
+    ):
+        raise ValueError("submission is outside the review session")
+
+
+def _valid_direct_runtime_evidence(evidence: dict[str, Json], review_hash: str) -> bool:
+    fixed = {
+        "route": "chatgpt-plan-responses",
+        "requested_model": "gpt-6.2-sol",
+        "observed_model": "gpt-6.2-sol",
+        "requested_effort": "xhigh",
+        "observed_effort": "xhigh",
+        "review_hash": review_hash,
+    }
+    response_id = evidence.get("response_id")
+    client_id = evidence.get("client_id")
+    subject = evidence.get("account_subject_sha256")
+    return (
+        all(evidence.get(key) == value for key, value in fixed.items())
+        and set(evidence)
+        == set(fixed) | {"response_id", "account_subject_sha256", "client_id"}
+        and isinstance(response_id, str)
+        and bool(response_id)
+        and len(response_id) <= 200
+        and isinstance(client_id, str)
+        and client_id.startswith("oaiapp_")
+        and isinstance(subject, str)
+        and len(subject) == 64
+        and all(c in "0123456789abcdef" for c in subject)
+    )
+
+
+def _rejection_stage_provenance_matches(
+    events: tuple[AuditEvent, ...],
+    review: AuditEvent,
+    stage: AuditEvent,
+    raw: dict[str, Json],
+) -> bool:
+    """A direct-request stage must retain its unique completed request chain."""
+    identifier = raw.get("proposal_id")
+    if not isinstance(identifier, str):
+        return False
+    stage_data = thaw(stage.payload)
+    attempts = [
+        e
+        for e in events
+        if e.deduplication_key == f"prospective-request-attempt:{identifier}"
+        or (
+            e.event_type == PROSPECTIVE_REQUEST_ATTEMPT
+            and (
+                thaw(e.payload).get("proposal_id") == identifier
+                or thaw(e.payload).get("review_hash") == review.event_hash
+            )
+        )
+    ]
+    completions = [
+        e
+        for e in events
+        if e.deduplication_key == f"prospective-request-completion:{identifier}"
+        or (
+            e.event_type == PROSPECTIVE_REQUEST_COMPLETION
+            and (
+                thaw(e.payload).get("proposal_id") == identifier
+                or thaw(e.payload).get("review_hash") == review.event_hash
+                or any(
+                    thaw(e.payload).get("attempt_hash") == a.event_hash
+                    for a in attempts
+                )
+            )
+        )
+    ]
+    if not attempts and not completions:
+        return (
+            "completion_hash" not in stage_data and "runtime_evidence" not in stage_data
+        )
+    if len(attempts) != 1 or len(completions) != 1:
+        return False
+    attempt, completion = attempts[0], completions[0]
+    attempt_data = thaw(attempt.payload)
+    completion_data = thaw(completion.payload)
+    evidence = stage_data.get("runtime_evidence")
+    return (
+        isinstance(evidence, dict)
+        and thaw(review.payload).get("model_identity") == MODELS["sol"]
+        and _valid_direct_runtime_evidence(evidence, review.event_hash)
+        and attempt.event_type == PROSPECTIVE_REQUEST_ATTEMPT
+        and completion.event_type == PROSPECTIVE_REQUEST_COMPLETION
+        and attempt.deduplication_key == f"prospective-request-attempt:{identifier}"
+        and completion.deduplication_key
+        == f"prospective-request-completion:{identifier}"
+        and events.index(review)
+        < events.index(attempt)
+        < events.index(completion)
+        < events.index(stage)
+        and review.timestamp
+        <= attempt.timestamp
+        <= completion.timestamp
+        <= stage.timestamp
+        and attempt_data
+        == {
+            "proposal_id": identifier,
+            "review_hash": review.event_hash,
+            "route": evidence["route"],
+            "account_subject_sha256": evidence["account_subject_sha256"],
+            "client_id": evidence["client_id"],
+        }
+        and completion_data
+        == {
+            "proposal_id": identifier,
+            "review_hash": review.event_hash,
+            "attempt_hash": attempt.event_hash,
+            "proposal": raw,
+            "runtime_evidence": evidence,
+        }
+        and stage_data.get("completion_hash") == completion.event_hash
+    )
+
+
+def _rejected_review_ids(events: tuple[AuditEvent, ...]) -> set[str]:
+    """Validate explicit supervisor rejections as terminal, without decisions."""
+    rejected: set[str] = set()
+    for index, event in enumerate(events):
+        data = thaw(event.payload)
+        if (
+            event.event_type != PROSPECTIVE_SUPERVISOR_REVIEW
+            or data.get("decision") != "reject"
+        ):
+            continue
+        stage = next(
+            (
+                item
+                for item in events[:index]
+                if item.event_hash == data.get("stage_hash")
+            ),
+            None,
+        )
+        stage_data = thaw(stage.payload) if stage is not None else {}
+        raw = stage_data.get("proposal")
+        review = next(
+            (
+                item
+                for item in events[:index]
+                if item.event_hash == stage_data.get("review_hash")
+            ),
+            None,
+        )
+        if (
+            stage is None
+            or stage.event_type != PROSPECTIVE_STAGE
+            or review is None
+            or review.event_type != PROSPECTIVE_REVIEW
+            or not isinstance(raw, dict)
+        ):
+            raise ValueError("invalid supervisor rejection record")
+        try:
+            proposal = InvestmentProposal.model_validate_json(json.dumps(raw))
+        except ValueError as error:
+            raise ValueError("invalid supervisor rejection proposal") from error
+        identifier = str(proposal.proposal_id)
+        if (
+            identifier in rejected
+            or review.deduplication_key != f"prospective-review:{identifier}"
+            or stage.deduplication_key != f"prospective-stage:{identifier}"
+            or event.deduplication_key != f"prospective-supervisor-review:{identifier}"
+            or thaw(review.payload).get("proposal_id") != identifier
+            or proposal.as_of != _review_context_time(review)
+            or proposal.model_identity != thaw(review.payload).get("model_identity")
+            or proposal.inference != "native_supervised"
+            or not _rejection_stage_provenance_matches(events, review, stage, raw)
+            or not events.index(review) < events.index(stage) < index
+            or not review.timestamp <= stage.timestamp <= event.timestamp
+            or observation_date(event.timestamp) != observation_date(review.timestamp)
+            or submission_is_late(review.timestamp, event.timestamp)
+            or not isinstance(data.get("actor"), str)
+            or not str(data["actor"]).strip()
+            or not isinstance(data.get("rationale"), str)
+            or not str(data["rationale"]).strip()
+            or not isinstance(data.get("citations"), dict)
+        ):
+            raise ValueError("invalid supervisor rejection record")
+        for item in events:
+            payload = thaw(item.payload)
+            proposal_data = payload.get("proposal")
+            if (
+                item.event_type in (PROSPECTIVE_INTENT, DECISION)
+                and isinstance(proposal_data, dict)
+                and proposal_data.get("proposal_id") == identifier
+            ) or (
+                item.event_type in (PROSPECTIVE_SEAL, PROSPECTIVE_EXPIRED)
+                and payload.get("proposal_id") == identifier
+            ):
+                raise ValueError("rejected review has incompatible submission activity")
+        rejected.add(identifier)
+    return rejected
+
+
+def _resolved_review_ids(events: tuple[AuditEvent, ...]) -> set[str]:
+    return _expired_review_ids(events) | _rejected_review_ids(events)
 
 
 def _expired_review_ids(events: tuple[AuditEvent, ...]) -> set[str]:
@@ -717,6 +930,8 @@ def resolve_expired_review(
     ledger = SQLiteLedger(path, create_schema=False)
     events = ledger.verified_events()
     expired = _expired_review_ids(events)
+    if proposal_id in _rejected_review_ids(events):
+        raise ValueError("review was rejected, not expired")
     if proposal_id in expired:
         old = next(
             event
@@ -788,7 +1003,7 @@ def restore_pending_observation_reviews(state: Path) -> list[str]:
         ledger = SQLiteLedger(path, create_schema=False)
         events = ledger.verified_events()
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
-        resolved = set(barriers) | _expired_review_ids(events)
+        resolved = set(barriers) | _resolved_review_ids(events)
         reviews = [
             event
             for event in events
@@ -829,7 +1044,7 @@ def _complete_interrupted_review_pair(state: Path, pending: list[str]) -> None:
     barriers = _execution_barriers(
         source, max(event.timestamp for event in source_events)
     )
-    resolved = set(barriers) | _expired_review_ids(source_events)
+    resolved = set(barriers) | _resolved_review_ids(source_events)
     pending_events = [
         event
         for event in source_events
@@ -968,7 +1183,7 @@ def _restore_review_files(folder: Path, name: str, event: AuditEvent) -> None:
     }
     ledger = SQLiteLedger(folder.parent / f"{name}.sqlite", create_schema=False)
     events = ledger.verified_events()
-    resolved = set(_execution_barriers(ledger, event.timestamp)) | _expired_review_ids(
+    resolved = set(_execution_barriers(ledger, event.timestamp)) | _resolved_review_ids(
         tuple(item for item in events if item.timestamp <= event.timestamp)
     )
     allowed: dict[str, set[str]] = {key: {value} for key, value in desired.items()}
@@ -1228,7 +1443,7 @@ def export_contexts(state: Path, role: str, as_of: datetime) -> dict[str, str]:
                 f"outcome:{identifier}"
                 for identifier in (
                     set(_execution_barriers(ledger, as_of))
-                    | _expired_review_ids(
+                    | _resolved_review_ids(
                         tuple(event for event in events if event.timestamp <= as_of)
                     )
                 )
@@ -1328,6 +1543,7 @@ def export_contexts(state: Path, role: str, as_of: datetime) -> dict[str, str]:
             proposal_id=proposal_id,
             as_of=review_as_of.astimezone(UTC).isoformat(),
             context_path=str(context_path),
+            comparison_claims=role == "observation" and pending is None,
         )
         new_receipt: dict[str, Json] = {
             "as_of": review_as_of.astimezone(UTC).isoformat(),
@@ -1360,6 +1576,449 @@ def export_contexts(state: Path, role: str, as_of: datetime) -> dict[str, str]:
         _atomic_write(receipt_path, json.dumps(new_receipt, indent=2, sort_keys=True))
         written[name] = str(context_path)
     return written
+
+
+@serialized
+def activate_supervision(state: Path, name: str) -> str:
+    """Record the cutover after the operator has stopped older writers."""
+    _refuse_legacy_writes(state / "observation")
+    if name not in active_models():
+        raise ValueError("unknown model")
+    ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
+    events = ledger.verified_events()
+    matches = [
+        e for e in events if e.deduplication_key == "prospective-supervision-enabled"
+    ]
+    if matches:
+        if (
+            len(matches) != 1
+            or matches[0].event_type != PROSPECTIVE_SUPERVISION_ENABLED
+            or thaw(matches[0].payload) != {"version": "1"}
+        ):
+            raise ValueError("invalid supervision cutover")
+        return matches[0].event_hash
+    now = datetime.now(UTC)
+    if now < max(e.timestamp for e in events):
+        raise ValueError("supervision cutover clock precedes the ledger")
+    _packet, _rules, _ph, _mh, book_id, _kernel = replay(events)
+    return append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=PROSPECTIVE_SUPERVISION_ENABLED,
+        dedup_key="prospective-supervision-enabled",
+        timestamp=now,
+        payload={"version": "1"},
+        expected_previous_hash=events[-1].event_hash,
+    ).event_hash
+
+
+@serialized
+def stage_proposal(state: Path, name: str, proposal_path: Path | None = None) -> str:
+    """Save the exact proposal for an explicit local supervisor review."""
+    if name not in active_models():
+        raise ValueError("unknown model")
+    ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
+    events = ledger.verified_events()
+    if proposal_path is None:
+        receipt = json.loads(
+            (state / "observation" / name / "receipt.json").read_text()
+        )
+        identifier = receipt.get("proposal_id")
+        completion = next(
+            (
+                e
+                for e in events
+                if e.deduplication_key == f"prospective-request-completion:{identifier}"
+            ),
+            None,
+        )
+        if (
+            completion is None
+            or completion.event_type != PROSPECTIVE_REQUEST_COMPLETION
+        ):
+            raise ValueError("direct request has no saved completion")
+        raw = thaw(completion.payload).get("proposal")
+        if not isinstance(raw, dict):
+            raise ValueError("direct completion has no proposal")
+        proposal = InvestmentProposal.model_validate_json(json.dumps(raw))
+    else:
+        proposal = InvestmentProposal.model_validate_json(
+            _json_object(proposal_path.read_text())
+        )
+    identifier = str(proposal.proposal_id)
+    reviews = [
+        e
+        for e in events
+        if e.event_type == PROSPECTIVE_REVIEW
+        and thaw(e.payload).get("proposal_id") == identifier
+    ]
+    if len(reviews) != 1 or identifier in _resolved_review_ids(events):
+        raise ValueError("proposal has no pending saved review")
+    review = reviews[0]
+    data = thaw(review.payload)
+    if (
+        proposal.as_of != _review_context_time(review)
+        or proposal.model_identity != MODELS[name]
+        or data.get("model_identity") != MODELS[name]
+        or proposal.inference != "native_supervised"
+    ):
+        raise ValueError("proposal does not match the saved review")
+    now = datetime.now(UTC)
+    if (
+        now < max(e.timestamp for e in events)
+        or observation_date(now) != observation_date(review.timestamp)
+        or submission_is_late(review.timestamp, now)
+    ):
+        raise ValueError("stage is outside the review session")
+    payload = {
+        "proposal": json.loads(proposal.model_dump_json()),
+        "review_hash": review.event_hash,
+    }
+    attempts = [
+        e
+        for e in events
+        if e.event_type == PROSPECTIVE_REQUEST_ATTEMPT
+        and thaw(e.payload).get("proposal_id") == identifier
+    ]
+    completions = [
+        e
+        for e in events
+        if e.event_type == PROSPECTIVE_REQUEST_COMPLETION
+        and thaw(e.payload).get("proposal_id") == identifier
+    ]
+    if attempts:
+        if len(attempts) != 1 or len(completions) != 1:
+            raise ValueError("direct request is incomplete")
+        completion = completions[0]
+        completed = thaw(completion.payload)
+        if (
+            completed.get("proposal") != payload["proposal"]
+            or completed.get("review_hash") != review.event_hash
+            or completed.get("attempt_hash") != attempts[0].event_hash
+            or not isinstance(completed.get("runtime_evidence"), dict)
+        ):
+            raise ValueError("staged proposal does not match the direct completion")
+        payload["completion_hash"] = completion.event_hash
+        payload["runtime_evidence"] = completed["runtime_evidence"]
+    elif completions:
+        raise ValueError("direct completion has no request attempt")
+    key = f"prospective-stage:{identifier}"
+    existing = next((e for e in events if e.deduplication_key == key), None)
+    if existing is not None:
+        if (
+            existing.event_type != PROSPECTIVE_STAGE
+            or thaw(existing.payload) != payload
+        ):
+            raise ValueError("proposal conflicts with the staged proposal")
+        return existing.event_hash
+    if any(
+        e.deduplication_key
+        in {f"proposal:{identifier}", f"prospective-intent:{identifier}"}
+        for e in events
+    ):
+        raise ValueError("proposal has already been submitted")
+    activate_supervision(state, name)
+    events = ledger.verified_events()
+    now = datetime.now(UTC)
+    if (
+        now < max(e.timestamp for e in events)
+        or observation_date(now) != observation_date(review.timestamp)
+        or submission_is_late(review.timestamp, now)
+    ):
+        raise ValueError("stage is outside the review session")
+    _packet, _rules, _ph, _mh, book_id, _kernel = replay(events)
+    return append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=PROSPECTIVE_STAGE,
+        dedup_key=key,
+        timestamp=now,
+        payload=payload,
+        expected_previous_hash=events[-1].event_hash,
+    ).event_hash
+
+
+@serialized
+def record_supervisor_review(
+    state: Path,
+    name: str,
+    *,
+    stage_hash: str,
+    actor: str,
+    decision: str,
+    rationale: str,
+    citations: dict[str, Json],
+) -> str:
+    """Record an operator's judgment, not an assertion of human identity."""
+    if (
+        not actor.strip()
+        or not rationale.strip()
+        or decision not in {"approve", "reject"}
+    ):
+        raise ValueError("supervisor actor, decision and rationale are required")
+    ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
+    events = ledger.verified_events()
+    stages = [e for e in events if e.event_type == PROSPECTIVE_STAGE]
+    if not stages:
+        raise ValueError("no staged proposal")
+    stage = stages[-1]
+    if stage.event_hash != stage_hash:
+        raise ValueError("supervisor review does not name the current staged proposal")
+    staged = thaw(stage.payload)
+    raw = staged.get("proposal")
+    if not isinstance(raw, dict):
+        raise ValueError("staged proposal is invalid")
+    proposal = InvestmentProposal.model_validate_json(json.dumps(raw))
+    identifier = str(proposal.proposal_id)
+    if identifier in _expired_review_ids(events):
+        raise ValueError("review has expired")
+    if decision == "approve":
+        if set(citations) != set(proposal.evidence_ids):
+            raise ValueError("supervisor must classify every cited item")
+        review = next(
+            (
+                e
+                for e in events
+                if e.event_hash == staged.get("review_hash")
+                and e.event_type == PROSPECTIVE_REVIEW
+            ),
+            None,
+        )
+        context = thaw(review.payload).get("context") if review else None
+        if not isinstance(context, dict):
+            raise ValueError("saved review context is invalid")
+        rows: dict[str, dict[str, Json]] = {}
+        for section, id_key in (
+            ("evidence", "evidence_id"),
+            ("decisions", "outcome_id"),
+        ):
+            section_rows = context.get(section)
+            if isinstance(section_rows, list):
+                for row in section_rows:
+                    if isinstance(row, dict) and isinstance(row.get(id_key), str):
+                        rows[str(row[id_key])] = row
+        for evidence_id, judgment in citations.items():
+            if (
+                not isinstance(judgment, dict)
+                or judgment.get("purpose") not in {"support", "comparison"}
+                or not isinstance(judgment.get("rationale"), str)
+                or not str(judgment["rationale"]).strip()
+            ):
+                raise ValueError("supervisor citation judgment is invalid")
+            row = rows.get(evidence_id)
+            if row is None or not isinstance(row.get("symbol"), str):
+                raise ValueError("supervisor citation is outside the saved review")
+            if judgment["purpose"] == "support" and row["symbol"] != proposal.symbol:
+                raise ValueError(
+                    "supervisor citation purpose does not match its symbol"
+                )
+            if judgment["purpose"] == "comparison" and evidence_id.startswith(
+                "outcome:"
+            ):
+                raise ValueError("recorded outcomes cannot be comparison evidence")
+    now = datetime.now(UTC)
+    if (
+        now < max(e.timestamp for e in events)
+        or observation_date(now) != observation_date(stage.timestamp)
+        or submission_is_late(proposal.as_of, now)
+    ):
+        raise ValueError("supervisor review is outside the review session")
+    key = f"prospective-supervisor-review:{identifier}"
+    payload: dict[str, Json] = {
+        "stage_hash": stage.event_hash,
+        "decision": decision,
+        "actor": actor,
+        "rationale": rationale,
+        "citations": citations,
+    }
+    existing = next((e for e in events if e.deduplication_key == key), None)
+    if existing is not None:
+        if (
+            existing.event_type != PROSPECTIVE_SUPERVISOR_REVIEW
+            or thaw(existing.payload) != payload
+        ):
+            raise ValueError("supervisor review conflicts with the recorded review")
+        if decision == "reject":
+            _rejected_review_ids(events)
+        return existing.event_hash
+    _packet, _rules, _ph, _mh, book_id, _kernel = replay(events)
+    if decision == "reject":
+        prospective = build_audit_event(
+            UnsignedAuditEvent(
+                event_id=deterministic_memory_uuid7(f"manager:{key}"),
+                event_type=PROSPECTIVE_SUPERVISOR_REVIEW,
+                timestamp=now,
+                entity_type=ENTITY_TYPE,
+                entity_id=book_id,
+                payload=cast(ImmutableJSON, payload),
+                previous_event_hash=events[-1].event_hash,
+                deduplication_key=key,
+                schema_version=SCHEMA_VERSION,
+            )
+        )
+        _rejected_review_ids((*events, prospective))
+    return append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type=PROSPECTIVE_SUPERVISOR_REVIEW,
+        dedup_key=key,
+        timestamp=now,
+        payload=payload,
+        expected_previous_hash=events[-1].event_hash,
+    ).event_hash
+
+
+@serialized
+def resume_staged(state: Path, name: str) -> Json:
+    """Resume from the exact staged proposal and saved direct provenance, if any."""
+    ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
+    stages = [e for e in ledger.verified_events() if e.event_type == PROSPECTIVE_STAGE]
+    if not stages:
+        raise ValueError("no staged proposal")
+    data = thaw(stages[-1].payload)
+    proposal = data.get("proposal")
+    evidence = data.get("runtime_evidence")
+    if not isinstance(proposal, dict) or (
+        evidence is not None and not isinstance(evidence, dict)
+    ):
+        raise ValueError("staged proposal is invalid")
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", delete=False
+    ) as handle:
+        path = Path(handle.name)
+        json.dump(proposal, handle)
+    try:
+        return apply_proposal(
+            state, "observation", name, path, runtime_evidence=evidence
+        )
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@serialized
+def staged_review(state: Path, name: str) -> dict[str, Json]:
+    """Expose the exact proposal and saved context for the local operator."""
+    ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
+    events = ledger.verified_events()
+    stages = [e for e in events if e.event_type == PROSPECTIVE_STAGE]
+    if not stages:
+        raise ValueError("no staged proposal")
+    stage = stages[-1]
+    staged = thaw(stage.payload)
+    review = next(
+        (
+            e
+            for e in events
+            if e.event_hash == staged.get("review_hash")
+            and e.event_type == PROSPECTIVE_REVIEW
+        ),
+        None,
+    )
+    if review is None:
+        raise ValueError("staged proposal has no saved review")
+    return {
+        "stage_hash": stage.event_hash,
+        "stage": staged,
+        "saved_review": thaw(review.payload),
+    }
+
+
+def _supervisor_approval(
+    events: tuple[AuditEvent, ...], review: AuditEvent, proposal: InvestmentProposal
+) -> AuditEvent | None:
+    identifier = str(proposal.proposal_id)
+    stage = next(
+        (e for e in events if e.deduplication_key == f"prospective-stage:{identifier}"),
+        None,
+    )
+    approval = next(
+        (
+            e
+            for e in events
+            if e.deduplication_key == f"prospective-supervisor-review:{identifier}"
+        ),
+        None,
+    )
+    if (
+        stage is None
+        or approval is None
+        or stage.event_type != PROSPECTIVE_STAGE
+        or approval.event_type != PROSPECTIVE_SUPERVISOR_REVIEW
+    ):
+        return None
+    if not events.index(review) < events.index(stage) < events.index(approval):
+        return None
+    stage_data = thaw(stage.payload)
+    raw = stage_data.get("proposal")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        staged = InvestmentProposal.model_validate_json(json.dumps(raw))
+    except ValueError:
+        return None
+    attempts = [
+        e
+        for e in events[: events.index(stage)]
+        if e.event_type == PROSPECTIVE_REQUEST_ATTEMPT
+        and thaw(e.payload).get("proposal_id") == identifier
+    ]
+    completions = [
+        e
+        for e in events[: events.index(stage)]
+        if e.event_type == PROSPECTIVE_REQUEST_COMPLETION
+        and thaw(e.payload).get("proposal_id") == identifier
+    ]
+    if attempts:
+        if len(attempts) != 1 or len(completions) != 1:
+            return None
+        completion = completions[0]
+        completed = thaw(completion.payload)
+        if (
+            events.index(attempts[0]) <= events.index(review)
+            or events.index(completion) <= events.index(attempts[0])
+            or completed.get("review_hash") != review.event_hash
+            or completed.get("attempt_hash") != attempts[0].event_hash
+            or completed.get("proposal") != raw
+            or completed.get("runtime_evidence") != stage_data.get("runtime_evidence")
+            or stage_data.get("completion_hash") != completion.event_hash
+        ):
+            return None
+    elif (
+        completions
+        or "runtime_evidence" in stage_data
+        or "completion_hash" in stage_data
+    ):
+        return None
+    data = thaw(approval.payload)
+    citations = data.get("citations")
+    if (
+        staged.model_copy(update={"as_of": proposal.as_of}) != proposal
+        or staged.as_of != _review_context_time(review)
+        or stage_data.get("review_hash") != review.event_hash
+        or data.get("stage_hash") != stage.event_hash
+        or data.get("decision") != "approve"
+        or not isinstance(data.get("actor"), str)
+        or not str(data["actor"]).strip()
+        or not isinstance(data.get("rationale"), str)
+        or not str(data["rationale"]).strip()
+        or not isinstance(citations, dict)
+        or set(citations) != set(proposal.evidence_ids)
+        or any(
+            not isinstance(j, dict)
+            or j.get("purpose") not in {"support", "comparison"}
+            or not isinstance(j.get("rationale"), str)
+            or not str(j["rationale"]).strip()
+            for j in citations.values()
+        )
+        or not review.timestamp
+        <= stage.timestamp
+        <= approval.timestamp
+        <= proposal.as_of
+        or observation_date(approval.timestamp) != observation_date(review.timestamp)
+        or submission_is_late(review.timestamp, approval.timestamp)
+    ):
+        return None
+    return approval
 
 
 @serialized
@@ -1430,6 +2089,8 @@ def apply_proposal(
     events = ledger.verified_events()
     if str(receipt_id) in _expired_review_ids(events):
         raise ValueError("review was explicitly resolved as expired")
+    if str(receipt_id) in _rejected_review_ids(events):
+        raise ValueError("supervisor rejected this review")
     reviews = [
         event
         for event in events
@@ -1457,30 +2118,8 @@ def apply_proposal(
             "direct request attempted; resolve the review under supervision"
         )
     if runtime_evidence is not None:
-        fixed = {
-            "route": "chatgpt-plan-responses",
-            "requested_model": "gpt-6.2-sol",
-            "observed_model": "gpt-6.2-sol",
-            "requested_effort": "xhigh",
-            "observed_effort": "xhigh",
-            "review_hash": review.event_hash,
-        }
-        if (
-            name != "sol"
-            or any(runtime_evidence.get(key) != value for key, value in fixed.items())
-            or set(runtime_evidence)
-            != set(fixed) | {"response_id", "account_subject_sha256", "client_id"}
-            or not isinstance(runtime_evidence.get("response_id"), str)
-            or not runtime_evidence["response_id"]
-            or len(str(runtime_evidence["response_id"])) > 200
-            or not isinstance(runtime_evidence.get("client_id"), str)
-            or not str(runtime_evidence["client_id"]).startswith("oaiapp_")
-            or not isinstance(runtime_evidence.get("account_subject_sha256"), str)
-            or len(str(runtime_evidence["account_subject_sha256"])) != 64
-            or any(
-                c not in "0123456789abcdef"
-                for c in str(runtime_evidence["account_subject_sha256"])
-            )
+        if name != "sol" or not _valid_direct_runtime_evidence(
+            runtime_evidence, review.event_hash
         ):
             raise ValueError("direct runtime evidence is invalid")
         if len(attempts) != 1:
@@ -1561,6 +2200,15 @@ def apply_proposal(
     if not set(proposal.evidence_ids) <= visible:
         raise ValueError("proposal cites evidence outside the saved review context")
     trusted = _execution_barriers(ledger, max(event.timestamp for event in events))
+    approval = None
+    if str(receipt_id) not in trusted:
+        approval = _supervisor_approval(
+            events,
+            review,
+            proposal.model_copy(update={"as_of": max(e.timestamp for e in events)}),
+        )
+        if approval is None:
+            raise ValueError("supervisor approval for this exact proposal is required")
     if _has_untrusted_decisions(events, trusted, except_id=str(receipt_id)):
         raise ValueError("book has an unreconciled legacy decision")
     _packet, _rules, _ph, _mh, book_id, _kernel = replay(events)
@@ -1585,6 +2233,8 @@ def apply_proposal(
     ):
         _require_matching_review(state, name, review, events)
     if intent is None:
+        if approval is None:
+            raise ValueError("supervisor approval is required for a new intent")
         if decision is not None:
             raise ValueError("existing decision requires reconciliation")
         intent_at = datetime.now(UTC)
@@ -1605,6 +2255,7 @@ def apply_proposal(
             payload={
                 "proposal": json.loads(proposal.model_dump_json()),
                 "review_hash": review.event_hash,
+                "supervisor_review_hash": approval.event_hash,
                 **({"runtime_evidence": runtime_evidence} if runtime_evidence else {}),
             },
             expected_previous_hash=events[-1].event_hash,
@@ -1766,11 +2417,18 @@ def _execution_barriers(ledger: SQLiteLedger, as_of: datetime) -> dict[str, date
     intents: dict[str, tuple[int, AuditEvent]] = {}
     decisions: dict[str, tuple[int, AuditEvent]] = {}
     barriers: dict[str, datetime] = {}
+    supervision_started = False
     for index, event in enumerate(events):
         if event.timestamp > as_of:
             continue
         payload = thaw(event.payload)
-        if event.event_type == PROSPECTIVE_REVIEW:
+        if (
+            event.event_type == PROSPECTIVE_SUPERVISION_ENABLED
+            and event.deduplication_key == "prospective-supervision-enabled"
+            and payload == {"version": "1"}
+        ):
+            supervision_started = True
+        elif event.event_type == PROSPECTIVE_REVIEW:
             reviews[event.event_hash] = (index, event)
         elif event.event_type == PROSPECTIVE_INTENT:
             proposal = payload.get("proposal")
@@ -1817,6 +2475,23 @@ def _execution_barriers(ledger: SQLiteLedger, as_of: datetime) -> dict[str, date
                 )
             except ValueError:
                 continue
+            if supervision_started:
+                approval = _supervisor_approval(events[:ii], review, actual_model)
+                if (
+                    approval is None
+                    or intent_payload.get("supervisor_review_hash")
+                    != approval.event_hash
+                    or approval.timestamp > intent.timestamp
+                ):
+                    continue
+                stage_hash = thaw(approval.payload).get("stage_hash")
+                stage = next(
+                    (e for e in events[:ii] if e.event_hash == stage_hash), None
+                )
+                if stage is None or intent_payload.get("runtime_evidence") != thaw(
+                    stage.payload
+                ).get("runtime_evidence"):
+                    continue
             expected = dict(proposed)
             expected["as_of"] = actual.get("as_of")
             if (
@@ -1848,6 +2523,7 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
     reports: dict[str, Json] = {}
     decisions: dict[str, Json] = {}
     trusted: dict[str, Json] = {}
+    rejections: dict[str, Json] = {}
     sessions: dict[str, Json] = {}
     session_days: list[set[str]] = []
     legacy_read_only: list[Json] = []
@@ -1857,6 +2533,7 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
             reports[name] = "missing"
             decisions[name] = None
             trusted[name] = None
+            rejections[name] = None
             sessions[name] = None
             if role == "observation":
                 session_days.append(set())
@@ -1877,6 +2554,11 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
             ledger = SQLiteLedger(path, create_schema=False)
             barriers = _execution_barriers(ledger, as_of)
             trusted[name] = len(barriers)
+            rejections[name] = len(
+                _rejected_review_ids(
+                    tuple(e for e in ledger.verified_events() if e.timestamp <= as_of)
+                )
+            )
             days: set[str] = set()
             for event in ledger.verified_events():
                 if (
@@ -1914,6 +2596,9 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
         ),
         "decision_records": decisions,
         "trusted_decision_records": trusted,
+        **(
+            {"supervisor_rejected_reviews": rejections} if role == "observation" else {}
+        ),
         "observation_session_counts": sessions,
         "observation_dates": [day.isoformat() for day in observation_dates()],
         "reports": reports,
@@ -1928,6 +2613,7 @@ def review_prompt(
     context_path: str,
     same_symbol_guidance: bool = False,
     exit_condition_guidance: bool = False,
+    comparison_claims: bool = False,
 ) -> str:
     lines = [
         "Return one JSON object and nothing else.",
@@ -1972,6 +2658,27 @@ def review_prompt(
         "",
         f"Context file: {context_path}",
     ]
+    if comparison_claims:
+        lines[-1:-1] = [
+            "Cross-symbol citations require a validated comparison_claims array.",
+            "Each claim has kind, start_evidence_id, end_evidence_id, and statement.",
+            "Both IDs must be cited and visible for the same comparison symbol.",
+            "For screen_return_21 or screen_return_63, use that symbol's matching",
+            "screen anchor and latest close IDs. Calculate (end/start - 1)*100,",
+            "rounded to two decimals. Put this exact statement on its own thesis",
+            "or allocation_reasoning line:",
+            "SYMBOL raw close return over 21 sessions: 1.23%.",
+            "Use 63 instead of 21 for screen_return_63 and the actual computed value.",
+            "For diluted_eps_change use two same-form SEC diluted EPS facts with",
+            "comparable one-year-apart periods and positive values. State exactly:",
+            "SYMBOL diluted EPS change from YYYY-MM-DD to YYYY-MM-DD: 1.23%.",
+            "Mention a comparison symbol only in these exact standalone statements.",
+            "A comparison is context, never direct evidence or a fill price.",
+            "A proposal citing comparisons is escalated for supervised review.",
+            "Unsupported comparisons must not be cited. Citing only the traded symbol",
+            "and comparing cash without unsupported citations remains valid.",
+            "",
+        ]
     if same_symbol_guidance:
         lines.append(
             "When proposing a buy or sell, every ID in evidence_ids must refer "

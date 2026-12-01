@@ -196,10 +196,24 @@ def decide_proposal(
     session_date_ok: bool,
     session_in_future: bool,
     defer_execution: bool = False,
+    comparison_evidence_ids: frozenset[str] = frozenset(),
+    comparison_claims_valid: bool = True,
+    comparison_reviewed: bool = False,
 ) -> Decision:
     """Accept, reject, or escalate one proposal without mutating the book."""
     reasons: list[str] = []
+    if not comparison_claims_valid:
+        reasons.append("unsupported_evidence: comparison claim could not be verified")
     escalate = False
+    if (
+        comparison_evidence_ids.intersection(proposal.evidence_ids)
+        and not comparison_reviewed
+    ):
+        escalate = True
+        reasons.append(
+            "escalated_comparison_review: free-form reasoning requires "
+            "supervised review"
+        )
     if not session_date_ok:
         if session_in_future:
             reasons.append(
@@ -236,6 +250,7 @@ def decide_proposal(
     citation_rows = tuple(_citation_row(candidate) for candidate in packet.evidence)
     cited_items: list[EvidenceItem] = []
     cited_outcomes: list[RecordedOutcome] = []
+    refused_citation = False
     for evidence_id in proposal.evidence_ids:
         item = evidence.get(evidence_id)
         outcome = outcomes.get(evidence_id)
@@ -246,7 +261,8 @@ def decide_proposal(
             )
             continue
         if item is not None:
-            if item.symbol != proposal.symbol:
+            comparison = evidence_id in comparison_evidence_ids
+            if item.symbol != proposal.symbol and not comparison:
                 reasons.append(
                     "unsupported_evidence: "
                     f"{evidence_id} is about {item.symbol}, not {proposal.symbol}"
@@ -267,8 +283,10 @@ def decide_proposal(
             )
             if refusal is not None:
                 reasons.append(refusal)
+                refused_citation = True
                 continue
-            cited_items.append(item)
+            if not comparison:
+                cited_items.append(item)
         if outcome is not None:
             if outcome.symbol != proposal.symbol:
                 reasons.append(
@@ -364,7 +382,9 @@ def decide_proposal(
         "withdrawn_evidence:",
         "unsafe_",
     )
-    rejected = any(reason.startswith(reject_prefixes) for reason in reasons)
+    rejected = refused_citation or any(
+        reason.startswith(reject_prefixes) for reason in reasons
+    )
     if rejected:
         status: DecisionStatus = "rejected"
     elif escalate:

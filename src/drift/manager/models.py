@@ -371,6 +371,15 @@ class SystemCost(FrozenModel):
         return value
 
 
+class ComparisonClaim(FrozenModel):
+    """A mechanically checked, explicitly stated comparison of two inputs."""
+
+    kind: Literal["screen_return_21", "screen_return_63", "diluted_eps_change"]
+    start_evidence_id: NonBlankStr
+    end_evidence_id: NonBlankStr
+    statement: NonBlankStr
+
+
 class InvestmentProposal(FrozenModel):
     """A structured proposal from a supervising agent or a scripted fixture."""
 
@@ -382,6 +391,9 @@ class InvestmentProposal(FrozenModel):
     quantity: int = Field(ge=0)
     thesis: NonBlankStr
     evidence_ids: tuple[NonBlankStr, ...] = ()
+    comparison_claims: tuple[ComparisonClaim, ...] = Field(
+        default=(), exclude_if=lambda claims: not claims
+    )
     uncertainty: NonBlankStr
     allocation_reasoning: NonBlankStr
     exit_conditions: tuple[ExitCondition, ...] = ()
