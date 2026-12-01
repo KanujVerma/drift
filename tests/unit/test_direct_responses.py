@@ -1244,6 +1244,14 @@ def test_completed_direct_request_can_be_rejected_without_a_decision(
         "completion_proposal",
         "stage_evidence",
         "duplicate_attempt",
+        "incomplete_evidence",
+        "wrong_model",
+        "wrong_effort",
+        "missing_response",
+        "invalid_response",
+        "invalid_client",
+        "invalid_subject",
+        "extra_field",
     ],
 )
 def test_rejection_fails_closed_on_inconsistent_direct_request_chain(
@@ -1277,6 +1285,25 @@ def test_rejection_fails_closed_on_inconsistent_direct_request_chain(
         "client_id": generated.client_id,
         "review_hash": generated.review_hash,
     }
+    if defect == "incomplete_evidence":
+        evidence = {
+            key: evidence[key]
+            for key in ("route", "client_id", "account_subject_sha256", "review_hash")
+        }
+    elif defect == "wrong_model":
+        evidence["observed_model"] = "other-model"
+    elif defect == "wrong_effort":
+        evidence["observed_effort"] = "low"
+    elif defect == "missing_response":
+        del evidence["response_id"]
+    elif defect == "invalid_response":
+        evidence["response_id"] = "x" * 201
+    elif defect == "invalid_client":
+        evidence["client_id"] = "bad-client"
+    elif defect == "invalid_subject":
+        evidence["account_subject_sha256"] = "invalid"
+    elif defect == "extra_field":
+        evidence["extra"] = "unexpected"
     completion_payload = {
         "proposal_id": review.proposal_id,
         "review_hash": review.review_hash,
@@ -1316,6 +1343,30 @@ def test_rejection_fails_closed_on_inconsistent_direct_request_chain(
         },
         expected_previous_hash=completion.event_hash,
     )
+    if defect in {
+        "incomplete_evidence",
+        "wrong_model",
+        "wrong_effort",
+        "missing_response",
+        "invalid_response",
+        "invalid_client",
+        "invalid_subject",
+        "extra_field",
+    }:
+        from drift.prospective.run import record_supervisor_review
+
+        before = ledger.verified_events()
+        with pytest.raises(ValueError, match="invalid supervisor rejection"):
+            record_supervisor_review(
+                state,
+                "sol",
+                stage_hash=stage.event_hash,
+                actor="reviewer",
+                decision="reject",
+                rationale="Synthetic rejection.",
+                citations={},
+            )
+        assert ledger.verified_events() == before
     append_manager_event(
         ledger,
         book_id=events[0].entity_id,

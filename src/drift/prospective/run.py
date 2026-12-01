@@ -16,10 +16,13 @@ from pathlib import Path
 from typing import Literal, cast
 from uuid import UUID
 
-from drift.domain.events import AuditEvent
+from drift.domain.common import ImmutableJSON
+from drift.domain.events import AuditEvent, UnsignedAuditEvent
+from drift.ledger.hashing import build_audit_event
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     DECISION,
+    ENTITY_TYPE,
     FILL,
     INGEST,
     PROSPECTIVE_CA_STATUS,
@@ -32,6 +35,7 @@ from drift.manager.book import (
     PROSPECTIVE_STAGE,
     PROSPECTIVE_SUPERVISION_ENABLED,
     PROSPECTIVE_SUPERVISOR_REVIEW,
+    SCHEMA_VERSION,
     append_manager_event,
     packet_through,
     replay,
@@ -668,6 +672,33 @@ def _require_live_review(review: AuditEvent, decision_at: datetime) -> None:
         raise ValueError("submission is outside the review session")
 
 
+def _valid_direct_runtime_evidence(evidence: dict[str, Json], review_hash: str) -> bool:
+    fixed = {
+        "route": "chatgpt-plan-responses",
+        "requested_model": "gpt-6.2-sol",
+        "observed_model": "gpt-6.2-sol",
+        "requested_effort": "xhigh",
+        "observed_effort": "xhigh",
+        "review_hash": review_hash,
+    }
+    response_id = evidence.get("response_id")
+    client_id = evidence.get("client_id")
+    subject = evidence.get("account_subject_sha256")
+    return (
+        all(evidence.get(key) == value for key, value in fixed.items())
+        and set(evidence)
+        == set(fixed) | {"response_id", "account_subject_sha256", "client_id"}
+        and isinstance(response_id, str)
+        and bool(response_id)
+        and len(response_id) <= 200
+        and isinstance(client_id, str)
+        and client_id.startswith("oaiapp_")
+        and isinstance(subject, str)
+        and len(subject) == 64
+        and all(c in "0123456789abcdef" for c in subject)
+    )
+
+
 def _rejection_stage_provenance_matches(
     events: tuple[AuditEvent, ...],
     review: AuditEvent,
@@ -682,23 +713,28 @@ def _rejection_stage_provenance_matches(
     attempts = [
         e
         for e in events
-        if e.event_type == PROSPECTIVE_REQUEST_ATTEMPT
-        and (
-            thaw(e.payload).get("proposal_id") == identifier
-            or thaw(e.payload).get("review_hash") == review.event_hash
-            or e.deduplication_key == f"prospective-request-attempt:{identifier}"
+        if e.deduplication_key == f"prospective-request-attempt:{identifier}"
+        or (
+            e.event_type == PROSPECTIVE_REQUEST_ATTEMPT
+            and (
+                thaw(e.payload).get("proposal_id") == identifier
+                or thaw(e.payload).get("review_hash") == review.event_hash
+            )
         )
     ]
     completions = [
         e
         for e in events
-        if e.event_type == PROSPECTIVE_REQUEST_COMPLETION
-        and (
-            thaw(e.payload).get("proposal_id") == identifier
-            or thaw(e.payload).get("review_hash") == review.event_hash
-            or e.deduplication_key == f"prospective-request-completion:{identifier}"
-            or any(
-                thaw(e.payload).get("attempt_hash") == a.event_hash for a in attempts
+        if e.deduplication_key == f"prospective-request-completion:{identifier}"
+        or (
+            e.event_type == PROSPECTIVE_REQUEST_COMPLETION
+            and (
+                thaw(e.payload).get("proposal_id") == identifier
+                or thaw(e.payload).get("review_hash") == review.event_hash
+                or any(
+                    thaw(e.payload).get("attempt_hash") == a.event_hash
+                    for a in attempts
+                )
             )
         )
     ]
@@ -714,6 +750,10 @@ def _rejection_stage_provenance_matches(
     evidence = stage_data.get("runtime_evidence")
     return (
         isinstance(evidence, dict)
+        and thaw(review.payload).get("model_identity") == MODELS["sol"]
+        and _valid_direct_runtime_evidence(evidence, review.event_hash)
+        and attempt.event_type == PROSPECTIVE_REQUEST_ATTEMPT
+        and completion.event_type == PROSPECTIVE_REQUEST_COMPLETION
         and attempt.deduplication_key == f"prospective-request-attempt:{identifier}"
         and completion.deduplication_key
         == f"prospective-request-completion:{identifier}"
@@ -725,22 +765,22 @@ def _rejection_stage_provenance_matches(
         <= attempt.timestamp
         <= completion.timestamp
         <= stage.timestamp
-        and attempt_data.get("proposal_id") == identifier
-        and attempt_data.get("review_hash") == review.event_hash
-        and attempt_data.get("route")
-        == evidence.get("route")
-        == "chatgpt-plan-responses"
-        and isinstance(attempt_data.get("client_id"), str)
-        and attempt_data.get("client_id") == evidence.get("client_id")
-        and isinstance(attempt_data.get("account_subject_sha256"), str)
-        and attempt_data.get("account_subject_sha256")
-        == evidence.get("account_subject_sha256")
-        and evidence.get("review_hash") == review.event_hash
-        and completion_data.get("proposal_id") == identifier
-        and completion_data.get("review_hash") == review.event_hash
-        and completion_data.get("attempt_hash") == attempt.event_hash
-        and completion_data.get("proposal") == raw
-        and completion_data.get("runtime_evidence") == evidence
+        and attempt_data
+        == {
+            "proposal_id": identifier,
+            "review_hash": review.event_hash,
+            "route": evidence["route"],
+            "account_subject_sha256": evidence["account_subject_sha256"],
+            "client_id": evidence["client_id"],
+        }
+        and completion_data
+        == {
+            "proposal_id": identifier,
+            "review_hash": review.event_hash,
+            "attempt_hash": attempt.event_hash,
+            "proposal": raw,
+            "runtime_evidence": evidence,
+        }
         and stage_data.get("completion_hash") == completion.event_hash
     )
 
@@ -1732,20 +1772,6 @@ def record_supervisor_review(
     identifier = str(proposal.proposal_id)
     if identifier in _expired_review_ids(events):
         raise ValueError("review has expired")
-    if decision == "reject":
-        review = next(
-            (
-                e
-                for e in events
-                if e.event_hash == staged.get("review_hash")
-                and e.event_type == PROSPECTIVE_REVIEW
-            ),
-            None,
-        )
-        if review is None or not _rejection_stage_provenance_matches(
-            events, review, stage, raw
-        ):
-            raise ValueError("invalid supervisor rejection stage provenance")
     if decision == "approve":
         if set(citations) != set(proposal.evidence_ids):
             raise ValueError("supervisor must classify every cited item")
@@ -1812,8 +1838,25 @@ def record_supervisor_review(
             or thaw(existing.payload) != payload
         ):
             raise ValueError("supervisor review conflicts with the recorded review")
+        if decision == "reject":
+            _rejected_review_ids(events)
         return existing.event_hash
     _packet, _rules, _ph, _mh, book_id, _kernel = replay(events)
+    if decision == "reject":
+        prospective = build_audit_event(
+            UnsignedAuditEvent(
+                event_id=deterministic_memory_uuid7(f"manager:{key}"),
+                event_type=PROSPECTIVE_SUPERVISOR_REVIEW,
+                timestamp=now,
+                entity_type=ENTITY_TYPE,
+                entity_id=book_id,
+                payload=cast(ImmutableJSON, payload),
+                previous_event_hash=events[-1].event_hash,
+                deduplication_key=key,
+                schema_version=SCHEMA_VERSION,
+            )
+        )
+        _rejected_review_ids((*events, prospective))
     return append_manager_event(
         ledger,
         book_id=book_id,
@@ -2075,30 +2118,8 @@ def apply_proposal(
             "direct request attempted; resolve the review under supervision"
         )
     if runtime_evidence is not None:
-        fixed = {
-            "route": "chatgpt-plan-responses",
-            "requested_model": "gpt-6.2-sol",
-            "observed_model": "gpt-6.2-sol",
-            "requested_effort": "xhigh",
-            "observed_effort": "xhigh",
-            "review_hash": review.event_hash,
-        }
-        if (
-            name != "sol"
-            or any(runtime_evidence.get(key) != value for key, value in fixed.items())
-            or set(runtime_evidence)
-            != set(fixed) | {"response_id", "account_subject_sha256", "client_id"}
-            or not isinstance(runtime_evidence.get("response_id"), str)
-            or not runtime_evidence["response_id"]
-            or len(str(runtime_evidence["response_id"])) > 200
-            or not isinstance(runtime_evidence.get("client_id"), str)
-            or not str(runtime_evidence["client_id"]).startswith("oaiapp_")
-            or not isinstance(runtime_evidence.get("account_subject_sha256"), str)
-            or len(str(runtime_evidence["account_subject_sha256"])) != 64
-            or any(
-                c not in "0123456789abcdef"
-                for c in str(runtime_evidence["account_subject_sha256"])
-            )
+        if name != "sol" or not _valid_direct_runtime_evidence(
+            runtime_evidence, review.event_hash
         ):
             raise ValueError("direct runtime evidence is invalid")
         if len(attempts) != 1:

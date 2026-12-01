@@ -885,3 +885,92 @@ def test_rejected_review_is_terminal_without_fabricating_a_decision(
     )
     with pytest.raises(ValueError, match="incompatible submission activity"):
         _rejected_review_ids(ledger.verified_events())
+
+
+@pytest.mark.parametrize(
+    "defect", ["model", "inference", "as_of", "stage_key", "prior_intent"]
+)
+def test_rejection_command_refuses_invalid_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
+) -> None:
+    from drift.manager.book import append_manager_event, replay
+    from drift.prospective.run import record_supervisor_review
+
+    issued = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
+    perform_daily(tmp_path, "observation", issued, collection(issued))
+    receipt = json.loads(
+        (tmp_path / "observation" / "terra" / "receipt.json").read_text()
+    )
+    proposal = InvestmentProposal(
+        proposal_id=UUID(receipt["proposal_id"]),
+        as_of=issued,
+        action="hold",
+        symbol="AAPL",
+        quantity=0,
+        thesis="Synthetic hold.",
+        evidence_ids=(),
+        uncertainty="Fixture.",
+        allocation_reasoning="Cash.",
+        exit_conditions=(),
+        execution="simulation",
+        inference="native_supervised",
+        model_identity=MODELS["sol"] if defect == "model" else MODELS["terra"],
+    )
+    if defect == "inference":
+        proposal = proposal.model_copy(
+            update={"inference": "scripted", "model_identity": None}
+        )
+    elif defect == "as_of":
+        proposal = proposal.model_copy(update={"as_of": issued + timedelta(seconds=1)})
+    ledger = SQLiteLedger(
+        tmp_path / "observation" / "terra.sqlite", create_schema=False
+    )
+    events = ledger.verified_events()
+    review = next(e for e in events if e.event_type == "manager.prospective_review")
+    _, _, _, _, book_id, _ = replay(events)
+    if defect == "prior_intent":
+        append_manager_event(
+            ledger,
+            book_id=book_id,
+            event_type="manager.prospective_intent",
+            dedup_key=f"prospective-intent:{receipt['proposal_id']}",
+            timestamp=issued + timedelta(minutes=1),
+            payload={"proposal": json.loads(proposal.model_dump_json())},
+            expected_previous_hash=events[-1].event_hash,
+        )
+        events = ledger.verified_events()
+    stage = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type="manager.prospective_stage",
+        dedup_key="wrong-stage-key"
+        if defect == "stage_key"
+        else f"prospective-stage:{receipt['proposal_id']}",
+        timestamp=issued + timedelta(minutes=1),
+        payload={
+            "proposal": json.loads(proposal.model_dump_json()),
+            "review_hash": review.event_hash,
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return issued + timedelta(minutes=1)
+
+    monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    before = ledger.verified_events()
+    with pytest.raises(
+        ValueError, match="invalid supervisor rejection|rejected review"
+    ):
+        record_supervisor_review(
+            tmp_path,
+            "terra",
+            stage_hash=stage.event_hash,
+            actor="reviewer",
+            decision="reject",
+            rationale="Synthetic rejection.",
+            citations={},
+        )
+    assert ledger.verified_events() == before
