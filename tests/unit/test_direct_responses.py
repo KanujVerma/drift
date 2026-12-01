@@ -1112,3 +1112,238 @@ def test_one_time_setup_binds_verified_account(
     path.chmod(0o644)
     with pytest.raises(RuntimeError, match="setup required"):
         _require_no_extra_billing(auth, "fixture@example.com")
+
+
+def test_incomplete_direct_request_cannot_be_resolved_by_forged_rejection(
+    review_state: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.manager.book import replay
+    from drift.prospective.run import (
+        pending_observation_reviews,
+        record_supervisor_review,
+    )
+
+    state, review = review_state
+    generated = invoke(client_for([completed(review)], []), review)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return review.as_of + timedelta(minutes=4)
+
+    monkeypatch.setattr("drift.prospective.direct_responses.datetime", Clock)
+    monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    with pilot_lock(state):
+        _record_attempt(state, review, session())
+    ledger = SQLiteLedger(state / "observation" / "sol.sqlite", create_schema=False)
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    staged = append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type="manager.prospective_stage",
+        dedup_key=f"prospective-stage:{review.proposal_id}",
+        timestamp=Clock.now(),
+        payload={
+            "proposal": json.loads(generated.proposal.model_dump_json()),
+            "review_hash": review.review_hash,
+        },
+        expected_previous_hash=events[-1].event_hash,
+    )
+    before = ledger.verified_events()
+    with pytest.raises(ValueError, match="invalid supervisor rejection"):
+        record_supervisor_review(
+            state,
+            "sol",
+            stage_hash=staged.event_hash,
+            actor="synthetic reviewer",
+            decision="reject",
+            rationale="Synthetic rejection.",
+            citations={},
+        )
+    assert ledger.verified_events() == before
+    append_manager_event(
+        ledger,
+        book_id=book_id,
+        event_type="manager.prospective_supervisor_review",
+        dedup_key=f"prospective-supervisor-review:{review.proposal_id}",
+        timestamp=Clock.now(),
+        payload={
+            "stage_hash": staged.event_hash,
+            "actor": "synthetic reviewer",
+            "decision": "reject",
+            "rationale": "Synthetic rejection.",
+            "citations": {},
+        },
+        expected_previous_hash=before[-1].event_hash,
+    )
+    before = ledger.verified_events()
+    with pytest.raises(ValueError, match="invalid supervisor rejection"):
+        pending_observation_reviews(state)
+    assert ledger.verified_events() == before
+    assert not any(e.event_type == "manager.decision" for e in before)
+
+
+def test_completed_direct_request_can_be_rejected_without_a_decision(
+    review_state: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective.run import (
+        pending_observation_reviews,
+        record_supervisor_review,
+        stage_proposal,
+        status_report,
+    )
+
+    state, review = review_state
+    generated = invoke(client_for([completed(review)], []), review)
+    path = state / "generated-proposal.json"
+    path.write_text(generated.proposal.model_dump_json())
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return review.as_of + timedelta(minutes=4)
+
+    monkeypatch.setattr("drift.prospective.direct_responses.datetime", Clock)
+    monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    evidence = {
+        "route": generated.route,
+        "requested_model": generated.requested_model,
+        "observed_model": generated.observed_model,
+        "requested_effort": generated.requested_effort,
+        "observed_effort": generated.observed_effort,
+        "response_id": generated.response_id,
+        "account_subject_sha256": generated.account_subject_sha256,
+        "client_id": generated.client_id,
+        "review_hash": generated.review_hash,
+    }
+    with pilot_lock(state):
+        attempt = _record_attempt(state, review, session())
+        _record_completion(state, review, attempt, generated, evidence)
+    staged = stage_proposal(state, "sol", path)
+    record_supervisor_review(
+        state,
+        "sol",
+        stage_hash=staged,
+        actor="synthetic reviewer",
+        decision="reject",
+        rationale="Synthetic rejection.",
+        citations={},
+    )
+    assert pending_observation_reviews(state) == []
+    report = status_report(state, "observation", Clock.now())
+    assert report["supervisor_rejected_reviews"] == {"sol": 1}
+    assert report["decision_records"] == {"sol": 0}
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "completion_review",
+        "completion_attempt",
+        "completion_proposal",
+        "stage_evidence",
+        "duplicate_attempt",
+    ],
+)
+def test_rejection_fails_closed_on_inconsistent_direct_request_chain(
+    review_state: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch, defect: str
+) -> None:
+    from drift.prospective.run import pending_observation_reviews
+
+    state, review = review_state
+    generated = invoke(client_for([completed(review)], []), review)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return review.as_of + timedelta(minutes=4)
+
+    monkeypatch.setattr("drift.prospective.direct_responses.datetime", Clock)
+    monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    with pilot_lock(state):
+        attempt_hash = _record_attempt(state, review, session())
+    ledger = SQLiteLedger(state / "observation" / "sol.sqlite", create_schema=False)
+    events = ledger.verified_events()
+    raw = json.loads(generated.proposal.model_dump_json())
+    evidence = {
+        "route": generated.route,
+        "requested_model": generated.requested_model,
+        "observed_model": generated.observed_model,
+        "requested_effort": generated.requested_effort,
+        "observed_effort": generated.observed_effort,
+        "response_id": generated.response_id,
+        "account_subject_sha256": generated.account_subject_sha256,
+        "client_id": generated.client_id,
+        "review_hash": generated.review_hash,
+    }
+    completion_payload = {
+        "proposal_id": review.proposal_id,
+        "review_hash": review.review_hash,
+        "attempt_hash": attempt_hash,
+        "proposal": raw,
+        "runtime_evidence": evidence,
+    }
+    if defect == "completion_review":
+        completion_payload["review_hash"] = "wrong"
+    elif defect == "completion_attempt":
+        completion_payload["attempt_hash"] = "wrong"
+    elif defect == "completion_proposal":
+        completion_payload["proposal"] = {**raw, "thesis": "Changed"}
+    completion = append_manager_event(
+        ledger,
+        book_id=events[0].entity_id,
+        event_type=PROSPECTIVE_REQUEST_COMPLETION,
+        dedup_key=f"prospective-request-completion:{review.proposal_id}",
+        timestamp=Clock.now(),
+        payload=completion_payload,
+        expected_previous_hash=events[-1].event_hash,
+    )
+    staged_evidence = (
+        {**evidence, "response_id": "wrong"} if defect == "stage_evidence" else evidence
+    )
+    stage = append_manager_event(
+        ledger,
+        book_id=events[0].entity_id,
+        event_type="manager.prospective_stage",
+        dedup_key=f"prospective-stage:{review.proposal_id}",
+        timestamp=Clock.now(),
+        payload={
+            "proposal": raw,
+            "review_hash": review.review_hash,
+            "completion_hash": completion.event_hash,
+            "runtime_evidence": staged_evidence,
+        },
+        expected_previous_hash=completion.event_hash,
+    )
+    append_manager_event(
+        ledger,
+        book_id=events[0].entity_id,
+        event_type="manager.prospective_supervisor_review",
+        dedup_key=f"prospective-supervisor-review:{review.proposal_id}",
+        timestamp=Clock.now(),
+        payload={
+            "stage_hash": stage.event_hash,
+            "actor": "reviewer",
+            "decision": "reject",
+            "rationale": "Synthetic rejection.",
+            "citations": {},
+        },
+        expected_previous_hash=stage.event_hash,
+    )
+    if defect == "duplicate_attempt":
+        current = ledger.verified_events()
+        first = next(e for e in current if e.event_hash == attempt_hash)
+        append_manager_event(
+            ledger,
+            book_id=events[0].entity_id,
+            event_type=PROSPECTIVE_REQUEST_ATTEMPT,
+            dedup_key="duplicate-attempt",
+            timestamp=Clock.now(),
+            payload=thaw(first.payload),
+            expected_previous_hash=current[-1].event_hash,
+        )
+    before = ledger.verified_events()
+    with pytest.raises(ValueError, match="invalid supervisor rejection"):
+        pending_observation_reviews(state)
+    assert ledger.verified_events() == before

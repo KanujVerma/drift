@@ -668,6 +668,83 @@ def _require_live_review(review: AuditEvent, decision_at: datetime) -> None:
         raise ValueError("submission is outside the review session")
 
 
+def _rejection_stage_provenance_matches(
+    events: tuple[AuditEvent, ...],
+    review: AuditEvent,
+    stage: AuditEvent,
+    raw: dict[str, Json],
+) -> bool:
+    """A direct-request stage must retain its unique completed request chain."""
+    identifier = raw.get("proposal_id")
+    if not isinstance(identifier, str):
+        return False
+    stage_data = thaw(stage.payload)
+    attempts = [
+        e
+        for e in events
+        if e.event_type == PROSPECTIVE_REQUEST_ATTEMPT
+        and (
+            thaw(e.payload).get("proposal_id") == identifier
+            or thaw(e.payload).get("review_hash") == review.event_hash
+            or e.deduplication_key == f"prospective-request-attempt:{identifier}"
+        )
+    ]
+    completions = [
+        e
+        for e in events
+        if e.event_type == PROSPECTIVE_REQUEST_COMPLETION
+        and (
+            thaw(e.payload).get("proposal_id") == identifier
+            or thaw(e.payload).get("review_hash") == review.event_hash
+            or e.deduplication_key == f"prospective-request-completion:{identifier}"
+            or any(
+                thaw(e.payload).get("attempt_hash") == a.event_hash for a in attempts
+            )
+        )
+    ]
+    if not attempts and not completions:
+        return (
+            "completion_hash" not in stage_data and "runtime_evidence" not in stage_data
+        )
+    if len(attempts) != 1 or len(completions) != 1:
+        return False
+    attempt, completion = attempts[0], completions[0]
+    attempt_data = thaw(attempt.payload)
+    completion_data = thaw(completion.payload)
+    evidence = stage_data.get("runtime_evidence")
+    return (
+        isinstance(evidence, dict)
+        and attempt.deduplication_key == f"prospective-request-attempt:{identifier}"
+        and completion.deduplication_key
+        == f"prospective-request-completion:{identifier}"
+        and events.index(review)
+        < events.index(attempt)
+        < events.index(completion)
+        < events.index(stage)
+        and review.timestamp
+        <= attempt.timestamp
+        <= completion.timestamp
+        <= stage.timestamp
+        and attempt_data.get("proposal_id") == identifier
+        and attempt_data.get("review_hash") == review.event_hash
+        and attempt_data.get("route")
+        == evidence.get("route")
+        == "chatgpt-plan-responses"
+        and isinstance(attempt_data.get("client_id"), str)
+        and attempt_data.get("client_id") == evidence.get("client_id")
+        and isinstance(attempt_data.get("account_subject_sha256"), str)
+        and attempt_data.get("account_subject_sha256")
+        == evidence.get("account_subject_sha256")
+        and evidence.get("review_hash") == review.event_hash
+        and completion_data.get("proposal_id") == identifier
+        and completion_data.get("review_hash") == review.event_hash
+        and completion_data.get("attempt_hash") == attempt.event_hash
+        and completion_data.get("proposal") == raw
+        and completion_data.get("runtime_evidence") == evidence
+        and stage_data.get("completion_hash") == completion.event_hash
+    )
+
+
 def _rejected_review_ids(events: tuple[AuditEvent, ...]) -> set[str]:
     """Validate explicit supervisor rejections as terminal, without decisions."""
     rejected: set[str] = set()
@@ -718,6 +795,7 @@ def _rejected_review_ids(events: tuple[AuditEvent, ...]) -> set[str]:
             or proposal.as_of != _review_context_time(review)
             or proposal.model_identity != thaw(review.payload).get("model_identity")
             or proposal.inference != "native_supervised"
+            or not _rejection_stage_provenance_matches(events, review, stage, raw)
             or not events.index(review) < events.index(stage) < index
             or not review.timestamp <= stage.timestamp <= event.timestamp
             or observation_date(event.timestamp) != observation_date(review.timestamp)
@@ -1654,6 +1732,20 @@ def record_supervisor_review(
     identifier = str(proposal.proposal_id)
     if identifier in _expired_review_ids(events):
         raise ValueError("review has expired")
+    if decision == "reject":
+        review = next(
+            (
+                e
+                for e in events
+                if e.event_hash == staged.get("review_hash")
+                and e.event_type == PROSPECTIVE_REVIEW
+            ),
+            None,
+        )
+        if review is None or not _rejection_stage_provenance_matches(
+            events, review, stage, raw
+        ):
+            raise ValueError("invalid supervisor rejection stage provenance")
     if decision == "approve":
         if set(citations) != set(proposal.evidence_ids):
             raise ValueError("supervisor must classify every cited item")
