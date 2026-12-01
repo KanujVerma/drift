@@ -48,3 +48,10 @@ def trade_timestamp(value: str) -> str | None:
     if canonical is None:
         return None
     return canonical.split(":", 2)[2].rsplit(":", 2)[0]
+
+
+def datetime_timestamp(value: datetime) -> str:
+    """Express an aware datetime as a UTC nanosecond boundary."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("timestamp boundary must be timezone-aware")
+    return value.astimezone(UTC).isoformat(timespec="microseconds")[:-6] + "000Z"

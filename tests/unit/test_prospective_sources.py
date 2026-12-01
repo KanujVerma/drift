@@ -1145,6 +1145,46 @@ def test_corrected_print_is_not_a_new_execution_observation(
     )
 
 
+@pytest.mark.parametrize("boundary", ["end", "receipt", "inclusive"])
+def test_trade_nanoseconds_respect_end_and_receipt(
+    monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    from drift.prospective.collect import collect_trades
+
+    start = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    instant = start + timedelta(seconds=1, microseconds=123456)
+    end = (
+        instant if boundary in ("end", "inclusive") else instant + timedelta(seconds=1)
+    )
+    received = (
+        instant
+        if boundary in ("receipt", "inclusive")
+        else instant + timedelta(seconds=1)
+    )
+    nanos = "000" if boundary == "inclusive" else "001"
+    row = {
+        "t": f"2026-11-27T16:00:01.123456{nanos}Z",
+        "p": 101,
+        "s": 100,
+        "i": 1,
+        "x": "V",
+        "c": ["@"],
+    }
+    monkeypatch.setattr(
+        "drift.historical.sources._alpaca_json_timed",
+        lambda *_: (
+            {"trades": {"AAPL": [row]}, "next_page_token": None},
+            200,
+            received,
+        ),
+    )
+    trades, gaps = collect_trades("iex", (("AAPL", start),), end)
+    if boundary == "inclusive":
+        assert len(trades) == 1 and not gaps
+    else:
+        assert not trades and gaps
+
+
 def test_trade_collector_rejects_reversed_nanoseconds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -475,6 +475,7 @@ def _collect_trade_window(
     from drift.historical.sources import _alpaca_json_timed
     from drift.prospective.trade_identity import (
         canonical_trade_id,
+        datetime_timestamp,
         normalize_trade_id,
         trade_timestamp,
     )
@@ -576,8 +577,11 @@ def _collect_trade_window(
                     malformed = True
                     break
                 stamp = trade_timestamp(source_id)
-                if stamp is None or (
-                    previous_stamp is not None and stamp < previous_stamp
+                if (
+                    stamp is None
+                    or stamp > datetime_timestamp(end)
+                    or stamp > datetime_timestamp(received)
+                    or (previous_stamp is not None and stamp < previous_stamp)
                 ):
                     malformed = True
                     break

@@ -2447,7 +2447,11 @@ def _valid_pilot_trade(
     if item.source_label != f"alpaca-trades-v2-{feed}":
         return False
     prefix = f"alpaca-trades-v2-{feed}:{symbol}:"
-    from drift.prospective.trade_identity import normalize_trade_id
+    from drift.prospective.trade_identity import (
+        datetime_timestamp,
+        normalize_trade_id,
+        trade_timestamp,
+    )
 
     source_id = (
         item.evidence_id.removeprefix("alpaca:benchmark:")
@@ -2456,6 +2460,9 @@ def _valid_pilot_trade(
     )
     canonical = normalize_trade_id(source_id)
     if canonical is None or not canonical.startswith(prefix):
+        return False
+    stamp = trade_timestamp(canonical)
+    if stamp is None or stamp > datetime_timestamp(item.available_at):
         return False
     raw_time, _exchange, _raw_id = canonical.removeprefix(prefix).rsplit(":", 2)
     try:
@@ -2470,9 +2477,11 @@ def _valid_pilot_trade(
     )
     return bool(
         observed == item.observed_at
+        and not item.summary.endswith(" Provider marked it corrected.")
         and day in allowed
         and is_session_day(day)
-        and session_open_utc(day) <= observed <= session_close_utc(day)
+        and datetime_timestamp(session_open_utc(day)) <= stamp
+        and stamp <= datetime_timestamp(session_close_utc(day))
     )
 
 
@@ -2487,7 +2496,7 @@ def _next_trade_observation(
 ) -> tuple[EvidenceItem, str | None] | None:
     """Earliest unused trade print strictly after the decision."""
     pilot = _pilot_book(mandate)
-    from drift.prospective.trade_identity import normalize_trade_id
+    from drift.prospective.trade_identity import normalize_trade_id, trade_timestamp
 
     used_keys = {normalize_trade_id(value) for value in used} if pilot else set()
     invalidated = _invalidated_trade_ids(packet, as_of) if pilot else set()
@@ -2510,10 +2519,20 @@ def _next_trade_observation(
     ]
     if not candidates:
         return None
-    chosen = sorted(
-        candidates,
-        key=lambda item: (item.observed_at, item.available_at, item.evidence_id),
-    )[0]
+    if pilot:
+        chosen = min(
+            candidates,
+            key=lambda item: (
+                trade_timestamp(item.evidence_id) or "",
+                item.available_at,
+                item.evidence_id,
+            ),
+        )
+    else:
+        chosen = min(
+            candidates,
+            key=lambda item: (item.observed_at, item.available_at, item.evidence_id),
+        )
     age = timedelta(hours=mandate.max_evidence_age_hours)
     observed_age = as_of - chosen.observed_at
     available_age = as_of - chosen.available_at
