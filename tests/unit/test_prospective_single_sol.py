@@ -75,8 +75,12 @@ def approve_fixture(
 
 
 @pytest.mark.parametrize(
-    "quantity, expected_status, expected_cash",
-    [(1, "filled", "9899"), (30, "rejected", "10000")],
+    "quantity, expected_status, expected_cash, include_baseline",
+    [
+        (1, "filled", "9899", True),
+        (1, "filled", "9899", False),
+        (30, "rejected", "10000", True),
+    ],
 )
 def test_single_sol_review_seal_causal_fill_and_report(
     tmp_path: Path,
@@ -84,6 +88,7 @@ def test_single_sol_review_seal_causal_fill_and_report(
     quantity: int,
     expected_status: str,
     expected_cash: str,
+    include_baseline: bool,
 ) -> None:
     issued = configured(tmp_path, monkeypatch)
     bar = Bar(
@@ -172,7 +177,8 @@ def test_single_sol_review_seal_causal_fill_and_report(
         price="500",
         price_role="trade",
     )
-    manager.ingest(IngestBatch(evidence=(baseline,)))
+    if include_baseline:
+        manager.ingest(IngestBatch(evidence=(baseline,)))
     first = sealed + timedelta(minutes=1)
     manager.ingest(IngestBatch(evidence=(trade(submitted, first, 1),)))
     with pilot_lock(tmp_path):
@@ -189,6 +195,8 @@ def test_single_sol_review_seal_causal_fill_and_report(
         )
     second_fill: Any = execute_books(tmp_path, "observation", second)["sol"]
     assert second_fill["status"] == expected_status
+    if expected_status == "filled":
+        assert pending_benchmark_after(tmp_path) is None
     report: Any = status_report(tmp_path, "observation", second)
     assert report["trusted_decision_records"] == {"sol": 1}
     assert report["recorded_session_count"] == 1
@@ -206,7 +214,7 @@ def test_single_sol_review_seal_causal_fill_and_report(
                 "alpaca-bars-v2-iex-raw",
                 covered_until=close_at,
             )
-            for symbol, price in (("AAPL", "101"), ("SPY", "500"))
+            for symbol, price in (("AAPL", "102"), ("SPY", "500"))
         )
         perform_daily(
             tmp_path,
@@ -217,14 +225,21 @@ def test_single_sol_review_seal_causal_fill_and_report(
         )
         closing: Any = manager.report(close_at)
         assert closing["benchmark_relative"]["status"] == "available"
-        assert closing["benchmark_relative"]["start_portfolio_value"] == "10000"
+        assert closing["net_asset_value"] == "10001"
+        assert closing["portfolio_return"] == "0.0001"
+        assert closing["benchmark_relative"]["start_portfolio_value"] == "10001"
+        assert closing["benchmark_relative"]["portfolio_change"] == "0"
+        assert "earlier performance" in closing["benchmark_relative"]["limitation"]
         price_benchmark = closing["price_return_benchmark"]
-        assert price_benchmark["status"] == "available"
-        assert price_benchmark["start_evidence_id"] == baseline.evidence_id
-        assert price_benchmark["limitation"] == (
-            "SPY price return; dividends are not credited to either side"
-            "; benchmark begins after the first decision while the book was in cash"
-        )
+        if include_baseline:
+            assert price_benchmark["status"] == "available"
+            assert price_benchmark["start_evidence_id"] == baseline.evidence_id
+            assert price_benchmark["limitation"] == (
+                "SPY price return; dividends are not credited to either side"
+                "; benchmark begins after the first decision while the book was in cash"
+            )
+        else:
+            assert price_benchmark["status"] == "unavailable"
         noticed_at = close_at + timedelta(minutes=1)
         trade_id = f"alpaca-trades-v2-iex:AAPL:{first.isoformat()}:V:2"
         notice = TradeInvalidation("AAPL", trade_id, noticed_at, "canceled")

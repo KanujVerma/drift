@@ -473,7 +473,12 @@ def _collect_trade_window(
 ) -> tuple[tuple[Trade, ...], tuple[str, ...]]:
     """Read actual trades after each sealed boundary; never infer a print from a bar."""
     from drift.historical.sources import _alpaca_json_timed
-    from drift.prospective.trade_identity import canonical_trade_id, normalize_trade_id
+    from drift.prospective.trade_identity import (
+        canonical_trade_id,
+        datetime_timestamp,
+        normalize_trade_id,
+        trade_timestamp,
+    )
 
     excluded_keys = {normalize_trade_id(item) for item in excluded}
 
@@ -485,6 +490,10 @@ def _collect_trade_window(
         token: str | None = None
         seen: set[str] = set()
         previous: datetime | None = None
+        previous_stamp: str | None = None
+        candidates: list[Trade] = []
+        invalidated: set[str] = set()
+        last_received: datetime | None = None
         for _ in range(5):
             query = {
                 "symbols": symbol,
@@ -515,8 +524,7 @@ def _collect_trade_window(
             ):
                 gaps.append(f"{symbol} trades: malformed page or pagination")
                 break
-            candidates: list[Trade] = []
-            invalidated: set[str] = set()
+            last_received = max(last_received or received, received)
             page_invalidations: list[TradeInvalidation] = []
             malformed = False
             for row in groups.get(symbol, []):
@@ -568,6 +576,16 @@ def _collect_trade_window(
                 except ValueError:
                     malformed = True
                     break
+                stamp = trade_timestamp(source_id)
+                if (
+                    stamp is None
+                    or stamp > datetime_timestamp(end)
+                    or stamp > datetime_timestamp(received)
+                    or (previous_stamp is not None and stamp < previous_stamp)
+                ):
+                    malformed = True
+                    break
+                previous_stamp = stamp
                 if update in ("canceled", "incorrect"):
                     invalidated.add(source_id)
                     page_invalidations.append(
@@ -576,7 +594,11 @@ def _collect_trade_window(
                     continue
                 if (
                     observed > boundary
-                    and conditions in ([], ["@"])
+                    and update is None
+                    and (
+                        conditions in ([], ["@"])
+                        or (conditions == [" "] and row.get("z") in ("A", "B"))
+                    )
                     and regular_session
                     and source_id not in excluded_keys
                 ):
@@ -600,14 +622,18 @@ def _collect_trade_window(
                 break
             if invalidations is not None:
                 invalidations.extend(page_invalidations)
-            candidate = next(
-                (row for row in candidates if row.source_id not in invalidated), None
-            )
-            if candidate is not None:
-                found[candidate.source_id] = candidate
-                break
             if not next_token:
-                gaps.append(f"{symbol} trades: no eligible post-decision print")
+                candidate = next(
+                    (row for row in candidates if row.source_id not in invalidated),
+                    None,
+                )
+                if candidate is None:
+                    gaps.append(f"{symbol} trades: no eligible post-decision print")
+                else:
+                    assert last_received is not None
+                    found[candidate.source_id] = replace(
+                        candidate, received_at=last_received
+                    )
                 break
             seen.add(next_token)
             token = next_token
@@ -1005,7 +1031,7 @@ def _evidence_items(collection: Collection, when: datetime) -> list[EvidenceItem
         if (
             trade.observed_at > trade.received_at
             or trade.received_at > when
-            or trade.update not in (None, "corrected")
+            or trade.update is not None
         ):
             continue
         rows.append(
@@ -1015,12 +1041,7 @@ def _evidence_items(collection: Collection, when: datetime) -> list[EvidenceItem
                 symbol=trade.symbol,
                 observed_at=trade.observed_at,
                 available_at=trade.received_at,
-                summary=f"Timestamped trade {trade.price} for {trade.symbol}."
-                + (
-                    " Provider marked it corrected."
-                    if trade.update == "corrected"
-                    else ""
-                ),
+                summary=f"Timestamped trade {trade.price} for {trade.symbol}.",
                 source_label=trade.source_label,
                 limitations=(
                     "trade print rounded half-up to cents; not an actual fill",

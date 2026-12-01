@@ -913,12 +913,12 @@ def test_expired_review_does_not_block_other_books_pending_fill(
     ).read_bytes() == sol_receipt
 
 
-@pytest.mark.parametrize("trade_before_baseline", [False, True])
+@pytest.mark.parametrize("ordering", ["before", "after", "ns_before", "ns_after"])
 @pytest.mark.parametrize("corrupt_baseline", [False, True])
 def test_next_daily_requests_and_executes_timestamped_alpaca_trade(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    trade_before_baseline: bool,
+    ordering: str,
     corrupt_baseline: bool,
 ) -> None:
     from argparse import Namespace
@@ -981,8 +981,16 @@ def test_next_daily_requests_and_executes_timestamped_alpaca_trade(
         else:
             assert pending_benchmark_after(tmp_path) == submitted_at
     monday = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
-    observed = monday - timedelta(seconds=4 if trade_before_baseline else 2)
-    baseline_stamp = (monday - timedelta(seconds=3)).isoformat()
+    observed = monday - timedelta(seconds=4 if ordering == "before" else 2)
+    baseline_time = monday - timedelta(seconds=3)
+    baseline_stamp = baseline_time.isoformat()
+    trade_stamp = observed.isoformat()
+    if ordering.startswith("ns_"):
+        observed = baseline_time.replace(microsecond=100000)
+        baseline_time = observed
+        baseline_stamp = observed.strftime("%Y-%m-%dT%H:%M:%S") + ".100000500Z"
+        ns = "100000100" if ordering == "ns_before" else "100000900"
+        trade_stamp = observed.strftime("%Y-%m-%dT%H:%M:%S") + f".{ns}Z"
     valid_baseline = f"alpaca:benchmark:alpaca-trades-v2-iex:SPY:{baseline_stamp}:V:3"
     market = replace(
         collection(monday),
@@ -994,11 +1002,11 @@ def test_next_daily_requests_and_executes_timestamped_alpaca_trade(
                 monday,
                 "102",
                 "alpaca-trades-v2-iex",
-                f"alpaca-trades-v2-iex:AAPL:{observed.isoformat()}:V:1",
+                f"alpaca-trades-v2-iex:AAPL:{trade_stamp}:V:1",
             ),
             Trade(
                 "SPY",
-                monday - timedelta(seconds=3),
+                baseline_time,
                 monday - timedelta(seconds=1),
                 "500",
                 "alpaca-trades-v2-iex",
@@ -1079,7 +1087,7 @@ def test_next_daily_requests_and_executes_timestamped_alpaca_trade(
         peer["benchmark_relative"]["start_evidence_id"] == relative["start_evidence_id"]
     )
     assert peer["benchmark_relative"]["start_as_of"] == relative["start_as_of"]
-    if trade_before_baseline or corrupt_baseline:
+    if ordering in ("before", "ns_before") or corrupt_baseline:
         assert benchmark["status"] == "unavailable"
     else:
         assert benchmark["status"] == "available"
@@ -2685,6 +2693,168 @@ def test_full_companyfacts_detect_conflict_with_an_older_stored_group() -> None:
     assert fact_disputes(prior, current)
 
 
+def test_pending_fill_skips_previously_stored_corrected_evidence() -> None:
+    from drift.manager.service import _next_trade_observation, _valid_pilot_trade
+
+    when = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    received = when + timedelta(minutes=1)
+    bar = Bar(
+        "AAPL",
+        when - timedelta(days=2),
+        "100",
+        "101",
+        when,
+        "alpaca-bars-v2-iex-raw",
+        covered_until=when,
+    )
+    observed = when + timedelta(seconds=1)
+    trade = Trade(
+        "AAPL",
+        observed,
+        received,
+        "100",
+        "alpaca-trades-v2-iex",
+        f"alpaca-trades-v2-iex:AAPL:{observed.isoformat()}:V:1",
+    )
+    packet = build_packet(
+        replace(collection(received), bars=(bar,), trades=(trade,)), readiness=False
+    )
+    stored = next(
+        item for item in packet.evidence if item.evidence_id == trade.source_id
+    )
+    corrected = stored.model_copy(
+        update={"summary": stored.summary + " Provider marked it corrected."}
+    )
+    spy_corrected = corrected.model_copy(
+        update={
+            "evidence_id": (
+                f"alpaca:benchmark:alpaca-trades-v2-iex:SPY:{observed.isoformat()}:V:1"
+            ),
+            "symbol": "SPY",
+        }
+    )
+    assert not _valid_pilot_trade(
+        spy_corrected, packet, mandate(), "SPY", benchmark=True
+    )
+    packet = packet.model_copy(
+        update={
+            "evidence": tuple(
+                corrected if item.evidence_id == stored.evidence_id else item
+                for item in packet.evidence
+            )
+        }
+    )
+    assert (
+        _next_trade_observation(
+            packet,
+            mandate(),
+            symbol="AAPL",
+            decision_at=when,
+            as_of=received,
+            used=set(),
+        )
+        is None
+    )
+    next_time = observed + timedelta(seconds=1)
+    later = stored.model_copy(
+        update={
+            "evidence_id": f"alpaca-trades-v2-iex:AAPL:{next_time.isoformat()}:V:2",
+            "observed_at": next_time,
+        }
+    )
+    packet = packet.model_copy(update={"evidence": (*packet.evidence, later)})
+    chosen = _next_trade_observation(
+        packet, mandate(), symbol="AAPL", decision_at=when, as_of=received, used=set()
+    )
+    assert chosen is not None and chosen[0].evidence_id == later.evidence_id
+
+
+def test_pending_fill_selects_earlier_nanosecond_before_earlier_receipt() -> None:
+    from drift.manager.service import _next_trade_observation
+
+    when = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    observed = when + timedelta(seconds=1, microseconds=123456)
+    received = when + timedelta(seconds=3)
+    bar = Bar(
+        "AAPL",
+        when - timedelta(days=2),
+        "100",
+        "101",
+        when,
+        "alpaca-bars-v2-iex-raw",
+        covered_until=when,
+    )
+    prefix = "alpaca-trades-v2-iex:AAPL:2026-11-27T16:00:01.123456"
+    early = Trade(
+        "AAPL", observed, received, "100", "alpaca-trades-v2-iex", prefix + "100Z:V:1"
+    )
+    late = Trade(
+        "AAPL",
+        observed,
+        received - timedelta(seconds=1),
+        "101",
+        "alpaca-trades-v2-iex",
+        prefix + "900Z:V:2",
+    )
+    packet = build_packet(
+        replace(collection(received), bars=(bar,), trades=(late, early)),
+        readiness=False,
+    )
+    chosen = _next_trade_observation(
+        packet, mandate(), symbol="AAPL", decision_at=when, as_of=received, used=set()
+    )
+    assert chosen is not None and chosen[0].evidence_id == early.source_id
+    from drift.manager.models import PROSPECTIVE_SEAL_REQUIRED
+
+    pilot_rules = mandate()
+    nonpilot = pilot_rules.model_copy(
+        update={
+            "acknowledgements": tuple(
+                item
+                for item in pilot_rules.acknowledgements
+                if item != PROSPECTIVE_SEAL_REQUIRED
+            )
+        }
+    )
+    old_behavior = _next_trade_observation(
+        packet, nonpilot, symbol="AAPL", decision_at=when, as_of=received, used=set()
+    )
+    assert old_behavior is not None and old_behavior[0].evidence_id == late.source_id
+
+
+@pytest.mark.parametrize("receipt_extra_us", [0, 1])
+def test_stored_trade_nanoseconds_do_not_exceed_receipt(receipt_extra_us: int) -> None:
+    from drift.manager.service import _next_trade_observation
+
+    when = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    observed = when + timedelta(seconds=1, microseconds=123456)
+    received = observed + timedelta(microseconds=receipt_extra_us)
+    bar = Bar(
+        "AAPL",
+        when - timedelta(days=2),
+        "100",
+        "101",
+        when,
+        "alpaca-bars-v2-iex-raw",
+        covered_until=when,
+    )
+    trade = Trade(
+        "AAPL",
+        observed,
+        received,
+        "100",
+        "alpaca-trades-v2-iex",
+        "alpaca-trades-v2-iex:AAPL:2026-11-27T16:00:01.123456001Z:V:1",
+    )
+    packet = build_packet(
+        replace(collection(received), bars=(bar,), trades=(trade,)), readiness=False
+    )
+    chosen = _next_trade_observation(
+        packet, mandate(), symbol="AAPL", decision_at=when, as_of=received, used=set()
+    )
+    assert (chosen is not None) is (receipt_extra_us == 1)
+
+
 def test_settlement_requires_regular_timestamped_trade_on_pinned_feed() -> None:
     from drift.manager.service import _next_trade_observation
 
@@ -3154,7 +3324,6 @@ def test_canceled_trade_after_interrupted_ingest_cannot_fill(
         "101",
         "alpaca-trades-v2-iex",
         f"alpaca-trades-v2-iex:AAPL:{corrected_at.isoformat()}:V:2",
-        "corrected",
     )
     notice = TradeInvalidation("AAPL", old_id, later, "canceled")
     outage_result = perform_daily(

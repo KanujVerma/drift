@@ -145,6 +145,49 @@ def test_trade_download_retains_actual_print_and_receipt_time(
     assert trades[0].source_label == "alpaca-trades-v2-iex"
 
 
+@pytest.mark.parametrize(
+    "tape,conditions,eligible",
+    [
+        ("A", [" "], True),
+        ("B", [" "], True),
+        ("C", [" "], False),
+        (None, [" "], False),
+        ("B", [" ", "I"], False),
+    ],
+)
+def test_tape_regular_sale_condition(
+    monkeypatch: pytest.MonkeyPatch,
+    tape: str | None,
+    conditions: list[str],
+    eligible: bool,
+) -> None:
+    from drift.prospective.collect import collect_trades
+
+    boundary = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    received = boundary + timedelta(minutes=1)
+    row = {
+        "t": "2026-11-27T16:00:01Z",
+        "p": 739.285,
+        "s": 40,
+        "i": 42,
+        "x": "V",
+        "z": tape,
+        "c": conditions,
+    }
+    monkeypatch.setattr(
+        "drift.historical.sources._alpaca_json_timed",
+        lambda *_: ({"trades": {"SPY": [row]}, "next_page_token": None}, 200, received),
+    )
+    trades, gaps = collect_trades("iex", (("SPY", boundary),), received)
+    assert bool(trades) is eligible
+    if eligible:
+        assert not gaps
+        assert trades[0].price == "739.29"
+        assert trades[0].received_at == received
+    else:
+        assert any("no eligible" in gap for gap in gaps)
+
+
 def test_historical_price_bar_contract_is_unchanged() -> None:
     from dataclasses import fields
 
@@ -1057,8 +1100,177 @@ def test_trade_identity_preserves_exchange_and_nanoseconds() -> None:
     assert normalize_trade_id(a) != normalize_trade_id(d)
 
 
+def test_corrected_print_is_not_a_new_execution_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from test_prospective_pilot_safety import collection
+
+    from drift.prospective.collect import Trade, collect_trades
+
+    start = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    received = start + timedelta(minutes=1)
+    row = {
+        "t": "2026-11-27T16:00:01Z",
+        "p": 101,
+        "s": 100,
+        "i": 1,
+        "x": "V",
+        "c": ["@"],
+        "u": "corrected",
+    }
+    monkeypatch.setattr(
+        "drift.historical.sources._alpaca_json_timed",
+        lambda *_: (
+            {"trades": {"AAPL": [row]}, "next_page_token": None},
+            200,
+            received,
+        ),
+    )
+    trades, _ = collect_trades("iex", (("AAPL", start),), received)
+    assert trades == ()
+    corrected = Trade(
+        "AAPL",
+        start + timedelta(seconds=1),
+        received,
+        "101",
+        "alpaca-trades-v2-iex",
+        "fixture",
+        "corrected",
+    )
+    assert not any(
+        item.price_role == "trade"
+        for item in new_items(set(), replace(collection(received), trades=(corrected,)))
+    )
+
+
+@pytest.mark.parametrize("boundary", ["end", "receipt", "inclusive"])
+def test_trade_nanoseconds_respect_end_and_receipt(
+    monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    from drift.prospective.collect import collect_trades
+
+    start = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    instant = start + timedelta(seconds=1, microseconds=123456)
+    end = (
+        instant if boundary in ("end", "inclusive") else instant + timedelta(seconds=1)
+    )
+    received = (
+        instant
+        if boundary in ("receipt", "inclusive")
+        else instant + timedelta(seconds=1)
+    )
+    nanos = "000" if boundary == "inclusive" else "001"
+    row = {
+        "t": f"2026-11-27T16:00:01.123456{nanos}Z",
+        "p": 101,
+        "s": 100,
+        "i": 1,
+        "x": "V",
+        "c": ["@"],
+    }
+    monkeypatch.setattr(
+        "drift.historical.sources._alpaca_json_timed",
+        lambda *_: (
+            {"trades": {"AAPL": [row]}, "next_page_token": None},
+            200,
+            received,
+        ),
+    )
+    trades, gaps = collect_trades("iex", (("AAPL", start),), end)
+    if boundary == "inclusive":
+        assert len(trades) == 1 and not gaps
+    else:
+        assert not trades and gaps
+
+
+def test_trade_collector_rejects_reversed_nanoseconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from drift.prospective.collect import collect_trades
+
+    start = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    received = start + timedelta(minutes=1)
+    rows = [
+        {
+            "t": f"2026-11-27T16:00:01.123456{ns}Z",
+            "p": 101,
+            "s": 100,
+            "i": i,
+            "x": "V",
+            "c": ["@"],
+        }
+        for i, ns in ((1, "900"), (2, "100"))
+    ]
+    monkeypatch.setattr(
+        "drift.historical.sources._alpaca_json_timed",
+        lambda *_: ({"trades": {"AAPL": rows}, "next_page_token": None}, 200, received),
+    )
+    trades, gaps = collect_trades("iex", (("AAPL", start),), received)
+    assert not trades and any("unordered" in gap for gap in gaps)
+
+
+@pytest.mark.parametrize(
+    "case", ["invalidated", "fallback", "complete", "failure", "limit"]
+)
+def test_trade_collector_checks_all_pages_before_selecting(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from drift.prospective.collect import collect_trades
+
+    start = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    received = start + timedelta(minutes=1)
+    row = {
+        "t": "2026-11-27T16:00:01Z",
+        "p": 101,
+        "s": 100,
+        "i": 1,
+        "x": "V",
+        "c": ["@"],
+    }
+    calls: list[str | None] = []
+
+    def fetch(_path: str, query: dict[str, str]) -> tuple[object, int, datetime]:
+        token = query.get("page_token")
+        calls.append(token)
+        if token is None:
+            return {"trades": {"AAPL": [row]}, "next_page_token": "1"}, 200, received
+        if case == "failure":
+            return {}, 500, received + timedelta(seconds=1)
+        if case == "limit":
+            return {"trades": {}, "next_page_token": str(int(token) + 1)}, 200, received
+        later = [dict(row, u="canceled")] if case in ("invalidated", "fallback") else []
+        if case == "fallback":
+            later.append(dict(row, t="2026-11-27T16:00:02Z", i=2, p=102))
+        return (
+            {"trades": {"AAPL": later}, "next_page_token": None},
+            200,
+            received + timedelta(seconds=1),
+        )
+
+    monkeypatch.setattr("drift.historical.sources._alpaca_json_timed", fetch)
+    notices: list[TradeInvalidation] = []
+    trades, gaps = collect_trades(
+        "iex", (("AAPL", start),), received, invalidations=notices
+    )
+    assert len(calls) >= 2
+    if case in ("complete", "fallback"):
+        assert len(trades) == 1 and not gaps
+        assert trades[0].received_at == received + timedelta(seconds=1)
+        if case == "fallback":
+            assert trades[0].price == "102"
+            assert len(notices) == 1 and notices[0].status == "canceled"
+    else:
+        assert not trades and gaps
+        if case == "invalidated":
+            assert len(notices) == 1 and notices[0].status == "canceled"
+
+
+@pytest.mark.parametrize("conditions", [["@"], [" "]])
 def test_trade_collector_skips_canceled_and_incorrect_updates(
     monkeypatch: pytest.MonkeyPatch,
+    conditions: list[str],
 ) -> None:
     from drift.prospective.collect import collect_trades
 
@@ -1070,7 +1282,8 @@ def test_trade_collector_skips_canceled_and_incorrect_updates(
             "p": price,
             "s": 100,
             "i": i,
-            "c": ["@"],
+            "c": conditions,
+            "z": "B",
             "x": "V",
             "u": update,
         }
@@ -1078,8 +1291,10 @@ def test_trade_collector_skips_canceled_and_incorrect_updates(
             (1, 140, "canceled"),
             (2, 120, "incorrect"),
             (3, 101, "corrected"),
+            (4, 102, None),
         )
     ]
+    rows[-1].pop("u")
     monkeypatch.setattr(
         "drift.historical.sources._alpaca_json_timed",
         lambda *_: ({"trades": {"AAPL": rows}, "next_page_token": None}, 200, received),
@@ -1088,7 +1303,7 @@ def test_trade_collector_skips_canceled_and_incorrect_updates(
     trades, gaps = collect_trades(
         "iex", (("AAPL", start),), received, invalidations=notices
     )
-    assert not gaps and len(trades) == 1 and trades[0].price == "101"
+    assert not gaps and len(trades) == 1 and trades[0].price == "102"
     assert {notice.status for notice in notices} == {"canceled", "incorrect"}
 
 
