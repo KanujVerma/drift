@@ -66,6 +66,8 @@ def validate_comparisons(
     The caller must independently authenticate review binding and citation rules.
     """
     allowed: set[str] = set()
+    symbols: set[str] = set()
+    statements: set[str] = set()
     for claim in proposal.comparison_claims:
         start = evidence.get(claim.start_evidence_id)
         end = evidence.get(claim.end_evidence_id)
@@ -124,4 +126,27 @@ def validate_comparisons(
         if claim.statement != f"{prefix}: {change:.2f}%.":
             return frozenset(), False
         allowed.update((start.evidence_id, end.evidence_id))
+        symbols.add(symbol)
+        statements.add(claim.statement)
+    other_lines = [
+        line
+        for text in (
+            proposal.thesis,
+            proposal.allocation_reasoning,
+            proposal.uncertainty,
+        )
+        for line in text.splitlines()
+        if line not in statements
+    ]
+    other_lines.extend(
+        condition.text for condition in proposal.exit_conditions if condition.text
+    )
+    if any(
+        re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(symbol)}(?![A-Za-z0-9])", line, re.IGNORECASE
+        )
+        for symbol in symbols
+        for line in other_lines
+    ):
+        return frozenset(), False
     return frozenset(allowed), True

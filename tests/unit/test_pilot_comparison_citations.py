@@ -84,7 +84,9 @@ def test_retained_rejection_requires_explicit_mechanical_bindings() -> None:
     # This is a synthetic description of the saved values, never a resubmission.
     described = original.model_copy(
         update={
-            "thesis": original.thesis + "\n" + "\n".join(c.statement for c in claims),
+            "thesis": "Review the supplied values.\n"
+            + "\n".join(c.statement for c in claims),
+            "allocation_reasoning": "Test comparison values.",
             "comparison_claims": tuple(claims),
         }
     )
@@ -121,6 +123,7 @@ def test_retained_comparison_rejects_misleading_or_missing_binding() -> None:
     )
     cases = (
         (claim, "The comparison was false: " + correct),
+        (claim, "SPY rose over 21 sessions.\n" + correct),
         (
             claim.model_copy(update={"statement": correct.replace("-5.62", "5.62")}),
             correct.replace("-5.62", "5.62"),
@@ -135,7 +138,11 @@ def test_retained_comparison_rejects_misleading_or_missing_binding() -> None:
     )
     for candidate, statement in cases:
         submitted = proposal.model_copy(
-            update={"thesis": statement, "comparison_claims": (candidate,)}
+            update={
+                "thesis": statement,
+                "allocation_reasoning": "Fixture",
+                "comparison_claims": (candidate,),
+            }
         )
         assert validate_comparisons(submitted, evidence, screen) == (frozenset(), False)
 
@@ -182,7 +189,11 @@ def test_comparison_fact_identity_mismatches_fail_closed(mismatch: str) -> None:
         statement=statement,
     )
     submitted = proposal.model_copy(
-        update={"thesis": statement, "comparison_claims": (claim,)}
+        update={
+            "thesis": statement,
+            "allocation_reasoning": "Fixture",
+            "comparison_claims": (claim,),
+        }
     )
     assert validate_comparisons(submitted, evidence, screen) == (frozenset(), False)
 
@@ -220,8 +231,8 @@ def test_comparison_price_cannot_replace_direct_support_or_price() -> None:
     assert no_price.status == "rejected"
     assert any("no cited observation price" in reason for reason in no_price.reasons)
     valid = _decision_for_comparison(("ev-close", "ev-beta"), comparison_ids=allowed)
-    assert valid.status == "accepted"
-    assert valid.fill_price == "100" and valid.price_evidence_id == "ev-close"
+    assert valid.status == "escalated"
+    assert valid.fill_price is None and valid.price_evidence_id is None
     oversized = _decision_for_comparison(
         ("ev-close", "ev-beta"), comparison_ids=allowed, quantity=30
     )
@@ -396,9 +407,10 @@ def test_disputed_fact_rejects_even_with_other_valid_support(fact_symbol: str) -
         "XOM",
         "PG",
         "PG-fact",
+        "misleading-alias",
     ],
 )
-def test_saved_review_accepts_screened_comparisons_and_recovers(
+def test_saved_review_escalates_verified_comparisons_and_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unrelated_symbol: str | None
 ) -> None:
     when = datetime(2026, 11, 27, 16, 0, tzinfo=UTC)
@@ -501,7 +513,7 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
                 if row["symbol"] == "PG" and ":AssetsCurrent:" in row["evidence_id"]
             ),
         )
-    elif unrelated_symbol is not None:
+    elif unrelated_symbol is not None and unrelated_symbol != "misleading-alias":
         extra = (
             next(
                 row["evidence_id"]
@@ -515,7 +527,10 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
         action="buy",
         symbol="AAPL",
         quantity=4,
-        thesis=f"Compare AAPL and alternatives.\n{spy_statement}\n{pg_statement}",
+        thesis=(
+            "The benchmark rose.\n" if unrelated_symbol == "misleading-alias" else ""
+        )
+        + f"Compare AAPL and alternatives.\n{spy_statement}\n{pg_statement}",
         evidence_ids=(aapl, spy_start, spy, pg_start, pg, *extra),
         comparison_claims=(
             ComparisonClaim(
@@ -532,7 +547,8 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
             ),
         ),
         uncertainty="Synthetic data.",
-        allocation_reasoning="PG current assets are irrelevant to this comparison.",
+        allocation_reasoning="The unrelated current assets fact is not part of this "
+        "comparison.",
         exit_conditions=(ExitCondition(kind="price_below", threshold="90"),),
         execution="simulation",
         inference="native_supervised",
@@ -550,10 +566,10 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     result = apply_proposal(tmp_path, "observation", "terra", path)
     assert isinstance(result, dict)
-    if unrelated_symbol is not None:
+    if unrelated_symbol is not None and unrelated_symbol != "misleading-alias":
         assert result["status"] == "rejected", str(result["reasons"])
         return
-    assert result["status"] == "accepted", str(result["reasons"])
+    assert result["status"] == "escalated", str(result["reasons"])
     assert result["fill"] is None
     recovered = PortfolioManager.recover(tmp_path / "observation" / "terra.sqlite")
     report = recovered.context(submitted)
@@ -578,17 +594,13 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
         tmp_path / "observation", trade_at, "complete", coverage_at=trade_at
     )
     execution = execute_books(tmp_path, "observation", trade_at)["terra"]
-    assert isinstance(execution, dict) and execution["status"] == "rejected"
-    rows = execution["results"]
-    assert isinstance(rows, list) and len(rows) == 1
-    row = rows[0]
-    assert isinstance(row, dict) and isinstance(row["reasons"], list)
-    assert any(
-        isinstance(reason, str) and reason.startswith("unsafe_position_limit:")
-        for reason in row["reasons"]
-    )
-    snapshot = execution["snapshot"]
-    assert isinstance(snapshot, dict) and snapshot["cash"] == "10000"
+    assert isinstance(execution, dict) and execution["status"] == "idle"
+    assert execution["results"] == []
+    after = PortfolioManager.recover(tmp_path / "observation" / "terra.sqlite")
+    after_context = after.context(trade_at)
+    assert isinstance(after_context, dict)
+    assert isinstance(after_context["book"], dict)
+    assert after_context["book"]["cash"] == "10000"
     # A caller cannot borrow that review's citations for a different proposal.
     unbound = proposal.model_copy(
         update={

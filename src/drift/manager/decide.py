@@ -204,6 +204,12 @@ def decide_proposal(
     if not comparison_claims_valid:
         reasons.append("unsupported_evidence: comparison claim could not be verified")
     escalate = False
+    if comparison_evidence_ids.intersection(proposal.evidence_ids):
+        escalate = True
+        reasons.append(
+            "escalated_comparison_review: free-form reasoning requires "
+            "supervised review"
+        )
     if not session_date_ok:
         if session_in_future:
             reasons.append(
