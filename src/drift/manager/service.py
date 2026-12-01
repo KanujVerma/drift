@@ -2973,8 +2973,9 @@ def _price_benchmark(
         return unavailable
     start = starts[0]
     end = max(ends, key=lambda item: (item.observed_at, item.available_at))
+    start_stamp: str | None = None
     if pilot:
-        from drift.prospective.trade_identity import normalize_trade_id
+        from drift.prospective.trade_identity import normalize_trade_id, trade_timestamp
 
         baseline_id = normalize_trade_id(
             start.evidence_id.removeprefix("alpaca:benchmark:")
@@ -2986,6 +2987,9 @@ def _price_benchmark(
                 start, original_packet, original_mandate, "SPY", benchmark=True
             )
         ):
+            return unavailable
+        start_stamp = trade_timestamp(baseline_id)
+        if start_stamp is None:
             return unavailable
     same_feed = start.source_label == end.source_label or any(
         start.source_label == f"alpaca-trades-v2-{feed}"
@@ -3004,7 +3008,9 @@ def _price_benchmark(
                 event.timestamp <= start.available_at
                 or not any(
                     item.evidence_id == thaw(event.payload).get("price_evidence_id")
-                    and item.observed_at >= start.observed_at
+                    and (fill_stamp := trade_timestamp(item.evidence_id)) is not None
+                    and start_stamp is not None
+                    and fill_stamp >= start_stamp
                     for item in packet.evidence
                 )
             )

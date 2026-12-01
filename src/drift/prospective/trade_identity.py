@@ -40,3 +40,11 @@ def normalize_trade_id(value: str) -> str | None:
         )
     except ValueError, OverflowError:
         return None
+
+
+def trade_timestamp(value: str) -> str | None:
+    """Return a UTC nanosecond timestamp suitable for chronological comparison."""
+    canonical = normalize_trade_id(value)
+    if canonical is None:
+        return None
+    return canonical.split(":", 2)[2].rsplit(":", 2)[0]
