@@ -229,6 +229,8 @@ def test_second_daily_records_receipt_and_rejects_late_submission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from test_prospective_pilot_safety import approve_fixture
+
     first = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
     bar = Bar("AAPL", datetime(2026, 11, 27, 14, 30, tzinfo=UTC), "100", "101", first)
     initial = replace(_collection(), collected_at=first, bars=(bar,))
@@ -259,6 +261,7 @@ def test_second_daily_records_receipt_and_rejects_late_submission(
         ),
         encoding="utf-8",
     )
+    approve_fixture(tmp_path, "terra", proposal, monkeypatch)
     second = first + timedelta(minutes=5)
 
     class Clock(datetime):
@@ -292,6 +295,7 @@ def test_second_daily_records_receipt_and_rejects_late_submission(
         ),
         encoding="utf-8",
     )
+    approve_fixture(late_root, "terra", late_proposal, monkeypatch)
     monday = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
 
     class LateClock(datetime):

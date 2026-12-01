@@ -1,0 +1,319 @@
+{
+  "proposal": {
+    "action": "buy",
+    "allocation_reasoning": "PG ranked first on 63-session momentum, but its comparable quarterly EPS rose only about 1%. LIN had positive momentum but lacks a matched prior-year earnings comparison in the supplied facts. NEE had the weakest 63-session gain among the four shortlist names, and its latest supplied EPS is from March. The other names did not make the shortlist, and MDY also missed the liquidity floor. With no existing holdings or prior outcomes to support a larger commitment, retain most of the $10,000 in cash. Four shares at the $358.57 reference close would cost $1,434.28 before the $1 simulation fee, leaving $8,564.72 in cash and about 14.3% in AAPL. That close is not a fill: wait for a later trade observation and skip the fill if it would breach the 25% position cap or $2,000 cash floor.",
+    "as_of": "2026-11-30T14:36:33.827997Z",
+    "evidence_ids": [
+      "alpaca-bars-v2-iex-raw:AAPL:close:2026-11-27",
+      "alpaca-bars-v2-iex-raw:AAPL:close:2026-10-28",
+      "alpaca-bars-v2-iex-raw:AAPL:close:2026-08-28",
+      "alpaca-bars-v2-iex-raw:SPY:close:2026-11-27",
+      "alpaca-bars-v2-iex-raw:SPY:close:2026-10-28",
+      "alpaca-bars-v2-iex-raw:SPY:close:2026-08-28",
+      "sec:fact:AAPL:EarningsPerShareDiluted:2025-09-27:2024-09-29:2026-11-03:10-K:USD/shares:accn=0000320193-26-000026",
+      "sec:fact:AAPL:EarningsPerShareDiluted:2026-09-26:2025-09-28:2026-11-03:10-K:USD/shares:accn=0000320193-26-000026",
+      "sec:fact:AAPL:RevenueFromContractWithCustomerExcludingAssessedTax:2025-09-27:2024-09-29:2026-11-03:10-K:USD:accn=0000320193-26-000026",
+      "sec:fact:AAPL:RevenueFromContractWithCustomerExcludingAssessedTax:2026-09-26:2025-09-28:2026-11-03:10-K:USD:accn=0000320193-26-000026",
+      "sec:fact:PG:EarningsPerShareDiluted:2025-09-30:2025-07-01:2026-10-22:10-Q:USD/shares:accn=0000080424-26-000256",
+      "sec:fact:PG:EarningsPerShareDiluted:2026-09-30:2026-07-01:2026-10-22:10-Q:USD/shares:accn=0000080424-26-000256"
+    ],
+    "execution": "simulation",
+    "exit_conditions": [
+      {
+        "kind": "price_below",
+        "text": null,
+        "threshold": "344.06"
+      },
+      {
+        "kind": "narrative",
+        "text": "Reassess for exit if a new comparable filing shows year-over-year revenue or diluted EPS contraction.",
+        "threshold": null
+      }
+    ],
+    "inference": "native_supervised",
+    "model_identity": "codex/gpt-6.2-sol@xhigh",
+    "proposal_id": "22381f0b-b808-7968-85a5-f6d8fe38ae4a",
+    "quantity": 4,
+    "schema_version": "1",
+    "symbol": "AAPL",
+    "system_cost": null,
+    "thesis": "AAPL offers the strongest combination of price momentum and comparable financial growth among the shortlisted names. Its raw close rose 4.22% over 21 sessions and 12.20% over 63 sessions, while SPY, the market proxy, fell 5.62% and 5.25%, respectively. The supplied annual figures show diluted EPS rising from $7.46 to $8.98 and revenue rising 15.06%. That combination supports a small exploratory simulation position rather than remaining entirely in cash.",
+    "uncertainty": "The reference close is about 68 hours old and implies roughly 40 times reported annual diluted EPS, leaving room for a valuation decline even if earnings grow. The raw price changes are not total returns, and the supplied evidence does not establish a durable competitive advantage or an investing edge. The later simulated fill price is unknown."
+  },
+  "evidence": [
+    {
+      "available_at": "2026-11-30T14:35:44.156565+00:00",
+      "evidence_id": "alpaca-bars-v2-iex-raw:AAPL:close:2026-08-28",
+      "integrity_hash": "1519401f1bc6b2512611b40e8bdb6a663c203544b9e8512922f4e43363f3a1a5",
+      "kind": "observation",
+      "limitations": [
+        "alpaca-bars-v2-iex-raw rounded half-up to cents; raw prices; collected 2026-11-30T14:35:44.156565+00:00",
+        "admitted only after the session close; the first post-close value is kept"
+      ],
+      "observed_at": "2026-08-28T20:00:00+00:00",
+      "price": "319.58",
+      "price_role": "close",
+      "source_label": "alpaca-bars-v2-iex-raw",
+      "summary": "Daily close 319.58 for AAPL. Volume 1076745.",
+      "symbol": "AAPL",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:35:44.156565+00:00",
+      "evidence_id": "alpaca-bars-v2-iex-raw:AAPL:close:2026-10-28",
+      "integrity_hash": "59a44f21eddae6a8341394b6c55f5fce9f1a1022cfcc92b595daca258c119fd9",
+      "kind": "observation",
+      "limitations": [
+        "alpaca-bars-v2-iex-raw rounded half-up to cents; raw prices; collected 2026-11-30T14:35:44.156565+00:00",
+        "admitted only after the session close; the first post-close value is kept"
+      ],
+      "observed_at": "2026-10-28T20:00:00+00:00",
+      "price": "344.06",
+      "price_role": "close",
+      "source_label": "alpaca-bars-v2-iex-raw",
+      "summary": "Daily close 344.06 for AAPL. Volume 882011.",
+      "symbol": "AAPL",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:35:44.156565+00:00",
+      "evidence_id": "alpaca-bars-v2-iex-raw:AAPL:close:2026-11-27",
+      "integrity_hash": "f66f1e146ae77115efa29af185be0b2de1c2fb0850afee176d32d002c39af1d2",
+      "kind": "observation",
+      "limitations": [
+        "alpaca-bars-v2-iex-raw rounded half-up to cents; raw prices; collected 2026-11-30T14:35:44.156565+00:00",
+        "admitted only after the session close; the first post-close value is kept"
+      ],
+      "observed_at": "2026-11-27T18:00:00+00:00",
+      "price": "358.57",
+      "price_role": "close",
+      "source_label": "alpaca-bars-v2-iex-raw",
+      "summary": "Daily close 358.57 for AAPL. Volume 770828.",
+      "symbol": "AAPL",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:35:44.156565+00:00",
+      "evidence_id": "alpaca-bars-v2-iex-raw:SPY:close:2026-08-28",
+      "integrity_hash": "60b229890f3cb482ff21ce03092cff73e03904d1fa79ba226b25c7ba66a9e85c",
+      "kind": "observation",
+      "limitations": [
+        "alpaca-bars-v2-iex-raw rounded half-up to cents; raw prices; collected 2026-11-30T14:35:44.156565+00:00",
+        "admitted only after the session close; the first post-close value is kept"
+      ],
+      "observed_at": "2026-08-28T20:00:00+00:00",
+      "price": "769.28",
+      "price_role": "close",
+      "source_label": "alpaca-bars-v2-iex-raw",
+      "summary": "Daily close 769.28 for SPY. Volume 1162974.",
+      "symbol": "SPY",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:35:44.156565+00:00",
+      "evidence_id": "alpaca-bars-v2-iex-raw:SPY:close:2026-10-28",
+      "integrity_hash": "9ee4d8fb020e8603a37c1ad9b628aaa23c721c7015456b73a702482742fd58d4",
+      "kind": "observation",
+      "limitations": [
+        "alpaca-bars-v2-iex-raw rounded half-up to cents; raw prices; collected 2026-11-30T14:35:44.156565+00:00",
+        "admitted only after the session close; the first post-close value is kept"
+      ],
+      "observed_at": "2026-10-28T20:00:00+00:00",
+      "price": "772.28",
+      "price_role": "close",
+      "source_label": "alpaca-bars-v2-iex-raw",
+      "summary": "Daily close 772.28 for SPY. Volume 1163105.",
+      "symbol": "SPY",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:35:44.156565+00:00",
+      "evidence_id": "alpaca-bars-v2-iex-raw:SPY:close:2026-11-27",
+      "integrity_hash": "f5cc9dbbd71143f4dff8203177e418e253dd0bdf380f56e1fd97343352adf795",
+      "kind": "observation",
+      "limitations": [
+        "alpaca-bars-v2-iex-raw rounded half-up to cents; raw prices; collected 2026-11-30T14:35:44.156565+00:00",
+        "admitted only after the session close; the first post-close value is kept"
+      ],
+      "observed_at": "2026-11-27T18:00:00+00:00",
+      "price": "728.86",
+      "price_role": "close",
+      "source_label": "alpaca-bars-v2-iex-raw",
+      "summary": "Daily close 728.86 for SPY. Volume 1105628.",
+      "symbol": "SPY",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:36:33.827997+00:00",
+      "evidence_id": "sec:fact:AAPL:EarningsPerShareDiluted:2025-09-27:2024-09-29:2026-11-03:10-K:USD/shares:accn=0000320193-26-000026",
+      "integrity_hash": "ecc01e10be47a06f5565eb384628a5fdb59a929e6b0e7c0d59510b3b66bc43f5",
+      "kind": "fundamental",
+      "limitations": [
+        "SEC companyfacts value; the row may not say which period it is; not origin authentication",
+        "date-only filing time is conservatively bounded at the end of the New York filing date, not a measured acceptance time"
+      ],
+      "observed_at": "2026-11-04T04:59:59.999999+00:00",
+      "price": null,
+      "price_role": null,
+      "source_label": "sec-companyfacts-pilot",
+      "summary": "EarningsPerShareDiluted 7.46 USD/shares period end 2025-09-27 period start 2024-09-29 form 10-K filed 2026-11-03.",
+      "symbol": "AAPL",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:36:33.827997+00:00",
+      "evidence_id": "sec:fact:AAPL:EarningsPerShareDiluted:2026-09-26:2025-09-28:2026-11-03:10-K:USD/shares:accn=0000320193-26-000026",
+      "integrity_hash": "b59bc699ebb09807b4b3a4922c9fdba4b65b479a135baace7b9be4fb7a32c4b4",
+      "kind": "fundamental",
+      "limitations": [
+        "SEC companyfacts value; the row may not say which period it is; not origin authentication",
+        "date-only filing time is conservatively bounded at the end of the New York filing date, not a measured acceptance time"
+      ],
+      "observed_at": "2026-11-04T04:59:59.999999+00:00",
+      "price": null,
+      "price_role": null,
+      "source_label": "sec-companyfacts-pilot",
+      "summary": "EarningsPerShareDiluted 8.98 USD/shares period end 2026-09-26 period start 2025-09-28 form 10-K filed 2026-11-03.",
+      "symbol": "AAPL",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:36:33.827997+00:00",
+      "evidence_id": "sec:fact:AAPL:RevenueFromContractWithCustomerExcludingAssessedTax:2025-09-27:2024-09-29:2026-11-03:10-K:USD:accn=0000320193-26-000026",
+      "integrity_hash": "023f2755b919c2ea2efb925091a05725b2ce68a08839484ac680095c349b99d2",
+      "kind": "fundamental",
+      "limitations": [
+        "SEC companyfacts value; the row may not say which period it is; not origin authentication",
+        "date-only filing time is conservatively bounded at the end of the New York filing date, not a measured acceptance time"
+      ],
+      "observed_at": "2026-11-04T04:59:59.999999+00:00",
+      "price": null,
+      "price_role": null,
+      "source_label": "sec-companyfacts-pilot",
+      "summary": "RevenueFromContractWithCustomerExcludingAssessedTax 416161000000 USD period end 2025-09-27 period start 2024-09-29 form 10-K filed 2026-11-03.",
+      "symbol": "AAPL",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:36:33.827997+00:00",
+      "evidence_id": "sec:fact:AAPL:RevenueFromContractWithCustomerExcludingAssessedTax:2026-09-26:2025-09-28:2026-11-03:10-K:USD:accn=0000320193-26-000026",
+      "integrity_hash": "45f5884a3916a6405a58b35e4d227f34d96c59d7c027d9da988f94875a27dced",
+      "kind": "fundamental",
+      "limitations": [
+        "SEC companyfacts value; the row may not say which period it is; not origin authentication",
+        "date-only filing time is conservatively bounded at the end of the New York filing date, not a measured acceptance time"
+      ],
+      "observed_at": "2026-11-04T04:59:59.999999+00:00",
+      "price": null,
+      "price_role": null,
+      "source_label": "sec-companyfacts-pilot",
+      "summary": "RevenueFromContractWithCustomerExcludingAssessedTax 478834000000 USD period end 2026-09-26 period start 2025-09-28 form 10-K filed 2026-11-03.",
+      "symbol": "AAPL",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:36:33.827997+00:00",
+      "evidence_id": "sec:fact:PG:EarningsPerShareDiluted:2025-09-30:2025-07-01:2026-10-22:10-Q:USD/shares:accn=0000080424-26-000256",
+      "integrity_hash": "476b7648ad3ece4adcab89f56580533b2a0d25d7190ce364cc438af710e8a511",
+      "kind": "fundamental",
+      "limitations": [
+        "SEC companyfacts value; the row may not say which period it is; not origin authentication",
+        "date-only filing time is conservatively bounded at the end of the New York filing date, not a measured acceptance time"
+      ],
+      "observed_at": "2026-10-23T03:59:59.999999+00:00",
+      "price": null,
+      "price_role": null,
+      "source_label": "sec-companyfacts-pilot",
+      "summary": "EarningsPerShareDiluted 1.95 USD/shares period end 2025-09-30 period start 2025-07-01 form 10-Q filed 2026-10-22.",
+      "symbol": "PG",
+      "untrusted_text": true
+    },
+    {
+      "available_at": "2026-11-30T14:36:33.827997+00:00",
+      "evidence_id": "sec:fact:PG:EarningsPerShareDiluted:2026-09-30:2026-07-01:2026-10-22:10-Q:USD/shares:accn=0000080424-26-000256",
+      "integrity_hash": "8a03d4cca7d597991fcebc80bba213f6f26031c0f856a84349333d052ee2ca66",
+      "kind": "fundamental",
+      "limitations": [
+        "SEC companyfacts value; the row may not say which period it is; not origin authentication",
+        "date-only filing time is conservatively bounded at the end of the New York filing date, not a measured acceptance time"
+      ],
+      "observed_at": "2026-10-23T03:59:59.999999+00:00",
+      "price": null,
+      "price_role": null,
+      "source_label": "sec-companyfacts-pilot",
+      "summary": "EarningsPerShareDiluted 1.97 USD/shares period end 2026-09-30 period start 2026-07-01 form 10-Q filed 2026-10-22.",
+      "symbol": "PG",
+      "untrusted_text": true
+    }
+  ],
+  "screen": [
+    {
+      "anchor_21_evidence_id": "alpaca-bars-v2-iex-raw:AAPL:close:2026-10-28",
+      "anchor_63_evidence_id": "alpaca-bars-v2-iex-raw:AAPL:close:2026-08-28",
+      "inclusion": "ranked",
+      "latest_close": "358.57",
+      "latest_evidence_id": "alpaca-bars-v2-iex-raw:AAPL:close:2026-11-27",
+      "median_dollar_volume": "449672671.78",
+      "notes": [
+        "trading-authorized on this isolated book",
+        "ranked in the top 4 by 63-session return"
+      ],
+      "price_over_eps": "39.93",
+      "research_eligible": true,
+      "return_21": "4.22 percent",
+      "return_63": "12.20 percent",
+      "screen_pass": true,
+      "sessions": 103,
+      "shortlisted": true,
+      "symbol": "AAPL",
+      "trading_authorized": true,
+      "trend_vs_mean": "5.48 percent"
+    },
+    {
+      "anchor_21_evidence_id": "alpaca-bars-v2-iex-raw:PG:close:2026-10-28",
+      "anchor_63_evidence_id": "alpaca-bars-v2-iex-raw:PG:close:2026-08-28",
+      "inclusion": "ranked",
+      "latest_close": "172.81",
+      "latest_evidence_id": "alpaca-bars-v2-iex-raw:PG:close:2026-11-27",
+      "median_dollar_volume": "76177305.84",
+      "notes": [
+        "trading-authorized on this isolated book",
+        "ranked in the top 4 by 63-session return"
+      ],
+      "price_over_eps": "87.72",
+      "research_eligible": true,
+      "return_21": "9.16 percent",
+      "return_63": "20.24 percent",
+      "screen_pass": true,
+      "sessions": 103,
+      "shortlisted": true,
+      "symbol": "PG",
+      "trading_authorized": true,
+      "trend_vs_mean": "10.64 percent"
+    },
+    {
+      "anchor_21_evidence_id": "alpaca-bars-v2-iex-raw:SPY:close:2026-10-28",
+      "anchor_63_evidence_id": "alpaca-bars-v2-iex-raw:SPY:close:2026-08-28",
+      "inclusion": "not_shortlisted",
+      "latest_close": "728.86",
+      "latest_evidence_id": "alpaca-bars-v2-iex-raw:SPY:close:2026-11-27",
+      "median_dollar_volume": "1272444757.08",
+      "notes": [
+        "trading-authorized on this isolated book",
+        "screened and not shortlisted"
+      ],
+      "price_over_eps": null,
+      "research_eligible": true,
+      "return_21": "-5.62 percent",
+      "return_63": "-5.25 percent",
+      "screen_pass": true,
+      "sessions": 103,
+      "shortlisted": false,
+      "symbol": "SPY",
+      "trading_authorized": true,
+      "trend_vs_mean": "-3.91 percent"
+    }
+  ],
+  "recorded_status": "rejected",
+  "seal_present": true
+}

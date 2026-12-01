@@ -11,7 +11,6 @@ import logging
 import os
 import stat
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -37,10 +36,9 @@ from drift.prospective.locking import pilot_lock
 from drift.prospective.run import (
     Json,
     _execution_barriers,
-    _expired_review_ids,
     _json_object,
+    _resolved_review_ids,
     _review_context_time,
-    apply_proposal,
     review_prompt,
 )
 from drift.prospective.window import active_window, verify_current_window
@@ -117,7 +115,7 @@ def saved_review(state: Path) -> SavedReview:
             and thaw(event.payload).get("proposal_id") == identifier
         ]
         resolved = set(_execution_barriers(ledger, max(e.timestamp for e in events)))
-        resolved |= _expired_review_ids(events)
+        resolved |= _resolved_review_ids(events)
         if (
             len(reviews) != 1
             or identifier in resolved
@@ -132,24 +130,30 @@ def saved_review(state: Path) -> SavedReview:
         as_of = _review_context_time(event)
         context = payload.get("context")
         path = folder / "context.json"
-        expected_prompt = review_prompt(
-            identity=MODELS["sol"],
-            proposal_id=identifier,
-            as_of=as_of.astimezone(UTC).isoformat(),
-            context_path=str(path),
+        expected_prompts = tuple(
+            review_prompt(
+                identity=MODELS["sol"],
+                proposal_id=identifier,
+                as_of=as_of.astimezone(UTC).isoformat(),
+                context_path=str(path),
+                comparison_claims=version,
+            )
+            for version in (False, True)
         )
+        saved_prompt = payload.get("prompt")
         if (
             not isinstance(context, dict)
             or payload.get("model_identity") != MODELS["sol"]
             or receipt.get("model_identity") != MODELS["sol"]
             or receipt.get("as_of") != as_of.isoformat()
             or json.loads(path.read_text(encoding="utf-8")) != context
-            or payload.get("prompt") != expected_prompt
-            or (folder / "prompt.txt").read_text(encoding="utf-8") != expected_prompt
+            or not isinstance(saved_prompt, str)
+            or saved_prompt not in expected_prompts
+            or (folder / "prompt.txt").read_text(encoding="utf-8") != saved_prompt
         ):
             raise ValueError("review artifacts do not match the verified ledger")
         # A direct request has no file access; replace the local path with inline data.
-        instructions = expected_prompt.removesuffix(f"Context file: {path}\n")
+        instructions = saved_prompt.removesuffix(f"Context file: {path}\n")
         return SavedReview(identifier, as_of, event.event_hash, instructions, context)
 
 
@@ -519,18 +523,11 @@ def live_request(state: Path, *, expected_subject: str) -> dict[str, Any]:
             "review_hash": result.review_hash,
         }
         _record_completion(state, review, attempt_hash, result, evidence)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", delete=False
-        ) as tmp:
-            proposal_path = Path(tmp.name)
-            tmp.write(result.proposal.model_dump_json())
-        try:
-            outcome = apply_proposal(
-                state, "observation", "sol", proposal_path, runtime_evidence=evidence
-            )
-        finally:
-            proposal_path.unlink()
-        return {"proposal": outcome, "runtime_evidence": evidence}
+        return {
+            "status": "pending_supervisor_review",
+            "proposal_id": review.proposal_id,
+            "runtime_evidence": evidence,
+        }
 
 
 def _request(

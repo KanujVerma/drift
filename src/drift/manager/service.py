@@ -6,6 +6,7 @@ broker, or a market-data provider.
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from collections.abc import Callable, Mapping
@@ -33,6 +34,9 @@ from drift.manager.book import (
     OPENED,
     PROSPECTIVE_CA_STATUS,
     PROSPECTIVE_EXPIRED,
+    PROSPECTIVE_INTENT,
+    PROSPECTIVE_REVIEW,
+    PROSPECTIVE_SUPERVISION_ENABLED,
     REFLECTION,
     advance_dates,
     append_manager_event,
@@ -250,10 +254,55 @@ class PortfolioManager:
         events = self._ledger.verified_events()
         packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
         packet = packet_through(events, until=proposal.as_of)
+        requires_supervision = PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
+        if requires_supervision:
+            from drift.prospective.run import _expired_review_ids
+
+            if str(proposal.proposal_id) in _expired_review_ids(events):
+                raise ValueError("review was explicitly resolved as expired")
         dedup = f"proposal:{proposal.proposal_id}"
         existing = _find(events, dedup)
         if existing is not None:
             return _duplicate_view(events, existing, proposal)
+        supervisor_approval = None
+        supervised_review = None
+        if requires_supervision:
+            from drift.prospective.run import _supervisor_approval
+
+            review = _find(events, f"prospective-review:{proposal.proposal_id}")
+            approval = (
+                _supervisor_approval(events, review, proposal) if review else None
+            )
+            intent = _find(events, f"prospective-intent:{proposal.proposal_id}")
+            if (
+                review is None
+                or approval is None
+                or intent is None
+                or intent.event_type != PROSPECTIVE_INTENT
+                or events.index(approval) >= events.index(intent)
+                or thaw(intent.payload).get("supervisor_review_hash")
+                != approval.event_hash
+                or thaw(intent.payload).get("review_hash") != review.event_hash
+            ):
+                raise ValueError("supervisor approval is required before a decision")
+            staged = _find(events, f"prospective-stage:{proposal.proposal_id}")
+            if staged is None or (
+                thaw(intent.payload).get("proposal")
+                != thaw(staged.payload).get("proposal")
+                or thaw(intent.payload).get("runtime_evidence")
+                != thaw(staged.payload).get("runtime_evidence")
+            ):
+                raise ValueError(
+                    "supervisor approval does not match the submission intent"
+                )
+            from drift.prospective.config import observation_date, submission_is_late
+
+            if observation_date(proposal.as_of) != observation_date(
+                review.timestamp
+            ) or submission_is_late(review.timestamp, proposal.as_of):
+                raise ValueError("supervisor submission is outside the review session")
+            supervisor_approval = approval
+            supervised_review = review
         if _pilot_book(mandate) and not _pilot_invalidations_agree(
             self._ledger, proposal.as_of
         ):
@@ -266,7 +315,7 @@ class PortfolioManager:
                 inference=proposal.inference,
                 model_identity=proposal.model_identity,
             )
-        if enforce_event_time and proposal.as_of < max(
+        if (enforce_event_time or requires_supervision) and proposal.as_of < max(
             event.timestamp for event in events
         ):
             return _result(
@@ -298,6 +347,20 @@ class PortfolioManager:
         current = kernel.state.session_key.local_date
         session_ok = target is not None and target >= current
         defer_execution = mandate.fill_price_source == "post_decision_execution"
+        comparison_ids, comparisons_valid = (
+            _review_comparison_evidence(events, proposal, packet)
+            if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
+            else (frozenset(), not proposal.comparison_claims)
+        )
+        if supervisor_approval is not None and supervised_review is not None:
+            reviewed_ids, reviewed_valid = _supervisor_citations(
+                supervised_review, supervisor_approval, proposal, packet
+            )
+            if proposal.comparison_claims:
+                comparisons_valid = comparisons_valid and comparison_ids == reviewed_ids
+            else:
+                comparison_ids = reviewed_ids
+            comparisons_valid = comparisons_valid and reviewed_valid
         decision = decide_proposal(
             proposal=proposal,
             packet=packet,
@@ -310,6 +373,9 @@ class PortfolioManager:
             session_date_ok=session_ok,
             session_in_future=target is None and proposal.as_of > clock,
             defer_execution=defer_execution,
+            comparison_evidence_ids=comparison_ids,
+            comparison_claims_valid=comparisons_valid,
+            comparison_reviewed=supervisor_approval is not None,
         )
         if target is not None and target in packet.settlement_only_dates:
             kept = tuple(
@@ -399,6 +465,10 @@ class PortfolioManager:
                 else model_json(proposal.system_cost)
             ),
         }
+        if supervised_review is not None:
+            from drift.prospective.run import _require_live_review
+
+            _require_live_review(supervised_review, proposal.as_of)
         try:
             append_manager_event(
                 self._ledger,
@@ -445,6 +515,23 @@ class PortfolioManager:
         """
         events = self._ledger.verified_events()
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
+        if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements:
+            markers = [
+                event
+                for event in events
+                if event.deduplication_key == "prospective-supervision-enabled"
+            ]
+            if (
+                len(markers) != 1
+                or markers[0].event_type != PROSPECTIVE_SUPERVISION_ENABLED
+                or thaw(markers[0].payload) != {"version": "1"}
+                or markers[0].timestamp > as_of
+            ):
+                return {
+                    "results": [],
+                    "reasons": ["activate local supervision before executing the book"],
+                    "status": "supervision_not_activated",
+                }
         packet = packet_through(events, until=as_of)
         if mandate.fill_price_source != "post_decision_execution":
             return {
@@ -1589,6 +1676,118 @@ def _find(events: tuple[AuditEvent, ...], dedup_key: str) -> AuditEvent | None:
         if event.deduplication_key == dedup_key:
             return event
     return None
+
+
+def _supervisor_citations(
+    review: AuditEvent,
+    approval: AuditEvent,
+    proposal: InvestmentProposal,
+    packet: ResearchPacket,
+) -> tuple[frozenset[str], bool]:
+    """Bind operator citation classifications to the saved and current evidence."""
+    context = thaw(review.payload).get("context")
+    judgments = thaw(approval.payload).get("citations")
+    if not isinstance(context, dict) or not isinstance(judgments, dict):
+        return frozenset(), False
+    rows = context.get("evidence")
+    if not isinstance(rows, list):
+        return frozenset(), False
+    visible = {
+        row.get("evidence_id"): row
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
+    }
+    by_id = {item.evidence_id: item for item in packet.evidence}
+    comparisons: set[str] = set()
+    for identifier, judgment in judgments.items():
+        if not isinstance(judgment, dict):
+            return frozenset(), False
+        item = by_id.get(identifier)
+        if item is None:
+            if judgment.get("purpose") != "support" or not identifier.startswith(
+                "outcome:"
+            ):
+                return frozenset(), False
+            continue
+        if visible.get(identifier) != _evidence_context(item):
+            return frozenset(), False
+        comparison = judgment.get("purpose") == "comparison"
+        if not comparison and item.symbol != proposal.symbol:
+            return frozenset(), False
+        if comparison:
+            comparisons.add(identifier)
+    return frozenset(comparisons), True
+
+
+def _review_comparison_evidence(
+    events: tuple[AuditEvent, ...],
+    proposal: InvestmentProposal,
+    packet: ResearchPacket,
+) -> tuple[frozenset[str], bool]:
+    """Only the matching saved review may supply cross-symbol context."""
+    if not proposal.comparison_claims:
+        return frozenset(), True
+    invalid: tuple[frozenset[str], bool] = (frozenset(), False)
+    review = _find(events, f"prospective-review:{proposal.proposal_id}")
+    intent = _find(events, f"prospective-intent:{proposal.proposal_id}")
+    if (
+        review is None
+        or intent is None
+        or review.event_type != PROSPECTIVE_REVIEW
+        or intent.event_type != PROSPECTIVE_INTENT
+        or events.index(review) >= events.index(intent)
+        or not review.timestamp <= intent.timestamp <= proposal.as_of
+    ):
+        return invalid
+    review_data = thaw(review.payload)
+    intent_data = thaw(intent.payload)
+    raw_proposal = intent_data.get("proposal")
+    if not isinstance(raw_proposal, dict):
+        return invalid
+    try:
+        intended = InvestmentProposal.model_validate_json(json.dumps(raw_proposal))
+        from drift.prospective.run import _review_context_time
+
+        context_time = _review_context_time(review)
+    except ValueError:
+        return invalid
+    if (
+        intended.model_copy(update={"as_of": proposal.as_of}) != proposal
+        or intended.as_of != context_time
+        or review_data.get("proposal_id") != str(proposal.proposal_id)
+        or review_data.get("model_identity") != proposal.model_identity
+        or intent_data.get("review_hash") != review.event_hash
+    ):
+        return invalid
+    context = review_data.get("context")
+    if not isinstance(context, dict):
+        return invalid
+    screen = context.get("screen")
+    visible = context.get("evidence")
+    if not isinstance(screen, list) or not isinstance(visible, list):
+        return invalid
+    screen_by_symbol = {
+        cast(str, row["symbol"]): row
+        for row in screen
+        if isinstance(row, dict)
+        and row.get("research_eligible") is True
+        and isinstance(row.get("symbol"), str)
+    }
+    by_id = {item.evidence_id: item for item in packet.evidence}
+    visible_items: dict[str, EvidenceItem] = {}
+    for row in visible:
+        if not isinstance(row, dict):
+            continue
+        identifier = row.get("evidence_id")
+        item = by_id.get(identifier) if isinstance(identifier, str) else None
+        screened = screen_by_symbol.get(item.symbol) if item is not None else None
+        if item is None or screened is None:
+            continue
+        if row == _evidence_context(item):
+            visible_items[item.evidence_id] = item
+    from drift.manager.comparison import validate_comparisons
+
+    return validate_comparisons(proposal, visible_items, screen_by_symbol)
 
 
 def _decision_event(

@@ -27,15 +27,20 @@ from drift.prospective.config import (
 )
 from drift.prospective.run import (
     _validate_opening_feed,
+    activate_supervision,
     apply_proposal,
     pending_benchmark_after,
     pending_observation_reviews,
     pending_reviews_expired,
     pending_trade_requests,
     perform_daily,
+    record_supervisor_review,
     recover_shared_inputs,
     resolve_expired_review,
     restore_pending_observation_reviews,
+    resume_staged,
+    stage_proposal,
+    staged_review,
     status_report,
     stored_price_feed,
     used_trade_ids,
@@ -73,6 +78,41 @@ def main(argv: list[str] | None = None) -> int:
     submit = sub.add_parser("submit", help="record saved proposals without collecting")
     submit.add_argument("--role", choices=("observation", "readiness"), required=True)
     submit.add_argument("--proposal", action="append", required=True, help="name=path")
+    activate = sub.add_parser(
+        "activate-supervision",
+        help="record the supervision cutover after older writers are stopped",
+    )
+    activate.add_argument("--model", choices=("terra", "sol"), required=True)
+    stage = sub.add_parser(
+        "stage", help="stage a manual proposal or a saved direct completion for review"
+    )
+    stage.add_argument("--model", choices=("terra", "sol"), required=True)
+    stage.add_argument(
+        "--proposal",
+        type=Path,
+        help="manual proposal JSON; omit for a direct completion",
+    )
+    inspect = sub.add_parser(
+        "inspect-stage", help="show the staged proposal and its saved review context"
+    )
+    inspect.add_argument("--model", choices=("terra", "sol"), required=True)
+    review = sub.add_parser(
+        "review-stage", help="record an explicit supervisor judgment"
+    )
+    review.add_argument("--model", choices=("terra", "sol"), required=True)
+    review.add_argument("--stage-hash", required=True)
+    review.add_argument("--actor", required=True)
+    review.add_argument("--decision", choices=("approve", "reject"), required=True)
+    review.add_argument("--rationale", required=True)
+    review.add_argument(
+        "--citations",
+        type=Path,
+        help="JSON map of citation IDs to purpose and rationale",
+    )
+    resume = sub.add_parser(
+        "resume-stage", help="submit the exact approved staged proposal"
+    )
+    resume.add_argument("--model", choices=("terra", "sol"), required=True)
     resolve = sub.add_parser(
         "resolve-expired", help="record an unanswered expired review"
     )
@@ -129,13 +169,42 @@ def _run_locked(args: argparse.Namespace) -> dict[str, object]:
             "observation_dates": [day.isoformat() for day in window.observation_dates],
             "settlement_dates": [day.isoformat() for day in window.settlement_dates],
         }
-    if args.command == "resolve-expired" or (
-        args.command == "submit" and args.role == "observation"
-    ):
+    if args.command in {
+        "resolve-expired",
+        "activate-supervision",
+        "stage",
+        "review-stage",
+        "resume-stage",
+    } or (args.command == "submit" and args.role == "observation"):
         from drift.prospective.window import active_window, verify_current_window
 
         if active_window() is not None:
             verify_current_window(args.state)
+    if args.command == "activate-supervision":
+        return {
+            "supervision_cutover_hash": activate_supervision(args.state, args.model)
+        }
+    if args.command == "stage":
+        stage_proposal(args.state, args.model, args.proposal)
+        return dict[str, object](staged_review(args.state, args.model))
+    if args.command == "inspect-stage":
+        return dict[str, object](staged_review(args.state, args.model))
+    if args.command == "review-stage":
+        citations = json.loads(args.citations.read_text()) if args.citations else {}
+        if not isinstance(citations, dict):
+            raise ValueError("citations must be a JSON object")
+        review_hash = record_supervisor_review(
+            args.state,
+            args.model,
+            stage_hash=args.stage_hash,
+            actor=args.actor,
+            decision=args.decision,
+            rationale=args.rationale,
+            citations=citations,
+        )
+        return {"supervisor_review_hash": review_hash, "decision": args.decision}
+    if args.command == "resume-stage":
+        return {"proposal": resume_staged(args.state, args.model)}
     if args.command == "resolve-expired":
         return dict[str, object](
             resolve_expired_review(

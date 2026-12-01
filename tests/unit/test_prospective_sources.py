@@ -901,6 +901,13 @@ def test_daily_does_not_collect_while_a_review_is_unanswered(
     when = datetime(2026, 11, 27, 18, 0, tzinfo=UTC)
     perform_daily(tmp_path, "observation", when, collection(when))
 
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return when + timedelta(minutes=1)
+
+    monkeypatch.setattr("drift.prospective.__main__.datetime", Clock)
+
     def must_not_collect(_: object) -> None:
         raise AssertionError("pending review caused a new data collection")
 

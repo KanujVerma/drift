@@ -45,6 +45,35 @@ def configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> datetime:
     return datetime(2026, 11, 30, 16, tzinfo=UTC)
 
 
+def approve_fixture(
+    state: Path, path: Path, issued: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective.run import record_supervisor_review, stage_proposal
+
+    class ReviewClock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return issued + timedelta(minutes=1)
+
+    proposal = InvestmentProposal.model_validate_json(path.read_text())
+    citations: Any = {
+        identifier: {"purpose": "support", "rationale": "Synthetic fixture support."}
+        for identifier in proposal.evidence_ids
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr("drift.prospective.run.datetime", ReviewClock)
+        stage_hash = stage_proposal(state, "sol", path)
+        record_supervisor_review(
+            state,
+            "sol",
+            stage_hash=stage_hash,
+            actor="synthetic reviewer",
+            decision="approve",
+            rationale="Reviewed synthetic fixture.",
+            citations=citations,
+        )
+
+
 @pytest.mark.parametrize(
     "quantity, expected_status, expected_cash",
     [(1, "filled", "9899"), (30, "rejected", "10000")],
@@ -93,9 +122,10 @@ def test_single_sol_review_seal_causal_fill_and_report(
     )
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
+    approve_fixture(tmp_path, path, issued, monkeypatch)
     submitted = issued + timedelta(minutes=5)
     sealed = submitted + timedelta(seconds=2)
-    clocks = iter((submitted - timedelta(seconds=1), submitted, sealed))
+    clocks = iter((submitted - timedelta(seconds=1), submitted, submitted, sealed))
 
     class Clock(datetime):
         @classmethod
@@ -279,7 +309,7 @@ def test_inactive_model_is_rejected_before_any_submission(
     assert not (tmp_path / "readiness").exists()
 
 
-def test_visible_wrong_symbol_citation_is_recorded_and_sealed_as_rejected(
+def test_supervisor_rejects_visible_wrong_symbol_citation_before_submission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     issued = configured(tmp_path, monkeypatch)
@@ -322,19 +352,32 @@ def test_visible_wrong_symbol_citation_is_recorded_and_sealed_as_rejected(
             return issued + timedelta(minutes=5)
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
-    result = apply_proposal(tmp_path, "observation", "sol", path)
-    assert isinstance(result, dict) and result["status"] == "rejected"
-    reasons = result["reasons"]
-    assert isinstance(reasons, list)
-    assert any("evidence" in str(reason) for reason in reasons)
+    from drift.prospective.run import record_supervisor_review, stage_proposal
+
+    stage_hash = stage_proposal(tmp_path, "sol", path)
+    record_supervisor_review(
+        tmp_path,
+        "sol",
+        stage_hash=stage_hash,
+        actor="synthetic reviewer",
+        decision="reject",
+        rationale="The cited AAPL evidence does not support MSFT.",
+        citations={},
+    )
+    with pytest.raises(ValueError, match="supervisor"):
+        apply_proposal(tmp_path, "observation", "sol", path)
     events = SQLiteLedger.open_existing(
         tmp_path / "observation" / "sol.sqlite"
     ).verified_events()
-    assert (
-        sum(event.event_type == "manager.prospective_intent" for event in events) == 1
+    assert not any(
+        event.event_type
+        in {
+            "manager.prospective_intent",
+            "manager.decision",
+            "manager.prospective_seal",
+        }
+        for event in events
     )
-    assert sum(event.event_type == "manager.decision" for event in events) == 1
-    assert sum(event.event_type == "manager.prospective_seal" for event in events) == 1
 
 
 def test_single_intent_clock_race_allows_only_identical_same_session_retry(
@@ -373,6 +416,7 @@ def test_single_intent_clock_race_allows_only_identical_same_session_retry(
     )
     path = tmp_path / "retry.json"
     path.write_text(proposal.model_dump_json())
+    approve_fixture(tmp_path, path, issued, monkeypatch)
     ledger_path = tmp_path / "observation" / "sol.sqlite"
     manager = PortfolioManager.recover(ledger_path)
     calls = 0
@@ -405,7 +449,7 @@ def test_single_intent_clock_race_allows_only_identical_same_session_retry(
     assert sum(e.event_type == "manager.prospective_intent" for e in events) == 1
     assert not any(e.event_type == "manager.decision" for e in events)
     path.write_text(proposal.model_copy(update={"thesis": "Changed"}).model_dump_json())
-    with pytest.raises(ValueError, match="conflicts with saved submission intent"):
+    with pytest.raises(ValueError, match="supervisor approval"):
         apply_proposal(tmp_path, "observation", "sol", path)
     path.write_text(proposal.model_dump_json())
     retried = apply_proposal(tmp_path, "observation", "sol", path)
