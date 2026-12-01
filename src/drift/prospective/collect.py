@@ -576,7 +576,10 @@ def _collect_trade_window(
                     continue
                 if (
                     observed > boundary
-                    and conditions in ([], ["@"])
+                    and (
+                        conditions in ([], ["@"])
+                        or (conditions == [" "] and row.get("z") in ("A", "B"))
+                    )
                     and regular_session
                     and source_id not in excluded_keys
                 ):

@@ -145,6 +145,49 @@ def test_trade_download_retains_actual_print_and_receipt_time(
     assert trades[0].source_label == "alpaca-trades-v2-iex"
 
 
+@pytest.mark.parametrize(
+    "tape,conditions,eligible",
+    [
+        ("A", [" "], True),
+        ("B", [" "], True),
+        ("C", [" "], False),
+        (None, [" "], False),
+        ("B", [" ", "I"], False),
+    ],
+)
+def test_tape_regular_sale_condition(
+    monkeypatch: pytest.MonkeyPatch,
+    tape: str | None,
+    conditions: list[str],
+    eligible: bool,
+) -> None:
+    from drift.prospective.collect import collect_trades
+
+    boundary = datetime(2026, 11, 27, 16, tzinfo=UTC)
+    received = boundary + timedelta(minutes=1)
+    row = {
+        "t": "2026-11-27T16:00:01Z",
+        "p": 739.285,
+        "s": 40,
+        "i": 42,
+        "x": "V",
+        "z": tape,
+        "c": conditions,
+    }
+    monkeypatch.setattr(
+        "drift.historical.sources._alpaca_json_timed",
+        lambda *_: ({"trades": {"SPY": [row]}, "next_page_token": None}, 200, received),
+    )
+    trades, gaps = collect_trades("iex", (("SPY", boundary),), received)
+    assert bool(trades) is eligible
+    if eligible:
+        assert not gaps
+        assert trades[0].price == "739.29"
+        assert trades[0].received_at == received
+    else:
+        assert any("no eligible" in gap for gap in gaps)
+
+
 def test_historical_price_bar_contract_is_unchanged() -> None:
     from dataclasses import fields
 
@@ -1057,8 +1100,10 @@ def test_trade_identity_preserves_exchange_and_nanoseconds() -> None:
     assert normalize_trade_id(a) != normalize_trade_id(d)
 
 
+@pytest.mark.parametrize("conditions", [["@"], [" "]])
 def test_trade_collector_skips_canceled_and_incorrect_updates(
     monkeypatch: pytest.MonkeyPatch,
+    conditions: list[str],
 ) -> None:
     from drift.prospective.collect import collect_trades
 
@@ -1070,7 +1115,8 @@ def test_trade_collector_skips_canceled_and_incorrect_updates(
             "p": price,
             "s": 100,
             "i": i,
-            "c": ["@"],
+            "c": conditions,
+            "z": "B",
             "x": "V",
             "u": update,
         }
