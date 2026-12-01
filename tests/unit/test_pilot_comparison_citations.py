@@ -12,8 +12,10 @@ import pytest
 from test_manager_cycle import BUY_AT, OPEN, _evidence, _mandate, _packet, _proposal
 from test_prospective_pilot_safety import collection
 
+from drift.manager.comparison import validate_comparisons
 from drift.manager.decide import Decision, RecordedOutcome, decide_proposal
 from drift.manager.models import (
+    ComparisonClaim,
     EvidenceItem,
     ExitCondition,
     IngestBatch,
@@ -29,6 +31,160 @@ from drift.prospective.run import (
     execute_books,
     perform_daily,
 )
+
+
+def test_retained_rejection_requires_explicit_mechanical_bindings() -> None:
+    """Read a copied fixture only; do not submit or execute the saved proposal."""
+    path = Path(__file__).parents[1] / "fixtures/pilot-nov30-rejection.json"
+    saved = json.loads(path.read_text())
+    assert saved["recorded_status"] == "rejected" and saved["seal_present"]
+    original = InvestmentProposal.model_validate_json(json.dumps(saved["proposal"]))
+    assert json.loads(original.model_dump_json()) == saved["proposal"]
+    evidence = {
+        row["evidence_id"]: EvidenceItem.model_validate_json(
+            json.dumps(
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key in EvidenceItem.model_fields
+                }
+            )
+        )
+        for row in saved["evidence"]
+    }
+    screen = {row["symbol"]: row for row in saved["screen"]}
+    allowed, valid = validate_comparisons(original, evidence, screen)
+    assert valid and not allowed  # The sealed proposal had only flat citations.
+    spy = screen["SPY"]
+    end = spy["latest_evidence_id"]
+    claims = []
+    for period in (21, 63):
+        start = spy[f"anchor_{period}_evidence_id"]
+        end_price, start_price = evidence[end].price, evidence[start].price
+        assert end_price is not None and start_price is not None
+        change = (Decimal(end_price) / Decimal(start_price) - 1) * 100
+        text = f"SPY raw close return over {period} sessions: {change:.2f}%."
+        claims.append(
+            ComparisonClaim(
+                kind="screen_return_21" if period == 21 else "screen_return_63",
+                start_evidence_id=start,
+                end_evidence_id=end,
+                statement=text,
+            )
+        )
+    pg = sorted(item.evidence_id for item in evidence.values() if item.symbol == "PG")
+    claims.append(
+        ComparisonClaim(
+            kind="diluted_eps_change",
+            start_evidence_id=pg[0],
+            end_evidence_id=pg[1],
+            statement="PG diluted EPS change from 2025-09-30 to 2026-09-30: 1.03%.",
+        )
+    )
+    # This is a synthetic description of the saved values, never a resubmission.
+    described = original.model_copy(
+        update={
+            "thesis": original.thesis + "\n" + "\n".join(c.statement for c in claims),
+            "comparison_claims": tuple(claims),
+        }
+    )
+    allowed, valid = validate_comparisons(described, evidence, screen)
+    assert valid and allowed == frozenset(
+        (spy["anchor_21_evidence_id"], spy["anchor_63_evidence_id"], end, *pg)
+    )
+
+
+def test_retained_comparison_rejects_misleading_or_missing_binding() -> None:
+    path = Path(__file__).parents[1] / "fixtures/pilot-nov30-rejection.json"
+    saved = json.loads(path.read_text())
+    proposal = InvestmentProposal.model_validate_json(json.dumps(saved["proposal"]))
+    evidence = {
+        row["evidence_id"]: EvidenceItem.model_validate_json(
+            json.dumps(
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key in EvidenceItem.model_fields
+                }
+            )
+        )
+        for row in saved["evidence"]
+    }
+    screen = {row["symbol"]: row for row in saved["screen"]}
+    spy = screen["SPY"]
+    correct = "SPY raw close return over 21 sessions: -5.62%."
+    claim = ComparisonClaim(
+        kind="screen_return_21",
+        start_evidence_id=spy["anchor_21_evidence_id"],
+        end_evidence_id=spy["latest_evidence_id"],
+        statement=correct,
+    )
+    cases = (
+        (claim, "The comparison was false: " + correct),
+        (
+            claim.model_copy(update={"statement": correct.replace("-5.62", "5.62")}),
+            correct.replace("-5.62", "5.62"),
+        ),
+        (
+            claim.model_copy(
+                update={"start_evidence_id": spy["anchor_63_evidence_id"]}
+            ),
+            correct,
+        ),
+        (claim.model_copy(update={"end_evidence_id": "missing"}), correct),
+    )
+    for candidate, statement in cases:
+        submitted = proposal.model_copy(
+            update={"thesis": statement, "comparison_claims": (candidate,)}
+        )
+        assert validate_comparisons(submitted, evidence, screen) == (frozenset(), False)
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    ["wrong_value", "wrong_unit", "wrong_period", "wrong_symbol", "wrong_source"],
+)
+def test_comparison_fact_identity_mismatches_fail_closed(mismatch: str) -> None:
+    path = Path(__file__).parents[1] / "fixtures/pilot-nov30-rejection.json"
+    saved = json.loads(path.read_text())
+    proposal = InvestmentProposal.model_validate_json(json.dumps(saved["proposal"]))
+    evidence = {
+        row["evidence_id"]: EvidenceItem.model_validate_json(
+            json.dumps(
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key in EvidenceItem.model_fields
+                }
+            )
+        )
+        for row in saved["evidence"]
+    }
+    screen = {row["symbol"]: row for row in saved["screen"]}
+    pg = sorted(item.evidence_id for item in evidence.values() if item.symbol == "PG")
+    old = evidence[pg[0]]
+    changes: dict[str, str] = {
+        "wrong_value": old.summary.replace("1.95", "9.95"),
+        "wrong_unit": old.summary.replace("USD/shares", "USD"),
+        "wrong_period": old.summary.replace("2025-07-01", "2025-04-01"),
+    }
+    if mismatch in changes:
+        evidence[pg[0]] = old.model_copy(update={"summary": changes[mismatch]})
+    elif mismatch == "wrong_symbol":
+        evidence[pg[0]] = old.model_copy(update={"symbol": "AAPL"})
+    else:
+        evidence[pg[0]] = old.model_copy(update={"source_label": "other"})
+    statement = "PG diluted EPS change from 2025-09-30 to 2026-09-30: 1.03%."
+    claim = ComparisonClaim(
+        kind="diluted_eps_change",
+        start_evidence_id=pg[0],
+        end_evidence_id=pg[1],
+        statement=statement,
+    )
+    submitted = proposal.model_copy(
+        update={"thesis": statement, "comparison_claims": (claim,)}
+    )
+    assert validate_comparisons(submitted, evidence, screen) == (frozenset(), False)
 
 
 def _decision_for_comparison(
@@ -239,13 +395,7 @@ def test_disputed_fact_rejects_even_with_other_valid_support(fact_symbol: str) -
         None,
         "XOM",
         "PG",
-        pytest.param(
-            "PG-fact",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="flat citation IDs do not establish claim relevance",
-            ),
-        ),
+        "PG-fact",
     ],
 )
 def test_saved_review_accepts_screened_comparisons_and_recovers(
@@ -288,6 +438,7 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
             bars=bars,
             facts=(
                 fact,
+                replace(fact, end="2025-09-30", start="2025-07-01", value="1.95"),
                 Fact(
                     "PG",
                     "AssetsCurrent",
@@ -322,16 +473,25 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
         for row in context["evidence"]
         if row["symbol"] == "AAPL" and row["kind"] == "observation"
     )
-    spy = next(
-        row["evidence_id"]
-        for row in context["evidence"]
-        if row["symbol"] == "SPY" and row["kind"] == "observation"
-    )
+    spy_screen = next(row for row in context["screen"] if row["symbol"] == "SPY")
+    spy = spy_screen["latest_evidence_id"]
+    spy_start = spy_screen["anchor_21_evidence_id"]
+    spy_prices = {row["evidence_id"]: row["price"] for row in context["evidence"]}
+    spy_change = (Decimal(spy_prices[spy]) / Decimal(spy_prices[spy_start]) - 1) * 100
+    spy_statement = f"SPY raw close return over 21 sessions: {spy_change:.2f}%."
     pg = next(
         row["evidence_id"]
         for row in context["evidence"]
-        if row["symbol"] == "PG" and ":EarningsPerShareDiluted:" in row["evidence_id"]
+        if row["symbol"] == "PG"
+        and ":EarningsPerShareDiluted:2026-09-30:" in row["evidence_id"]
     )
+    pg_start = next(
+        row["evidence_id"]
+        for row in context["evidence"]
+        if row["symbol"] == "PG"
+        and ":EarningsPerShareDiluted:2025-09-30:" in row["evidence_id"]
+    )
+    pg_statement = "PG diluted EPS change from 2025-09-30 to 2026-09-30: 1.03%."
     extra: tuple[str, ...] = ()
     if unrelated_symbol == "PG-fact":
         extra = (
@@ -355,8 +515,22 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
         action="buy",
         symbol="AAPL",
         quantity=4,
-        thesis="Compare AAPL and SPY prices with PG earnings.",
-        evidence_ids=(aapl, spy, pg, *extra),
+        thesis=f"Compare AAPL and alternatives.\n{spy_statement}\n{pg_statement}",
+        evidence_ids=(aapl, spy_start, spy, pg_start, pg, *extra),
+        comparison_claims=(
+            ComparisonClaim(
+                kind="screen_return_21",
+                start_evidence_id=spy_start,
+                end_evidence_id=spy,
+                statement=spy_statement,
+            ),
+            ComparisonClaim(
+                kind="diluted_eps_change",
+                start_evidence_id=pg_start,
+                end_evidence_id=pg,
+                statement=pg_statement,
+            ),
+        ),
         uncertainty="Synthetic data.",
         allocation_reasoning="PG current assets are irrelevant to this comparison.",
         exit_conditions=(ExitCondition(kind="price_below", threshold="90"),),

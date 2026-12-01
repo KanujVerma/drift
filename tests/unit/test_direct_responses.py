@@ -151,6 +151,7 @@ def invoke(client: OpenAI, review: Any, auth: PlanSession | None = None) -> Any:
 
 def test_inline_context_and_completed_response(review_state: tuple[Path, Any]) -> None:
     _, review = review_state
+    assert "comparison_claims" in review.instructions
     calls: list[httpx.Request] = []
     result = invoke(client_for([completed(review)], calls), review)
     assert result.proposal.action == "hold"
@@ -166,6 +167,35 @@ def test_inline_context_and_completed_response(review_state: tuple[Path, Any]) -
     assert "max_output_tokens" not in body
     assert json.loads(body["input"][0]["content"]) == review.context
     assert "Context file:" not in body["instructions"]
+
+
+def test_old_saved_prompt_still_loads_after_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective import run
+
+    issued = configured(tmp_path, monkeypatch)
+    original_prompt = run.review_prompt
+
+    def legacy_prompt(**kwargs: Any) -> str:
+        kwargs["comparison_claims"] = False
+        return original_prompt(**kwargs)
+
+    monkeypatch.setattr(run, "review_prompt", legacy_prompt)
+    bar = Bar(
+        "AAPL",
+        datetime(2026, 11, 25, 14, 30, tzinfo=UTC),
+        "100",
+        "101",
+        issued,
+        "alpaca-bars-v2-iex-raw",
+        covered_until=issued,
+    )
+    perform_daily(
+        tmp_path, "observation", issued, replace(collection(issued), bars=(bar,))
+    )
+    restored = saved_review(tmp_path)
+    assert "comparison_claims" not in restored.instructions
 
 
 @pytest.mark.parametrize("kind", ["response.failed", "response.incomplete", "error"])

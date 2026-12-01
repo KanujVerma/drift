@@ -1328,6 +1328,7 @@ def export_contexts(state: Path, role: str, as_of: datetime) -> dict[str, str]:
             proposal_id=proposal_id,
             as_of=review_as_of.astimezone(UTC).isoformat(),
             context_path=str(context_path),
+            comparison_claims=role == "observation" and pending is None,
         )
         new_receipt: dict[str, Json] = {
             "as_of": review_as_of.astimezone(UTC).isoformat(),
@@ -1921,7 +1922,12 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
 
 
 def review_prompt(
-    *, identity: str, proposal_id: str, as_of: str, context_path: str
+    *,
+    identity: str,
+    proposal_id: str,
+    as_of: str,
+    context_path: str,
+    comparison_claims: bool = False,
 ) -> str:
     lines = [
         "Return one JSON object and nothing else.",
@@ -1966,6 +1972,25 @@ def review_prompt(
         "",
         f"Context file: {context_path}",
     ]
+    if comparison_claims:
+        lines[-1:-1] = [
+            "Cross-symbol citations require a validated comparison_claims array.",
+            "Each claim has kind, start_evidence_id, end_evidence_id, and statement.",
+            "Both IDs must be cited and visible for the same comparison symbol.",
+            "For screen_return_21 or screen_return_63, use that symbol's matching",
+            "screen anchor and latest close IDs. Calculate (end/start - 1)*100,",
+            "rounded to two decimals. Put this exact statement on its own thesis",
+            "or allocation_reasoning line:",
+            "SYMBOL raw close return over 21 sessions: 1.23%.",
+            "Use 63 instead of 21 for screen_return_63 and the actual computed value.",
+            "For diluted_eps_change use two same-form SEC diluted EPS facts with",
+            "comparable one-year-apart periods and positive values. State exactly:",
+            "SYMBOL diluted EPS change from YYYY-MM-DD to YYYY-MM-DD: 1.23%.",
+            "A comparison is context, never direct evidence or a fill price.",
+            "Unsupported comparisons must not be cited. Citing only the traded symbol",
+            "and comparing cash without unsupported citations remains valid.",
+            "",
+        ]
     return "\n".join(lines) + "\n"
 
 

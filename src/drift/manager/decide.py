@@ -197,9 +197,12 @@ def decide_proposal(
     session_in_future: bool,
     defer_execution: bool = False,
     comparison_evidence_ids: frozenset[str] = frozenset(),
+    comparison_claims_valid: bool = True,
 ) -> Decision:
     """Accept, reject, or escalate one proposal without mutating the book."""
     reasons: list[str] = []
+    if not comparison_claims_valid:
+        reasons.append("unsupported_evidence: comparison claim could not be verified")
     escalate = False
     if not session_date_ok:
         if session_in_future:

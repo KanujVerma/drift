@@ -301,6 +301,11 @@ class PortfolioManager:
         current = kernel.state.session_key.local_date
         session_ok = target is not None and target >= current
         defer_execution = mandate.fill_price_source == "post_decision_execution"
+        comparison_ids, comparisons_valid = (
+            _review_comparison_evidence(events, proposal, packet)
+            if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
+            else (frozenset(), not proposal.comparison_claims)
+        )
         decision = decide_proposal(
             proposal=proposal,
             packet=packet,
@@ -313,11 +318,8 @@ class PortfolioManager:
             session_date_ok=session_ok,
             session_in_future=target is None and proposal.as_of > clock,
             defer_execution=defer_execution,
-            comparison_evidence_ids=(
-                _review_comparison_evidence(events, proposal, packet)
-                if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
-                else frozenset()
-            ),
+            comparison_evidence_ids=comparison_ids,
+            comparison_claims_valid=comparisons_valid,
         )
         if target is not None and target in packet.settlement_only_dates:
             kept = tuple(
@@ -1520,8 +1522,11 @@ def _review_comparison_evidence(
     events: tuple[AuditEvent, ...],
     proposal: InvestmentProposal,
     packet: ResearchPacket,
-) -> frozenset[str]:
+) -> tuple[frozenset[str], bool]:
     """Only the matching saved review may supply cross-symbol context."""
+    if not proposal.comparison_claims:
+        return frozenset(), True
+    invalid: tuple[frozenset[str], bool] = (frozenset(), False)
     review = _find(events, f"prospective-review:{proposal.proposal_id}")
     intent = _find(events, f"prospective-intent:{proposal.proposal_id}")
     if (
@@ -1532,19 +1537,19 @@ def _review_comparison_evidence(
         or events.index(review) >= events.index(intent)
         or not review.timestamp <= intent.timestamp <= proposal.as_of
     ):
-        return frozenset()
+        return invalid
     review_data = thaw(review.payload)
     intent_data = thaw(intent.payload)
     raw_proposal = intent_data.get("proposal")
     if not isinstance(raw_proposal, dict):
-        return frozenset()
+        return invalid
     try:
         intended = InvestmentProposal.model_validate_json(json.dumps(raw_proposal))
         from drift.prospective.run import _review_context_time
 
         context_time = _review_context_time(review)
     except ValueError:
-        return frozenset()
+        return invalid
     if (
         intended.model_copy(update={"as_of": proposal.as_of}) != proposal
         or intended.as_of != context_time
@@ -1552,23 +1557,23 @@ def _review_comparison_evidence(
         or review_data.get("model_identity") != proposal.model_identity
         or intent_data.get("review_hash") != review.event_hash
     ):
-        return frozenset()
+        return invalid
     context = review_data.get("context")
     if not isinstance(context, dict):
-        return frozenset()
+        return invalid
     screen = context.get("screen")
     visible = context.get("evidence")
     if not isinstance(screen, list) or not isinstance(visible, list):
-        return frozenset()
+        return invalid
     screen_by_symbol = {
-        row["symbol"]: row
+        cast(str, row["symbol"]): row
         for row in screen
         if isinstance(row, dict)
         and row.get("research_eligible") is True
         and isinstance(row.get("symbol"), str)
     }
     by_id = {item.evidence_id: item for item in packet.evidence}
-    allowed: set[str] = set()
+    visible_items: dict[str, EvidenceItem] = {}
     for row in visible:
         if not isinstance(row, dict):
             continue
@@ -1577,23 +1582,11 @@ def _review_comparison_evidence(
         screened = screen_by_symbol.get(item.symbol) if item is not None else None
         if item is None or screened is None:
             continue
-        anchor_ids = (
-            screened.get("latest_evidence_id"),
-            screened.get("anchor_21_evidence_id"),
-            screened.get("anchor_63_evidence_id"),
-        )
-        comparison = (
-            item.kind == "observation"
-            and item.price_role == "close"
-            and item.evidence_id in anchor_ids
-        ) or (
-            item.kind == "fundamental"
-            and item.source_label == "sec-companyfacts-pilot"
-            and screened.get("shortlisted") is True
-        )
-        if comparison and row == _evidence_context(item):
-            allowed.add(item.evidence_id)
-    return frozenset(allowed)
+        if row == _evidence_context(item):
+            visible_items[item.evidence_id] = item
+    from drift.manager.comparison import validate_comparisons
+
+    return validate_comparisons(proposal, visible_items, screen_by_symbol)
 
 
 def _decision_event(

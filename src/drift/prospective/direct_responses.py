@@ -132,24 +132,30 @@ def saved_review(state: Path) -> SavedReview:
         as_of = _review_context_time(event)
         context = payload.get("context")
         path = folder / "context.json"
-        expected_prompt = review_prompt(
-            identity=MODELS["sol"],
-            proposal_id=identifier,
-            as_of=as_of.astimezone(UTC).isoformat(),
-            context_path=str(path),
+        expected_prompts = tuple(
+            review_prompt(
+                identity=MODELS["sol"],
+                proposal_id=identifier,
+                as_of=as_of.astimezone(UTC).isoformat(),
+                context_path=str(path),
+                comparison_claims=version,
+            )
+            for version in (False, True)
         )
+        saved_prompt = payload.get("prompt")
         if (
             not isinstance(context, dict)
             or payload.get("model_identity") != MODELS["sol"]
             or receipt.get("model_identity") != MODELS["sol"]
             or receipt.get("as_of") != as_of.isoformat()
             or json.loads(path.read_text(encoding="utf-8")) != context
-            or payload.get("prompt") != expected_prompt
-            or (folder / "prompt.txt").read_text(encoding="utf-8") != expected_prompt
+            or not isinstance(saved_prompt, str)
+            or saved_prompt not in expected_prompts
+            or (folder / "prompt.txt").read_text(encoding="utf-8") != saved_prompt
         ):
             raise ValueError("review artifacts do not match the verified ledger")
         # A direct request has no file access; replace the local path with inline data.
-        instructions = expected_prompt.removesuffix(f"Context file: {path}\n")
+        instructions = saved_prompt.removesuffix(f"Context file: {path}\n")
         return SavedReview(identifier, as_of, event.event_hash, instructions, context)
 
 
