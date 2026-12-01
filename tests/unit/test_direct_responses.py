@@ -471,6 +471,7 @@ def test_proposal_reuses_submission_and_seal(
             review.as_of + timedelta(minutes=5, seconds=1),
             review.as_of + timedelta(minutes=5, seconds=2),
             review.as_of + timedelta(minutes=5, seconds=3),
+            review.as_of + timedelta(minutes=5, seconds=4),
         )
     )
 

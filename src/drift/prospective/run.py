@@ -472,7 +472,7 @@ def pending_observation_reviews(state: Path) -> list[str]:
         if not events:
             raise ValueError(f"{name} ledger is empty")
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
-        resolved = set(barriers) | _expired_review_ids(events)
+        resolved = set(barriers) | _resolved_review_ids(events)
         for event in events:
             if event.event_type != PROSPECTIVE_REVIEW:
                 continue
@@ -633,7 +633,7 @@ def pending_reviews_expired(state: Path, names: list[str], now: datetime) -> boo
         ledger = SQLiteLedger(root / f"{name}.sqlite", create_schema=False)
         events = ledger.verified_events()
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
-        resolved = set(barriers) | _expired_review_ids(events)
+        resolved = set(barriers) | _resolved_review_ids(events)
         pending = [
             event
             for event in events
@@ -655,6 +655,98 @@ def _review_context_time(event: AuditEvent) -> datetime:
     if value.tzinfo is None or value > event.timestamp:
         raise ValueError("review context timestamp follows its record")
     return value.astimezone(UTC)
+
+
+def _require_live_review(review: AuditEvent, decision_at: datetime) -> None:
+    """Check wall time for a new decision, independently of supplied timestamps."""
+    now = datetime.now(UTC)
+    if (
+        now < max(review.timestamp, decision_at)
+        or observation_date(now) != observation_date(review.timestamp)
+        or submission_is_late(review.timestamp, now)
+    ):
+        raise ValueError("submission is outside the review session")
+
+
+def _rejected_review_ids(events: tuple[AuditEvent, ...]) -> set[str]:
+    """Validate explicit supervisor rejections as terminal, without decisions."""
+    rejected: set[str] = set()
+    for index, event in enumerate(events):
+        data = thaw(event.payload)
+        if (
+            event.event_type != PROSPECTIVE_SUPERVISOR_REVIEW
+            or data.get("decision") != "reject"
+        ):
+            continue
+        stage = next(
+            (
+                item
+                for item in events[:index]
+                if item.event_hash == data.get("stage_hash")
+            ),
+            None,
+        )
+        stage_data = thaw(stage.payload) if stage is not None else {}
+        raw = stage_data.get("proposal")
+        review = next(
+            (
+                item
+                for item in events[:index]
+                if item.event_hash == stage_data.get("review_hash")
+            ),
+            None,
+        )
+        if (
+            stage is None
+            or stage.event_type != PROSPECTIVE_STAGE
+            or review is None
+            or review.event_type != PROSPECTIVE_REVIEW
+            or not isinstance(raw, dict)
+        ):
+            raise ValueError("invalid supervisor rejection record")
+        try:
+            proposal = InvestmentProposal.model_validate_json(json.dumps(raw))
+        except ValueError as error:
+            raise ValueError("invalid supervisor rejection proposal") from error
+        identifier = str(proposal.proposal_id)
+        if (
+            identifier in rejected
+            or review.deduplication_key != f"prospective-review:{identifier}"
+            or stage.deduplication_key != f"prospective-stage:{identifier}"
+            or event.deduplication_key != f"prospective-supervisor-review:{identifier}"
+            or thaw(review.payload).get("proposal_id") != identifier
+            or proposal.as_of != _review_context_time(review)
+            or proposal.model_identity != thaw(review.payload).get("model_identity")
+            or proposal.inference != "native_supervised"
+            or not events.index(review) < events.index(stage) < index
+            or not review.timestamp <= stage.timestamp <= event.timestamp
+            or observation_date(event.timestamp) != observation_date(review.timestamp)
+            or submission_is_late(review.timestamp, event.timestamp)
+            or not isinstance(data.get("actor"), str)
+            or not str(data["actor"]).strip()
+            or not isinstance(data.get("rationale"), str)
+            or not str(data["rationale"]).strip()
+            or not isinstance(data.get("citations"), dict)
+        ):
+            raise ValueError("invalid supervisor rejection record")
+        for item in events:
+            payload = thaw(item.payload)
+            proposal_data = payload.get("proposal")
+            if (
+                item.event_type in (PROSPECTIVE_INTENT, DECISION)
+                and isinstance(proposal_data, dict)
+                and proposal_data.get("proposal_id") == identifier
+            ) or (
+                item.event_type in (PROSPECTIVE_SEAL, PROSPECTIVE_EXPIRED)
+                and payload.get("proposal_id") == identifier
+            ):
+                raise ValueError("rejected review has incompatible submission activity")
+        rejected.add(identifier)
+    return rejected
+
+
+def _resolved_review_ids(events: tuple[AuditEvent, ...]) -> set[str]:
+    return _expired_review_ids(events) | _rejected_review_ids(events)
 
 
 def _expired_review_ids(events: tuple[AuditEvent, ...]) -> set[str]:
@@ -720,6 +812,8 @@ def resolve_expired_review(
     ledger = SQLiteLedger(path, create_schema=False)
     events = ledger.verified_events()
     expired = _expired_review_ids(events)
+    if proposal_id in _rejected_review_ids(events):
+        raise ValueError("review was rejected, not expired")
     if proposal_id in expired:
         old = next(
             event
@@ -791,7 +885,7 @@ def restore_pending_observation_reviews(state: Path) -> list[str]:
         ledger = SQLiteLedger(path, create_schema=False)
         events = ledger.verified_events()
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
-        resolved = set(barriers) | _expired_review_ids(events)
+        resolved = set(barriers) | _resolved_review_ids(events)
         reviews = [
             event
             for event in events
@@ -832,7 +926,7 @@ def _complete_interrupted_review_pair(state: Path, pending: list[str]) -> None:
     barriers = _execution_barriers(
         source, max(event.timestamp for event in source_events)
     )
-    resolved = set(barriers) | _expired_review_ids(source_events)
+    resolved = set(barriers) | _resolved_review_ids(source_events)
     pending_events = [
         event
         for event in source_events
@@ -971,7 +1065,7 @@ def _restore_review_files(folder: Path, name: str, event: AuditEvent) -> None:
     }
     ledger = SQLiteLedger(folder.parent / f"{name}.sqlite", create_schema=False)
     events = ledger.verified_events()
-    resolved = set(_execution_barriers(ledger, event.timestamp)) | _expired_review_ids(
+    resolved = set(_execution_barriers(ledger, event.timestamp)) | _resolved_review_ids(
         tuple(item for item in events if item.timestamp <= event.timestamp)
     )
     allowed: dict[str, set[str]] = {key: {value} for key, value in desired.items()}
@@ -1231,7 +1325,7 @@ def export_contexts(state: Path, role: str, as_of: datetime) -> dict[str, str]:
                 f"outcome:{identifier}"
                 for identifier in (
                     set(_execution_barriers(ledger, as_of))
-                    | _expired_review_ids(
+                    | _resolved_review_ids(
                         tuple(event for event in events if event.timestamp <= as_of)
                     )
                 )
@@ -1440,7 +1534,7 @@ def stage_proposal(state: Path, name: str, proposal_path: Path | None = None) ->
         if e.event_type == PROSPECTIVE_REVIEW
         and thaw(e.payload).get("proposal_id") == identifier
     ]
-    if len(reviews) != 1 or identifier in _expired_review_ids(events):
+    if len(reviews) != 1 or identifier in _resolved_review_ids(events):
         raise ValueError("proposal has no pending saved review")
     review = reviews[0]
     data = thaw(review.payload)
@@ -1860,6 +1954,8 @@ def apply_proposal(
     events = ledger.verified_events()
     if str(receipt_id) in _expired_review_ids(events):
         raise ValueError("review was explicitly resolved as expired")
+    if str(receipt_id) in _rejected_review_ids(events):
+        raise ValueError("supervisor rejected this review")
     reviews = [
         event
         for event in events
@@ -2314,6 +2410,7 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
     reports: dict[str, Json] = {}
     decisions: dict[str, Json] = {}
     trusted: dict[str, Json] = {}
+    rejections: dict[str, Json] = {}
     sessions: dict[str, Json] = {}
     session_days: list[set[str]] = []
     legacy_read_only: list[Json] = []
@@ -2323,6 +2420,7 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
             reports[name] = "missing"
             decisions[name] = None
             trusted[name] = None
+            rejections[name] = None
             sessions[name] = None
             if role == "observation":
                 session_days.append(set())
@@ -2343,6 +2441,11 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
             ledger = SQLiteLedger(path, create_schema=False)
             barriers = _execution_barriers(ledger, as_of)
             trusted[name] = len(barriers)
+            rejections[name] = len(
+                _rejected_review_ids(
+                    tuple(e for e in ledger.verified_events() if e.timestamp <= as_of)
+                )
+            )
             days: set[str] = set()
             for event in ledger.verified_events():
                 if (
@@ -2380,6 +2483,9 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
         ),
         "decision_records": decisions,
         "trusted_decision_records": trusted,
+        **(
+            {"supervisor_rejected_reviews": rejections} if role == "observation" else {}
+        ),
         "observation_session_counts": sessions,
         "observation_dates": [day.isoformat() for day in observation_dates()],
         "reports": reports,

@@ -685,3 +685,203 @@ def test_supervisor_commands_stage_review_and_resume_a_hold(
     capsys.readouterr()
     assert main([*state, "resume-stage", "--model", "terra"]) == 0
     assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "accepted"
+
+    class AfterCutoff(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return datetime(2026, 11, 30, 16, tzinfo=UTC)
+
+    ledger = SQLiteLedger.open_existing(tmp_path / "observation" / "terra.sqlite")
+    before = ledger.verified_events()
+    monkeypatch.setattr("drift.prospective.run.datetime", AfterCutoff)
+    assert main([*state, "resume-stage", "--model", "terra"]) == 0
+    assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "duplicate"
+    assert ledger.verified_events() == before
+
+
+@pytest.mark.parametrize("crosses_cutoff", [False, True])
+def test_manager_refuses_new_backdated_decision_after_cutoff_without_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crosses_cutoff: bool
+) -> None:
+    from drift.manager import service
+    from drift.manager.decide import decide_proposal
+    from drift.manager.service import PortfolioManager
+    from drift.prospective.run import record_supervisor_review, stage_proposal
+
+    issued = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
+    perform_daily(tmp_path, "observation", issued, collection(issued))
+    receipt = json.loads(
+        (tmp_path / "observation" / "terra" / "receipt.json").read_text()
+    )
+    proposal = InvestmentProposal(
+        proposal_id=UUID(receipt["proposal_id"]),
+        as_of=issued,
+        action="hold",
+        symbol="AAPL",
+        quantity=0,
+        thesis="Synthetic hold.",
+        evidence_ids=(),
+        uncertainty="Fixture.",
+        allocation_reasoning="Cash.",
+        exit_conditions=(),
+        execution="simulation",
+        inference="native_supervised",
+        model_identity=MODELS["terra"],
+    )
+    path = tmp_path / "proposal.json"
+    path.write_text(proposal.model_dump_json())
+
+    class BeforeCutoff(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return issued + timedelta(minutes=1)
+
+    monkeypatch.setattr("drift.prospective.run.datetime", BeforeCutoff)
+    stage = stage_proposal(tmp_path, "terra", path)
+    record_supervisor_review(
+        tmp_path,
+        "terra",
+        stage_hash=stage,
+        actor="reviewer",
+        decision="approve",
+        rationale="Reviewed.",
+        citations={},
+    )
+    with monkeypatch.context() as patcher:
+
+        def interrupted(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("interrupted")
+
+        patcher.setattr(PortfolioManager, "propose", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            apply_proposal(tmp_path, "observation", "terra", path)
+    ledger = SQLiteLedger.open_existing(tmp_path / "observation" / "terra.sqlite")
+    before = ledger.verified_events()
+    intent = next(e for e in before if e.event_type == "manager.prospective_intent")
+
+    class AfterCutoff(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return datetime(2026, 11, 30, 16, tzinfo=UTC)
+
+    if crosses_cutoff:
+
+        def crosses_boundary(*args: Any, **kwargs: Any) -> Any:
+            result = decide_proposal(*args, **kwargs)
+            monkeypatch.setattr("drift.prospective.run.datetime", AfterCutoff)
+            return result
+
+        monkeypatch.setattr(service, "decide_proposal", crosses_boundary)
+    else:
+        monkeypatch.setattr("drift.prospective.run.datetime", AfterCutoff)
+    with pytest.raises(ValueError, match="outside the review session"):
+        PortfolioManager.recover(ledger.path).propose(
+            proposal.model_copy(update={"as_of": intent.timestamp})
+        )
+    assert ledger.verified_events() == before
+
+
+def test_rejected_review_is_terminal_without_fabricating_a_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.manager.book import append_manager_event, replay
+    from drift.prospective.run import (
+        _rejected_review_ids,
+        export_contexts,
+        pending_observation_reviews,
+        record_supervisor_review,
+        resolve_expired_review,
+        stage_proposal,
+        status_report,
+    )
+
+    issued = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
+    perform_daily(tmp_path, "observation", issued, collection(issued))
+    receipt = json.loads(
+        (tmp_path / "observation" / "terra" / "receipt.json").read_text()
+    )
+    proposal = InvestmentProposal(
+        proposal_id=UUID(receipt["proposal_id"]),
+        as_of=issued,
+        action="hold",
+        symbol="AAPL",
+        quantity=0,
+        thesis="Synthetic hold.",
+        evidence_ids=(),
+        uncertainty="Fixture.",
+        allocation_reasoning="Cash.",
+        exit_conditions=(),
+        execution="simulation",
+        inference="native_supervised",
+        model_identity=MODELS["terra"],
+    )
+    path = tmp_path / "proposal.json"
+    path.write_text(proposal.model_dump_json())
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return issued + timedelta(minutes=1)
+
+    monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    stage = stage_proposal(tmp_path, "terra", path)
+    rejected = record_supervisor_review(
+        tmp_path,
+        "terra",
+        stage_hash=stage,
+        actor="reviewer",
+        decision="reject",
+        rationale="Insufficient.",
+        citations={},
+    )
+    ledger = SQLiteLedger.open_existing(tmp_path / "observation" / "terra.sqlite")
+    before = ledger.verified_events()
+    assert "terra" not in pending_observation_reviews(tmp_path)
+    report = status_report(tmp_path, "observation", Clock.now())
+    assert report["supervisor_rejected_reviews"] == {"terra": 1, "sol": 0}
+    assert report["decision_records"] == {"terra": 0, "sol": 0}
+    assert (
+        record_supervisor_review(
+            tmp_path,
+            "terra",
+            stage_hash=stage,
+            actor="reviewer",
+            decision="reject",
+            rationale="Insufficient.",
+            citations={},
+        )
+        == rejected
+    )
+    with pytest.raises(ValueError):
+        apply_proposal(tmp_path, "observation", "terra", path)
+    with pytest.raises(ValueError, match="rejected, not expired"):
+        resolve_expired_review(tmp_path, "terra", receipt["proposal_id"], "missed")
+    assert ledger.verified_events() == before
+    assert not any(
+        e.event_type in {"manager.decision", "manager.prospective_seal"} for e in before
+    )
+    successor = datetime(2026, 11, 30, 16, tzinfo=UTC)
+    export_contexts(tmp_path, "observation", successor)
+    next_receipt = json.loads(
+        (tmp_path / "observation" / "terra" / "receipt.json").read_text()
+    )
+    assert next_receipt["proposal_id"] != receipt["proposal_id"]
+    export_contexts(tmp_path, "observation", successor)
+    assert (
+        json.loads((tmp_path / "observation" / "terra" / "receipt.json").read_text())
+        == next_receipt
+    )
+    assert rejected in {e.event_hash for e in ledger.verified_events()}
+    events = ledger.verified_events()
+    _, _, _, _, book_id, _ = replay(events)
+    append_manager_event(
+        SQLiteLedger(ledger.path, create_schema=False),
+        book_id=book_id,
+        event_type="manager.prospective_intent",
+        dedup_key=f"prospective-intent:{receipt['proposal_id']}",
+        timestamp=successor + timedelta(minutes=1),
+        payload={"proposal": json.loads(proposal.model_dump_json())},
+        expected_previous_hash=events[-1].event_hash,
+    )
+    with pytest.raises(ValueError, match="incompatible submission activity"):
+        _rejected_review_ids(ledger.verified_events())

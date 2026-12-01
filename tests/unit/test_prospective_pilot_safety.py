@@ -1327,7 +1327,7 @@ def test_submission_records_after_review_and_seals_after_durable_decision(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json(), encoding="utf-8")
     approve_fixture(tmp_path, "terra", path, monkeypatch)
-    clocks = iter((submitted - timedelta(seconds=1), submitted, sealed))
+    clocks = iter((submitted - timedelta(seconds=1), submitted, submitted, sealed))
 
     class Clock(datetime):
         @classmethod
@@ -1442,7 +1442,7 @@ def test_daily_submits_using_wall_clock_and_keeps_books_independent(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json(), encoding="utf-8")
     approve_fixture(tmp_path, "terra", path, monkeypatch)
-    times = iter(issued + timedelta(minutes=5, seconds=i) for i in range(3))
+    times = iter(issued + timedelta(minutes=5, seconds=i) for i in range(4))
 
     class Clock(datetime):
         @classmethod
@@ -1605,6 +1605,7 @@ def test_decision_without_same_session_commit_seal_remains_unverified(
         (
             issued + timedelta(seconds=10),
             issued + timedelta(seconds=20),
+            issued + timedelta(seconds=20),
             issued + timedelta(minutes=2),
         )
     )
@@ -1671,7 +1672,7 @@ def test_execution_ignores_print_before_seal_and_uses_later_print(
     proposal_path = tmp_path / "buy.json"
     proposal_path.write_text(proposal.model_dump_json(), encoding="utf-8")
     approve_fixture(tmp_path, "terra", proposal_path, monkeypatch)
-    clocks = iter((submitted - timedelta(seconds=1), submitted, sealed))
+    clocks = iter((submitted - timedelta(seconds=1), submitted, submitted, sealed))
 
     class Clock(datetime):
         @classmethod
@@ -1752,7 +1753,7 @@ def test_two_books_trade_new_authorized_symbol_independently(
     perform_daily(
         tmp_path, "observation", issued, replace(collection(issued), bars=(pg,))
     )
-    times = iter(issued + timedelta(minutes=5, seconds=i) for i in range(6))
+    times = iter(issued + timedelta(minutes=5, seconds=i) for i in range(8))
 
     class Clock(datetime):
         @classmethod
@@ -1865,7 +1866,7 @@ def test_duplicate_recovers_decision_after_interrupted_seal(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json(), encoding="utf-8")
     approve_fixture(tmp_path, "terra", path, monkeypatch)
-    clocks = iter(issued + timedelta(minutes=5, seconds=second) for second in range(4))
+    clocks = iter(issued + timedelta(minutes=5, seconds=second) for second in range(5))
 
     class Clock(datetime):
         @classmethod

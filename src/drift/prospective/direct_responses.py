@@ -36,8 +36,8 @@ from drift.prospective.locking import pilot_lock
 from drift.prospective.run import (
     Json,
     _execution_barriers,
-    _expired_review_ids,
     _json_object,
+    _resolved_review_ids,
     _review_context_time,
     review_prompt,
 )
@@ -115,7 +115,7 @@ def saved_review(state: Path) -> SavedReview:
             and thaw(event.payload).get("proposal_id") == identifier
         ]
         resolved = set(_execution_barriers(ledger, max(e.timestamp for e in events)))
-        resolved |= _expired_review_ids(events)
+        resolved |= _resolved_review_ids(events)
         if (
             len(reviews) != 1
             or identifier in resolved

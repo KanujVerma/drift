@@ -125,7 +125,7 @@ def test_single_sol_review_seal_causal_fill_and_report(
     approve_fixture(tmp_path, path, issued, monkeypatch)
     submitted = issued + timedelta(minutes=5)
     sealed = submitted + timedelta(seconds=2)
-    clocks = iter((submitted - timedelta(seconds=1), submitted, sealed))
+    clocks = iter((submitted - timedelta(seconds=1), submitted, submitted, sealed))
 
     class Clock(datetime):
         @classmethod

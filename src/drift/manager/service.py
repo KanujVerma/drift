@@ -465,6 +465,10 @@ class PortfolioManager:
                 else model_json(proposal.system_cost)
             ),
         }
+        if supervised_review is not None:
+            from drift.prospective.run import _require_live_review
+
+            _require_live_review(supervised_review, proposal.as_of)
         try:
             append_manager_event(
                 self._ledger,
