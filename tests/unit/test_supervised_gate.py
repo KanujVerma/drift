@@ -57,6 +57,181 @@ def test_manual_submission_without_recorded_supervision_cannot_create_decision(
 
 
 @pytest.mark.parametrize("renamed", [False, True])
+def test_expired_interrupted_intent_cannot_be_submitted_by_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, renamed: bool
+) -> None:
+    from drift.manager.service import PortfolioManager
+    from drift.prospective.run import (
+        _expired_review_ids,
+        record_supervisor_review,
+        resolve_expired_review,
+        stage_proposal,
+    )
+
+    issued = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
+    perform_daily(tmp_path, "observation", issued, collection(issued))
+    receipt = json.loads(
+        (tmp_path / "observation" / "terra" / "receipt.json").read_text()
+    )
+    proposal = InvestmentProposal(
+        proposal_id=UUID(receipt["proposal_id"]),
+        as_of=issued,
+        action="hold",
+        symbol="AAPL",
+        quantity=0,
+        thesis="Synthetic hold.",
+        evidence_ids=(),
+        uncertainty="Fixture.",
+        allocation_reasoning="Cash.",
+        exit_conditions=(),
+        execution="simulation",
+        inference="native_supervised",
+        model_identity=MODELS["terra"],
+    )
+    path = tmp_path / "proposal.json"
+    path.write_text(proposal.model_dump_json())
+
+    class BeforeCutoff(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return issued + timedelta(minutes=1)
+
+    monkeypatch.setattr("drift.prospective.run.datetime", BeforeCutoff)
+    stage_hash = stage_proposal(tmp_path, "terra", path)
+    record_supervisor_review(
+        tmp_path,
+        "terra",
+        stage_hash=stage_hash,
+        actor="synthetic reviewer",
+        decision="approve",
+        rationale="Synthetic hold reviewed.",
+        citations={},
+    )
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("interrupted after intent")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(PortfolioManager, "propose", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted after intent"):
+            apply_proposal(tmp_path, "observation", "terra", path)
+
+    class AfterCutoff(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return datetime(2026, 11, 30, 16, tzinfo=UTC)
+
+    monkeypatch.setattr("drift.prospective.run.datetime", AfterCutoff)
+    resolve_expired_review(
+        tmp_path, "terra", receipt["proposal_id"], "synthetic interruption"
+    )
+    ledger_path = tmp_path / "observation" / "terra.sqlite"
+    if renamed:
+        import sqlite3
+
+        copied = tmp_path / "copied.sqlite"
+        with sqlite3.connect(ledger_path) as source, sqlite3.connect(copied) as target:
+            source.backup(target)
+        ledger_path = copied
+    ledger = SQLiteLedger.open_existing(ledger_path)
+    before = ledger.verified_events()
+    assert receipt["proposal_id"] in _expired_review_ids(before)
+    intent = next(
+        event for event in before if event.event_type == "manager.prospective_intent"
+    )
+    manager = PortfolioManager.recover(ledger_path)
+    with pytest.raises(ValueError, match="expired"):
+        manager.propose(proposal.model_copy(update={"as_of": intent.timestamp}))
+    assert ledger.verified_events() == before
+    assert receipt["proposal_id"] in _expired_review_ids(ledger.verified_events())
+    assert isinstance(
+        PortfolioManager.recover(ledger_path).context(AfterCutoff.now()), dict
+    )
+
+
+def test_manager_refuses_decision_before_later_ledger_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.manager.models import EvidenceItem, IngestBatch
+    from drift.manager.service import PortfolioManager
+    from drift.prospective.run import record_supervisor_review, stage_proposal
+
+    issued = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
+    perform_daily(tmp_path, "observation", issued, collection(issued))
+    receipt = json.loads(
+        (tmp_path / "observation" / "terra" / "receipt.json").read_text()
+    )
+    proposal = InvestmentProposal(
+        proposal_id=UUID(receipt["proposal_id"]),
+        as_of=issued,
+        action="hold",
+        symbol="AAPL",
+        quantity=0,
+        thesis="Synthetic hold.",
+        evidence_ids=(),
+        uncertainty="Fixture.",
+        allocation_reasoning="Cash.",
+        exit_conditions=(),
+        execution="simulation",
+        inference="native_supervised",
+        model_identity=MODELS["terra"],
+    )
+    path = tmp_path / "proposal.json"
+    path.write_text(proposal.model_dump_json())
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return issued + timedelta(minutes=1)
+
+    monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    stage_hash = stage_proposal(tmp_path, "terra", path)
+    record_supervisor_review(
+        tmp_path,
+        "terra",
+        stage_hash=stage_hash,
+        actor="synthetic reviewer",
+        decision="approve",
+        rationale="Synthetic hold reviewed.",
+        citations={},
+    )
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("interrupted after intent")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(PortfolioManager, "propose", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted after intent"):
+            apply_proposal(tmp_path, "observation", "terra", path)
+    ledger = SQLiteLedger.open_existing(tmp_path / "observation" / "terra.sqlite")
+    intent = next(
+        event
+        for event in ledger.verified_events()
+        if event.event_type == "manager.prospective_intent"
+    )
+    manager = PortfolioManager.recover(ledger.path)
+    later = issued + timedelta(minutes=2)
+    news = EvidenceItem(
+        evidence_id="synthetic-later-news",
+        kind="news",
+        symbol="AAPL",
+        observed_at=later,
+        available_at=later,
+        limitations=("synthetic",),
+        summary="Synthetic update.",
+        source_label="fixture",
+    )
+    manager.ingest(IngestBatch(evidence=(news,)))
+    before = ledger.verified_events()
+    result = manager.propose(proposal.model_copy(update={"as_of": intent.timestamp}))
+    assert isinstance(result, dict) and result["status"] == "rejected"
+    reasons = result["reasons"]
+    assert isinstance(reasons, list)
+    assert any("decision_before_recorded_state" in str(reason) for reason in reasons)
+    assert ledger.verified_events() == before
+
+
+@pytest.mark.parametrize("renamed", [False, True])
 def test_manager_cannot_bypass_pending_supervisor_review(
     tmp_path: Path, renamed: bool
 ) -> None:

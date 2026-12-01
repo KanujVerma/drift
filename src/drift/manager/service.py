@@ -254,13 +254,19 @@ class PortfolioManager:
         events = self._ledger.verified_events()
         packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
         packet = packet_through(events, until=proposal.as_of)
+        requires_supervision = PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
+        if requires_supervision:
+            from drift.prospective.run import _expired_review_ids
+
+            if str(proposal.proposal_id) in _expired_review_ids(events):
+                raise ValueError("review was explicitly resolved as expired")
         dedup = f"proposal:{proposal.proposal_id}"
         existing = _find(events, dedup)
         if existing is not None:
             return _duplicate_view(events, existing, proposal)
         supervisor_approval = None
         supervised_review = None
-        if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements:
+        if requires_supervision:
             from drift.prospective.run import _supervisor_approval
 
             review = _find(events, f"prospective-review:{proposal.proposal_id}")
@@ -309,7 +315,7 @@ class PortfolioManager:
                 inference=proposal.inference,
                 model_identity=proposal.model_identity,
             )
-        if enforce_event_time and proposal.as_of < max(
+        if (enforce_event_time or requires_supervision) and proposal.as_of < max(
             event.timestamp for event in events
         ):
             return _result(
