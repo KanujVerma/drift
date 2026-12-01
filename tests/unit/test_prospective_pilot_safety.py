@@ -1959,7 +1959,14 @@ def test_daily_recovers_interrupted_shared_ingest(
 
     from drift.prospective.__main__ import _run
 
+    class RecoveryClock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            del tz
+            return later
+
     with monkeypatch.context() as patcher:
+        patcher.setattr("drift.prospective.__main__.datetime", RecoveryClock)
         patcher.setattr(
             "drift.prospective.__main__.collect_live",
             lambda *_: pytest.fail("must not collect"),

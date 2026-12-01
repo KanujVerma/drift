@@ -6,6 +6,7 @@ broker, or a market-data provider.
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from collections.abc import Callable, Mapping
@@ -33,6 +34,8 @@ from drift.manager.book import (
     OPENED,
     PROSPECTIVE_CA_STATUS,
     PROSPECTIVE_EXPIRED,
+    PROSPECTIVE_INTENT,
+    PROSPECTIVE_REVIEW,
     REFLECTION,
     advance_dates,
     append_manager_event,
@@ -310,6 +313,11 @@ class PortfolioManager:
             session_date_ok=session_ok,
             session_in_future=target is None and proposal.as_of > clock,
             defer_execution=defer_execution,
+            comparison_evidence_ids=(
+                _review_comparison_evidence(events, proposal, packet)
+                if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
+                else frozenset()
+            ),
         )
         if target is not None and target in packet.settlement_only_dates:
             kept = tuple(
@@ -1506,6 +1514,74 @@ def _find(events: tuple[AuditEvent, ...], dedup_key: str) -> AuditEvent | None:
         if event.deduplication_key == dedup_key:
             return event
     return None
+
+
+def _review_comparison_evidence(
+    events: tuple[AuditEvent, ...],
+    proposal: InvestmentProposal,
+    packet: ResearchPacket,
+) -> frozenset[str]:
+    """Only the matching saved review may supply cross-symbol context."""
+    review = _find(events, f"prospective-review:{proposal.proposal_id}")
+    intent = _find(events, f"prospective-intent:{proposal.proposal_id}")
+    if (
+        review is None
+        or intent is None
+        or review.event_type != PROSPECTIVE_REVIEW
+        or intent.event_type != PROSPECTIVE_INTENT
+        or events.index(review) >= events.index(intent)
+        or not review.timestamp <= intent.timestamp <= proposal.as_of
+    ):
+        return frozenset()
+    review_data = thaw(review.payload)
+    intent_data = thaw(intent.payload)
+    raw_proposal = intent_data.get("proposal")
+    if not isinstance(raw_proposal, dict):
+        return frozenset()
+    try:
+        intended = InvestmentProposal.model_validate_json(json.dumps(raw_proposal))
+        from drift.prospective.run import _review_context_time
+
+        context_time = _review_context_time(review)
+    except ValueError:
+        return frozenset()
+    if (
+        intended.model_copy(update={"as_of": proposal.as_of}) != proposal
+        or intended.as_of != context_time
+        or review_data.get("proposal_id") != str(proposal.proposal_id)
+        or review_data.get("model_identity") != proposal.model_identity
+        or intent_data.get("review_hash") != review.event_hash
+    ):
+        return frozenset()
+    context = review_data.get("context")
+    if not isinstance(context, dict):
+        return frozenset()
+    screen = context.get("screen")
+    visible = context.get("evidence")
+    if not isinstance(screen, list) or not isinstance(visible, list):
+        return frozenset()
+    symbols = {
+        row.get("symbol")
+        for row in screen
+        if isinstance(row, dict)
+        and row.get("research_eligible") is True
+        and isinstance(row.get("symbol"), str)
+    }
+    by_id = {item.evidence_id: item for item in packet.evidence}
+    allowed: set[str] = set()
+    for row in visible:
+        if not isinstance(row, dict):
+            continue
+        identifier = row.get("evidence_id")
+        item = by_id.get(identifier) if isinstance(identifier, str) else None
+        if (
+            item is not None
+            and item.symbol in symbols
+            and item.kind in {"fundamental", "observation", "news"}
+            and row == _evidence_context(item)
+        ):
+            allowed.add(item.evidence_id)
+    return frozenset(allowed)
 
 
 def _decision_event(
