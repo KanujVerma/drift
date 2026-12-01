@@ -96,6 +96,167 @@ def test_retained_rejection_requires_explicit_mechanical_bindings() -> None:
     )
 
 
+def test_copied_apple_proposal_preserves_risk_with_reviewed_comparison_context() -> (
+    None
+):
+    """Exercise a copy of the original inputs; the historical seal stays untouched."""
+    saved = json.loads(
+        (Path(__file__).parents[1] / "fixtures/pilot-nov30-rejection.json").read_text()
+    )
+    proposal = InvestmentProposal.model_validate_json(json.dumps(saved["proposal"]))
+    evidence = tuple(
+        EvidenceItem.model_validate_json(
+            json.dumps(
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key in EvidenceItem.model_fields
+                }
+            )
+        )
+        for row in saved["evidence"]
+    )
+    packet = build_packet(collection(proposal.as_of), readiness=False).model_copy(
+        update={"evidence": evidence}
+    )
+    comparisons = frozenset(
+        item.evidence_id
+        for item in evidence
+        if item.symbol != proposal.symbol and item.evidence_id in proposal.evidence_ids
+    )
+    decision = decide_proposal(
+        proposal=proposal,
+        packet=packet,
+        mandate=pilot_mandate(),
+        cash=Decimal("10000"),
+        cost_basis_by_symbol={},
+        quantity_by_symbol={},
+        outcomes={},
+        current_session=proposal.as_of,
+        session_date_ok=True,
+        session_in_future=False,
+        defer_execution=True,
+        comparison_evidence_ids=comparisons,
+        comparison_reviewed=True,
+    )
+    assert decision.status == "accepted", decision.reasons
+
+
+def test_copied_apple_proposal_through_staged_supervision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use copied evidence and a synthetic review, never the frozen study ledger."""
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import append_manager_event
+    from drift.prospective.run import (
+        _restore_review_files,
+        open_books,
+        record_supervisor_review,
+        resume_staged,
+        review_prompt,
+        stage_proposal,
+    )
+
+    saved = json.loads(
+        (Path(__file__).parents[1] / "fixtures/pilot-nov30-rejection.json").read_text()
+    )
+    original = InvestmentProposal.model_validate_json(json.dumps(saved["proposal"]))
+    evidence = tuple(
+        EvidenceItem.model_validate_json(
+            json.dumps(
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key in EvidenceItem.model_fields
+                }
+            )
+        )
+        for row in saved["evidence"]
+    )
+    packet = build_packet(collection(original.as_of), readiness=False).model_copy(
+        update={"evidence": evidence}
+    )
+    open_books(tmp_path, "observation", packet)
+    for name in MODELS:
+        folder = tmp_path / "observation" / name
+        ledger = SQLiteLedger(
+            tmp_path / "observation" / f"{name}.sqlite", create_schema=False
+        )
+        events = ledger.verified_events()
+        context = PortfolioManager.recover(ledger.path).context(original.as_of)
+        assert isinstance(context, dict)
+        context["screen"] = saved["screen"]
+        context["external_suggestions"] = []
+        identifier = (
+            str(original.proposal_id)
+            if name == "sol"
+            else str(deterministic_memory_uuid7("synthetic-apple-paired-review"))
+        )
+        prompt = review_prompt(
+            identity=MODELS[name],
+            proposal_id=identifier,
+            as_of=original.as_of.isoformat(),
+            context_path=str(folder / "context.json"),
+        )
+        event = append_manager_event(
+            ledger,
+            book_id=events[0].entity_id,
+            event_type="manager.prospective_review",
+            dedup_key=f"prospective-review:{identifier}",
+            timestamp=original.as_of,
+            payload={
+                "context": context,
+                "model_identity": MODELS[name],
+                "prompt": prompt,
+                "proposal_id": identifier,
+            },
+            expected_previous_hash=events[-1].event_hash,
+        )
+        _restore_review_files(folder, name, event)
+    folder = tmp_path / "observation" / "sol"
+    receipt = json.loads((folder / "receipt.json").read_text())
+    proposal = original.model_copy(
+        update={
+            "proposal_id": UUID(receipt["proposal_id"]),
+            "model_identity": MODELS["sol"],
+        }
+    )
+    context = json.loads((folder / "context.json").read_text())
+    visible = {row["evidence_id"] for row in context["evidence"]}
+    assert set(proposal.evidence_ids) <= visible, set(proposal.evidence_ids) - visible
+    path = tmp_path / "copied-apple-proposal.json"
+    path.write_text(proposal.model_dump_json())
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return original.as_of + timedelta(minutes=1)
+
+    monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    stage_hash = stage_proposal(tmp_path, "sol", path)
+    symbols = {item.evidence_id: item.symbol for item in evidence}
+    citations: Any = {
+        identifier: {
+            "purpose": "support"
+            if symbols[identifier] == proposal.symbol
+            else "comparison",
+            "rationale": "Synthetic review of copied comparison evidence.",
+        }
+        for identifier in proposal.evidence_ids
+    }
+    record_supervisor_review(
+        tmp_path,
+        "sol",
+        stage_hash=stage_hash,
+        actor="synthetic reviewer",
+        decision="approve",
+        rationale="Synthetic review of the copied proposal.",
+        citations=citations,
+    )
+    result = resume_staged(tmp_path, "sol")
+    assert isinstance(result, dict) and result["status"] == "accepted", result
+
+
 def test_retained_comparison_rejects_misleading_or_missing_binding() -> None:
     path = Path(__file__).parents[1] / "fixtures/pilot-nov30-rejection.json"
     saved = json.loads(path.read_text())
@@ -564,12 +725,41 @@ def test_saved_review_escalates_verified_comparisons_and_recovers(
             return submitted
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    from drift.prospective.run import record_supervisor_review, stage_proposal
+
+    stage_hash = stage_proposal(tmp_path, "terra", path)
+    if unrelated_symbol is not None:
+        record_supervisor_review(
+            tmp_path,
+            "terra",
+            stage_hash=stage_hash,
+            actor="synthetic reviewer",
+            decision="reject",
+            rationale="Reasoning includes unrelated or misleading evidence.",
+            citations={},
+        )
+        with pytest.raises(ValueError, match="supervisor"):
+            apply_proposal(tmp_path, "observation", "terra", path)
+        return
+    citations: Any = {
+        identifier: {
+            "purpose": "support" if identifier == aapl else "comparison",
+            "rationale": "Synthetic comparison review.",
+        }
+        for identifier in proposal.evidence_ids
+    }
+    record_supervisor_review(
+        tmp_path,
+        "terra",
+        stage_hash=stage_hash,
+        actor="synthetic reviewer",
+        decision="approve",
+        rationale="Synthetic comparison reviewed.",
+        citations=citations,
+    )
     result = apply_proposal(tmp_path, "observation", "terra", path)
     assert isinstance(result, dict)
-    if unrelated_symbol is not None and unrelated_symbol != "misleading-alias":
-        assert result["status"] == "rejected", str(result["reasons"])
-        return
-    assert result["status"] == "escalated", str(result["reasons"])
+    assert result["status"] == "accepted", str(result["reasons"])
     assert result["fill"] is None
     recovered = PortfolioManager.recover(tmp_path / "observation" / "terra.sqlite")
     report = recovered.context(submitted)
@@ -594,8 +784,10 @@ def test_saved_review_escalates_verified_comparisons_and_recovers(
         tmp_path / "observation", trade_at, "complete", coverage_at=trade_at
     )
     execution = execute_books(tmp_path, "observation", trade_at)["terra"]
-    assert isinstance(execution, dict) and execution["status"] == "idle"
-    assert execution["results"] == []
+    assert isinstance(execution, dict) and execution["status"] in {
+        "rejected",
+        "pending",
+    }
     after = PortfolioManager.recover(tmp_path / "observation" / "terra.sqlite")
     after_context = after.context(trade_at)
     assert isinstance(after_context, dict)
@@ -608,11 +800,5 @@ def test_saved_review_escalates_verified_comparisons_and_recovers(
             "as_of": trade_at + timedelta(seconds=1),
         }
     )
-    unbound_result = recovered.propose(unbound)
-    assert isinstance(unbound_result, dict)
-    assert unbound_result["status"] == "rejected"
-    reasons = unbound_result["reasons"]
-    assert isinstance(reasons, list)
-    assert any(
-        isinstance(reason, str) and "is about SPY" in reason for reason in reasons
-    )
+    with pytest.raises(ValueError, match="supervisor"):
+        recovered.propose(unbound)

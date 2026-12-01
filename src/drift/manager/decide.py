@@ -198,13 +198,17 @@ def decide_proposal(
     defer_execution: bool = False,
     comparison_evidence_ids: frozenset[str] = frozenset(),
     comparison_claims_valid: bool = True,
+    comparison_reviewed: bool = False,
 ) -> Decision:
     """Accept, reject, or escalate one proposal without mutating the book."""
     reasons: list[str] = []
     if not comparison_claims_valid:
         reasons.append("unsupported_evidence: comparison claim could not be verified")
     escalate = False
-    if comparison_evidence_ids.intersection(proposal.evidence_ids):
+    if (
+        comparison_evidence_ids.intersection(proposal.evidence_ids)
+        and not comparison_reviewed
+    ):
         escalate = True
         reasons.append(
             "escalated_comparison_review: free-form reasoning requires "
@@ -257,8 +261,8 @@ def decide_proposal(
             )
             continue
         if item is not None:
-            comparison = item.symbol != proposal.symbol
-            if comparison and evidence_id not in comparison_evidence_ids:
+            comparison = evidence_id in comparison_evidence_ids
+            if item.symbol != proposal.symbol and not comparison:
                 reasons.append(
                     "unsupported_evidence: "
                     f"{evidence_id} is about {item.symbol}, not {proposal.symbol}"

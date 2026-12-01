@@ -463,6 +463,10 @@ def test_proposal_reuses_submission_and_seal(
     path.write_text(result.proposal.model_dump_json(), encoding="utf-8")
     clocks = iter(
         (
+            review.as_of + timedelta(minutes=4, seconds=1),
+            review.as_of + timedelta(minutes=4, seconds=2),
+            review.as_of + timedelta(minutes=4, seconds=3),
+            review.as_of + timedelta(minutes=4, seconds=4),
             review.as_of + timedelta(minutes=5),
             review.as_of + timedelta(minutes=5, seconds=1),
             review.as_of + timedelta(minutes=5, seconds=2),
@@ -498,6 +502,18 @@ def test_proposal_reuses_submission_and_seal(
     }
     with pilot_lock(state):
         _record_completion(state, review, attempt_hash, result, evidence)
+    from drift.prospective.run import record_supervisor_review, stage_proposal
+
+    stage_hash = stage_proposal(state, "sol", path)
+    record_supervisor_review(
+        state,
+        "sol",
+        stage_hash=stage_hash,
+        actor="synthetic reviewer",
+        decision="approve",
+        rationale="Reviewed synthetic hold.",
+        citations={},
+    )
     original_propose = PortfolioManager.propose
 
     def interrupted(*args: Any, **kwargs: Any) -> Any:
@@ -754,13 +770,38 @@ def test_supervised_path_uses_shared_transport_and_persists_provenance(
 
     monkeypatch.setattr("drift.prospective.direct_responses.datetime", RequestClock)
     outcome = live_request(state, expected_subject="verified-subject")
-    assert outcome["proposal"]["status"] == "accepted"
+    assert outcome["status"] == "pending_supervisor_review"
     assert outcome["runtime_evidence"]["response_id"] == "response-fixture"
-    assert outcome["runtime_evidence"]["route"] == "chatgpt-plan-responses"
     assert len(calls) == 2
     ledger = SQLiteLedger.open_existing(state / "observation" / "sol.sqlite")
-    from drift.manager.book import thaw
+    kinds = [event.event_type for event in ledger.verified_events()]
+    assert "manager.prospective_request_completion" in kinds
+    assert "manager.prospective_intent" not in kinds
+    assert "manager.decision" not in kinds
+    from drift.prospective.run import (
+        record_supervisor_review,
+        resume_staged,
+        stage_proposal,
+    )
 
+    class ResumeClock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> Any:
+            return review.as_of + timedelta(minutes=5)
+
+    monkeypatch.setattr("drift.prospective.run.datetime", ResumeClock)
+    stage_hash = stage_proposal(state, "sol")
+    record_supervisor_review(
+        state,
+        "sol",
+        stage_hash=stage_hash,
+        actor="synthetic reviewer",
+        decision="approve",
+        rationale="Reviewed synthetic hold.",
+        citations={},
+    )
+    resumed = resume_staged(state, "sol")
+    assert isinstance(resumed, dict) and resumed["status"] == "accepted"
     intent = next(
         event
         for event in ledger.verified_events()

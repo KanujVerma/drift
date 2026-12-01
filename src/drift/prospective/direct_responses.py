@@ -11,7 +11,6 @@ import logging
 import os
 import stat
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -40,7 +39,6 @@ from drift.prospective.run import (
     _expired_review_ids,
     _json_object,
     _review_context_time,
-    apply_proposal,
     review_prompt,
 )
 from drift.prospective.window import active_window, verify_current_window
@@ -525,18 +523,11 @@ def live_request(state: Path, *, expected_subject: str) -> dict[str, Any]:
             "review_hash": result.review_hash,
         }
         _record_completion(state, review, attempt_hash, result, evidence)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", delete=False
-        ) as tmp:
-            proposal_path = Path(tmp.name)
-            tmp.write(result.proposal.model_dump_json())
-        try:
-            outcome = apply_proposal(
-                state, "observation", "sol", proposal_path, runtime_evidence=evidence
-            )
-        finally:
-            proposal_path.unlink()
-        return {"proposal": outcome, "runtime_evidence": evidence}
+        return {
+            "status": "pending_supervisor_review",
+            "proposal_id": review.proposal_id,
+            "runtime_evidence": evidence,
+        }
 
 
 def _request(
