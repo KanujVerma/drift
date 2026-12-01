@@ -21,7 +21,7 @@ from drift.manager.models import (
 )
 from drift.manager.service import PortfolioManager
 from drift.memory.recorder import deterministic_memory_uuid7
-from drift.prospective.collect import Bar, Fact, build_packet
+from drift.prospective.collect import Bar, Fact, Headline, build_packet
 from drift.prospective.config import MODELS, pilot_mandate
 from drift.prospective.run import (
     _record_corporate_action_status,
@@ -94,6 +94,47 @@ def test_other_symbol_outcome_never_becomes_comparison_evidence() -> None:
     )
     assert result.status == "rejected"
     assert any("records BETA" in reason for reason in result.reasons)
+
+
+@pytest.mark.parametrize("row_symbol, id_symbol", [("ACME", "BETA"), ("BETA", "ACME")])
+def test_sec_citation_cannot_relabel_embedded_security(
+    row_symbol: str, id_symbol: str
+) -> None:
+    identifier = (
+        f"sec:fact:{id_symbol}:EarningsPerShareDiluted:2025-09-30:"
+        "2025-07-01:2025-10-22:10-Q:USD/shares:accn=fixture"
+    )
+    fact = _evidence(identifier, "fundamental", row_symbol, BUY_AT, "Fixture fact.")
+    fact = fact.model_copy(update={"source_label": "sec-companyfacts-pilot"})
+    result = _decision_for_comparison(
+        ("ev-close", identifier),
+        comparison_ids=frozenset({identifier}),
+        extra=(fact,),
+    )
+    assert result.status == "rejected"
+    assert any(reason.startswith("unsupported_evidence:") for reason in result.reasons)
+
+
+@pytest.mark.parametrize("row_symbol, id_symbol", [("ACME", "BETA"), ("BETA", "ACME")])
+def test_bar_citation_cannot_relabel_embedded_security(
+    row_symbol: str, id_symbol: str
+) -> None:
+    identifier = f"alpaca-bars-v2-iex-raw:{id_symbol}:close:2026-01-05"
+    bar = _evidence(
+        identifier,
+        "observation",
+        row_symbol,
+        BUY_AT,
+        "Fixture close.",
+        price="100",
+        price_role="close",
+    )
+    bar = bar.model_copy(update={"source_label": "alpaca-bars-v2-iex-raw"})
+    result = _decision_for_comparison(
+        ("ev-close", identifier), comparison_ids=frozenset({identifier}), extra=(bar,)
+    )
+    assert result.status == "rejected"
+    assert any(reason.startswith("unsupported_evidence:") for reason in result.reasons)
 
 
 @pytest.mark.parametrize(
@@ -192,8 +233,23 @@ def test_disputed_fact_rejects_even_with_other_valid_support(fact_symbol: str) -
     assert result.status == "rejected"
 
 
+@pytest.mark.parametrize(
+    "unrelated_symbol",
+    [
+        None,
+        "XOM",
+        "PG",
+        pytest.param(
+            "PG-fact",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="flat citation IDs do not establish claim relevance",
+            ),
+        ),
+    ],
+)
 def test_saved_review_accepts_screened_comparisons_and_recovers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unrelated_symbol: str | None
 ) -> None:
     when = datetime(2026, 11, 27, 16, 0, tzinfo=UTC)
     days = [when - timedelta(days=i + 1) for i in range(90)]
@@ -227,7 +283,33 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
         tmp_path,
         "observation",
         when,
-        replace(collection(when), bars=bars, facts=(fact,)),
+        replace(
+            collection(when),
+            bars=bars,
+            facts=(
+                fact,
+                Fact(
+                    "PG",
+                    "AssetsCurrent",
+                    "2026-09-30",
+                    "2026-10-22",
+                    "10-Q",
+                    "500",
+                    "USD",
+                    None,
+                    "fixture-accession",
+                ),
+            ),
+            headlines=tuple(
+                Headline(
+                    symbol,
+                    "Unrelated synthetic headline",
+                    when - timedelta(hours=1),
+                    f"https://example.invalid/{symbol}",
+                )
+                for symbol in ("XOM", "PG")
+            ),
+        ),
     )
     folder = tmp_path / "observation" / "terra"
     receipt = json.loads((folder / "receipt.json").read_text())
@@ -248,18 +330,35 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
     pg = next(
         row["evidence_id"]
         for row in context["evidence"]
-        if row["symbol"] == "PG" and row["kind"] == "fundamental"
+        if row["symbol"] == "PG" and ":EarningsPerShareDiluted:" in row["evidence_id"]
     )
+    extra: tuple[str, ...] = ()
+    if unrelated_symbol == "PG-fact":
+        extra = (
+            next(
+                row["evidence_id"]
+                for row in context["evidence"]
+                if row["symbol"] == "PG" and ":AssetsCurrent:" in row["evidence_id"]
+            ),
+        )
+    elif unrelated_symbol is not None:
+        extra = (
+            next(
+                row["evidence_id"]
+                for row in context["evidence"]
+                if row["symbol"] == unrelated_symbol and row["kind"] == "news"
+            ),
+        )
     proposal = InvestmentProposal(
         proposal_id=UUID(receipt["proposal_id"]),
         as_of=when,
         action="buy",
         symbol="AAPL",
         quantity=4,
-        thesis="Compare AAPL, SPY and PG.",
-        evidence_ids=(aapl, spy, pg),
+        thesis="Compare AAPL and SPY prices with PG earnings.",
+        evidence_ids=(aapl, spy, pg, *extra),
         uncertainty="Synthetic data.",
-        allocation_reasoning="Small position.",
+        allocation_reasoning="PG current assets are irrelevant to this comparison.",
         exit_conditions=(ExitCondition(kind="price_below", threshold="90"),),
         execution="simulation",
         inference="native_supervised",
@@ -277,6 +376,9 @@ def test_saved_review_accepts_screened_comparisons_and_recovers(
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     result = apply_proposal(tmp_path, "observation", "terra", path)
     assert isinstance(result, dict)
+    if unrelated_symbol is not None:
+        assert result["status"] == "rejected", str(result["reasons"])
+        return
     assert result["status"] == "accepted", str(result["reasons"])
     assert result["fill"] is None
     recovered = PortfolioManager.recover(tmp_path / "observation" / "terra.sqlite")

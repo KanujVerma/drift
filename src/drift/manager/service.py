@@ -1560,8 +1560,8 @@ def _review_comparison_evidence(
     visible = context.get("evidence")
     if not isinstance(screen, list) or not isinstance(visible, list):
         return frozenset()
-    symbols = {
-        row.get("symbol")
+    screen_by_symbol = {
+        row["symbol"]: row
         for row in screen
         if isinstance(row, dict)
         and row.get("research_eligible") is True
@@ -1574,12 +1574,24 @@ def _review_comparison_evidence(
             continue
         identifier = row.get("evidence_id")
         item = by_id.get(identifier) if isinstance(identifier, str) else None
-        if (
-            item is not None
-            and item.symbol in symbols
-            and item.kind in {"fundamental", "observation", "news"}
-            and row == _evidence_context(item)
-        ):
+        screened = screen_by_symbol.get(item.symbol) if item is not None else None
+        if item is None or screened is None:
+            continue
+        anchor_ids = (
+            screened.get("latest_evidence_id"),
+            screened.get("anchor_21_evidence_id"),
+            screened.get("anchor_63_evidence_id"),
+        )
+        comparison = (
+            item.kind == "observation"
+            and item.price_role == "close"
+            and item.evidence_id in anchor_ids
+        ) or (
+            item.kind == "fundamental"
+            and item.source_label == "sec-companyfacts-pilot"
+            and screened.get("shortlisted") is True
+        )
+        if comparison and row == _evidence_context(item):
             allowed.add(item.evidence_id)
     return frozenset(allowed)
 

@@ -85,25 +85,33 @@ def citation_refusal(
                 ):
                     return f"withdrawn_evidence: {row.evidence_id} was invalidated"
     parts = row.evidence_id.split(":")
+    if row.source_label.startswith("alpaca-bars-v2-") and (
+        len(parts) != 4
+        or parts[0] != row.source_label
+        or parts[1] != row.symbol
+        or parts[2] != "close"
+        or _DATE.fullmatch(parts[3]) is None
+    ):
+        return f"unsupported_evidence: {row.evidence_id} has inconsistent bar identity"
     if row.source_label == "sec-companyfacts-pilot":
         fact = _parse_fact(row)
-        if fact is not None:
-            identity = [
-                fact[key]
-                for key in ("symbol", "concept", "end", "start", "filed", "unit")
-            ]
-            group = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-            if any(
-                other.source_label == "sec-companyfacts-dispute"
-                and other.evidence_id.startswith(f"sec:fact-dispute:{group}:")
-                and other.observed_at <= as_of
-                and other.available_at <= as_of
-                for other in rows
-            ):
-                return (
-                    f"disputed_evidence: {row.evidence_id} "
-                    "has conflicting source values"
-                )
+        if fact is None or fact["symbol"] != row.symbol:
+            return (
+                f"unsupported_evidence: {row.evidence_id} "
+                "has inconsistent fact identity"
+            )
+        identity = [
+            fact[key] for key in ("symbol", "concept", "end", "start", "filed", "unit")
+        ]
+        group = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        if any(
+            other.source_label == "sec-companyfacts-dispute"
+            and other.evidence_id.startswith(f"sec:fact-dispute:{group}:")
+            and other.observed_at <= as_of
+            and other.available_at <= as_of
+            for other in rows
+        ):
+            return f"disputed_evidence: {row.evidence_id} has conflicting source values"
     if row.source_label == "sec-companyfacts-pilot" and row.evidence_id.endswith(
         ":accn=missing"
     ):
