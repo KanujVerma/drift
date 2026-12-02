@@ -55,3 +55,11 @@ def datetime_timestamp(value: datetime) -> str:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamp boundary must be timezone-aware")
     return value.astimezone(UTC).isoformat(timespec="microseconds")[:-6] + "000Z"
+
+
+type TradeOrder = tuple[str, bool, str, str]
+
+
+def trade_order_key(stamp: str, action: str, symbol: str, source_id: str) -> TradeOrder:
+    """Sort by UTC source time, then sell before buy at a true tie."""
+    return stamp, action == "buy", symbol, source_id

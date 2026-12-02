@@ -43,6 +43,14 @@ from drift.prospective.config import (
     session_for,
     session_open_utc,
 )
+from drift.prospective.trade_identity import (
+    TradeOrder,
+    canonical_trade_id,
+    datetime_timestamp,
+    normalize_trade_id,
+    trade_order_key,
+    trade_timestamp,
+)
 from drift.prospective.window import active_window
 from drift.research.universe import RESEARCH_UNIVERSE
 
@@ -51,6 +59,7 @@ from drift.research.universe import RESEARCH_UNIVERSE
 USER_AGENT = "Drift prospective study research@example.com"
 SEC_FORMS = frozenset({"10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A"})
 SIGNIFICANT_FORMS = frozenset({"8-K", "8-K/A"})
+type BenchmarkSeries = Literal["sp500_total_return", "price_only_substitute"]
 X_GAP = "X posts are not collected; no authorized X API credential is configured"
 IR_GAP = (
     "company investor-relations pages are not scraped; "
@@ -79,6 +88,15 @@ class Trade:
     source_label: str
     source_id: str
     update: str | None = None
+
+
+@dataclass(frozen=True)
+class WholeTradeRequest:
+    symbol: str
+    sealed_at: datetime
+    deadline: datetime
+    action: Literal["buy", "sell"] | None = None  # None scans for corrections only.
+    watermark: TradeOrder | None = None
 
 
 @dataclass(frozen=True)
@@ -427,9 +445,17 @@ def rss_headlines(
     return tuple(rows)
 
 
+def _trade_request_start(
+    request: tuple[str, datetime] | WholeTradeRequest,
+) -> tuple[str, datetime]:
+    if isinstance(request, WholeTradeRequest):
+        return request.symbol, request.sealed_at
+    return request
+
+
 def collect_trades(
     feed: Literal["sip", "iex"],
-    requests: tuple[tuple[str, datetime], ...],
+    requests: tuple[tuple[str, datetime] | WholeTradeRequest, ...],
     end: datetime,
     *,
     excluded: frozenset[str] = frozenset(),
@@ -438,20 +464,24 @@ def collect_trades(
     """Search regular sessions in order and retain distinct eligible prints."""
     found: dict[str, Trade] = {}
     gaps: list[str] = []
-    for symbol, boundary in sorted(requests):
+    for request in sorted(requests, key=_trade_request_start):
+        symbol, boundary = _trade_request_start(request)
+        whole = request if isinstance(request, WholeTradeRequest) else None
+        cutoff = end if whole is None else min(end, whole.deadline)
         boundary_day = boundary.astimezone(NY).date()
         extra = (boundary_day,) if is_session_day(boundary_day) else ()
         for day in sorted(set(calendar_dates()) | set(extra)):
             opened, closed = session_open_utc(day), session_close_utc(day)
-            if closed <= boundary or opened > end:
+            if closed <= boundary or opened > cutoff:
                 continue
             start = max(boundary, opened - timedelta(microseconds=1))
             rows, errors = _collect_trade_window(
                 feed,
                 ((symbol, start),),
-                min(end, closed),
+                min(cutoff, closed),
                 excluded=excluded | frozenset(found),
                 invalidations=invalidations,
+                whole=whole,
             )
             if rows:
                 found.update({row.source_id: row for row in rows})
@@ -460,7 +490,8 @@ def collect_trades(
                 gaps.extend(errors)
                 break
         else:
-            gaps.append(f"{symbol} trades: no eligible post-decision print")
+            if whole is None or whole.action is not None:
+                gaps.append(f"{symbol} trades: no eligible post-decision print")
     return tuple(found.values()), tuple(gaps)
 
 
@@ -471,23 +502,20 @@ def _collect_trade_window(
     *,
     excluded: frozenset[str],
     invalidations: list[TradeInvalidation] | None,
+    whole: WholeTradeRequest | None,
 ) -> tuple[tuple[Trade, ...], tuple[str, ...]]:
     """Read actual trades after each sealed boundary; never infer a print from a bar."""
     from drift.historical.sources import _alpaca_json_timed
-    from drift.prospective.trade_identity import (
-        canonical_trade_id,
-        datetime_timestamp,
-        normalize_trade_id,
-        trade_timestamp,
-    )
 
     excluded_keys = {normalize_trade_id(item) for item in excluded}
+    end_stamp = datetime_timestamp(end)
 
     found: dict[str, Trade] = {}
     gaps: list[str] = []
     for symbol, boundary in sorted(set(requests)):
         if boundary >= end:
             continue
+        start_stamp = datetime_timestamp(boundary)
         token: str | None = None
         seen: set[str] = set()
         previous: datetime | None = None
@@ -526,6 +554,7 @@ def _collect_trade_window(
                 gaps.append(f"{symbol} trades: malformed page or pagination")
                 break
             last_received = max(last_received or received, received)
+            received_stamp = datetime_timestamp(received)
             page_invalidations: list[TradeInvalidation] = []
             malformed = False
             for row in groups.get(symbol, []):
@@ -580,8 +609,8 @@ def _collect_trade_window(
                 stamp = trade_timestamp(source_id)
                 if (
                     stamp is None
-                    or stamp > datetime_timestamp(end)
-                    or stamp > datetime_timestamp(received)
+                    or stamp > end_stamp
+                    or stamp > received_stamp
                     or (previous_stamp is not None and stamp < previous_stamp)
                 ):
                     malformed = True
@@ -593,8 +622,19 @@ def _collect_trade_window(
                         TradeInvalidation(symbol, source_id, received, update)
                     )
                     continue
+                # Corrections above are retained even before the forward watermark.
                 if (
-                    observed > boundary
+                    (
+                        observed > boundary
+                        if whole is None
+                        else whole.action is not None
+                        and stamp > start_stamp
+                        and (
+                            whole.watermark is None
+                            or trade_order_key(stamp, whole.action, symbol, source_id)
+                            > whole.watermark
+                        )
+                    )
                     and update is None
                     and (
                         conditions in ([], ["@"])
@@ -624,17 +664,26 @@ def _collect_trade_window(
             if invalidations is not None:
                 invalidations.extend(page_invalidations)
             if not next_token:
-                candidate = next(
-                    (row for row in candidates if row.source_id not in invalidated),
-                    None,
+                assert last_received is not None
+                eligible = (
+                    row for row in candidates if row.source_id not in invalidated
                 )
-                if candidate is None:
-                    gaps.append(f"{symbol} trades: no eligible post-decision print")
+                if whole is None:
+                    candidate = next(eligible, None)
+                elif last_received <= whole.deadline:
+                    # Within one symbol the canonical ID sorts by UTC nanoseconds,
+                    # then by the same ID used as the settlement tie-break.
+                    candidate = min(
+                        eligible, key=lambda row: row.source_id, default=None
+                    )
                 else:
-                    assert last_received is not None
+                    candidate = None
+                if candidate is not None:
                     found[candidate.source_id] = replace(
                         candidate, received_at=last_received
                     )
+                elif whole is None or whole.action is not None:
+                    gaps.append(f"{symbol} trades: no eligible post-decision print")
                 break
             seen.add(next_token)
             token = next_token
@@ -647,10 +696,11 @@ def collect_live(
     now: datetime | None = None,
     *,
     preferred_feed: Literal["sip", "iex"] | None = None,
-    trade_requests: tuple[tuple[str, datetime], ...] = (),
+    trade_requests: tuple[tuple[str, datetime] | WholeTradeRequest, ...] = (),
     benchmark_after: datetime | None = None,
     excluded_trades: frozenset[str] = frozenset(),
     session_bound_benchmark: bool = False,
+    benchmark_series: BenchmarkSeries | None = None,
 ) -> Collection:
     """Fetch the current public inputs. Network errors become gaps."""
     from drift.historical.sources import (
@@ -841,7 +891,9 @@ def collect_live(
     benchmark_day = None
     if session_bound_benchmark:
         level, kind, limitation, bench_gap, benchmark_fetched_at, benchmark_day = (
-            _benchmark_with_session(now, require_publisher_close=True)
+            _benchmark_with_session(
+                now, require_publisher_close=True, series=benchmark_series
+            )
         )
     else:
         level, kind, limitation, bench_gap, benchmark_fetched_at = _benchmark(now)
@@ -1302,7 +1354,7 @@ def benchmark_point(collection: Collection) -> BenchmarkPoint | None:
 
 def _benchmark_kind(
     kind: str,
-) -> Literal["sp500_total_return", "price_only_substitute"]:
+) -> BenchmarkSeries:
     if kind == "sp500_total_return":
         return "sp500_total_return"
     if kind == "price_only_substitute":
@@ -1371,58 +1423,60 @@ def _benchmark_with_session(
     pinned: datetime | None,
     *,
     require_publisher_close: bool = False,
+    series: BenchmarkSeries | None = None,
 ) -> tuple[str | None, str, str, str | None, datetime, date | None]:
-    url = (
-        "https://query1.finance.yahoo.com/v8/finance/chart/"
-        "%5ESP500TR?interval=1d&range=1mo"
+    candidates = (
+        ("sp500_total_return", "price_only_substitute") if series is None else (series,)
     )
-    payload, error, received = _read_json(url, pinned)
-    if error is None:
-        bars = yahoo_bars("SP500TR", payload)
-        usable = _completed_benchmark_bars(
-            bars, payload, received, require_publisher_close
+    first_error = None
+    for kind in candidates:
+        total_return = kind == "sp500_total_return"
+        symbol = "SP500TR" if total_return else "SPY"
+        chart = (
+            "%5ESP500TR?interval=1d&range=1mo"
+            if total_return
+            else "SPY?interval=1d&range=5d"
         )
-        if usable:
-            level = usable[-1].close_price
-            assert level is not None
-            return (
-                level,
-                "sp500_total_return",
-                (
-                    "Yahoo chart ^SP500TR daily close rounded half-up to cents; "
-                    f"collected {received.isoformat()}; not an official S&P calculation"
-                ),
-                None,
-                received,
-                bar_session_day(usable[-1].observed_at),
+        payload, error, received = _read_json(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{chart}", pinned
+        )
+        if error is not None:
+            first_error = first_error or error
+            continue
+        usable = _completed_benchmark_bars(
+            yahoo_bars(symbol, payload), payload, received, require_publisher_close
+        )
+        if not usable:
+            continue
+        level = usable[-1].close_price
+        assert level is not None
+        limitation = (
+            "Yahoo chart ^SP500TR daily close rounded half-up to cents; "
+            f"collected {received.isoformat()}; not an official S&P calculation"
+            if total_return
+            else (
+                "SPY price close, not S&P 500 total return; "
+                f"collected {received.isoformat()}"
             )
-    spy, spy_error, received = _read_json(
-        "https://query1.finance.yahoo.com/v8/finance/chart/SPY?interval=1d&range=5d",
-        pinned,
-    )
-    if spy_error is None:
-        bars = yahoo_bars("SPY", spy)
-        usable = _completed_benchmark_bars(bars, spy, received, require_publisher_close)
-        if usable:
-            level = usable[-1].close_price
-            assert level is not None
-            return (
-                level,
-                "price_only_substitute",
-                (
-                    "SPY price close, not S&P 500 total return; "
-                    f"collected {received.isoformat()}"
-                ),
-                "^SP500TR was unavailable; benchmark is a SPY price substitute",
-                received,
-                bar_session_day(usable[-1].observed_at),
-            )
-    detail = error or spy_error or "no benchmark bar"
+        )
+        gap = (
+            "^SP500TR was unavailable; benchmark is a SPY price substitute"
+            if series is None and not total_return
+            else None
+        )
+        return (
+            level,
+            kind,
+            limitation,
+            gap,
+            received,
+            bar_session_day(usable[-1].observed_at),
+        )
     return (
         None,
-        "price_only_substitute",
+        series or "price_only_substitute",
         "no benchmark level",
-        f"benchmark: {detail}",
+        f"benchmark: {first_error or 'no benchmark bar'}",
         received,
         None,
     )

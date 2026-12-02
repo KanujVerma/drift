@@ -43,9 +43,11 @@ from drift.manager.service import (
     PortfolioManager,
     _pending_executions,
     _whole_fill_deadline,
+    _whole_trade_watermark,
 )
 from drift.prospective.collect import (
     Collection,
+    WholeTradeRequest,
     benchmark_point,
     build_packet,
     collect_live,
@@ -406,34 +408,46 @@ def collect_into(
     now = _clock()
     actions = sealed_actions(events, now)
     pending, used = _pending_executions(events, now)
-    requests = {
-        (item.symbol, actions[item.proposal_id][0])
-        for item in pending
-        if item.proposal_id in actions
-        and now <= _whole_fill_deadline(opening, item.as_of)
-    }
+    existing = packet_through(events)
+    watermark = _whole_trade_watermark(events, existing)
+    requests: list[WholeTradeRequest] = []
+    for item in pending:
+        deadline = _whole_fill_deadline(opening, item.as_of)
+        if item.proposal_id in actions and now <= deadline:
+            seal, _ = actions[item.proposal_id]
+            requests.append(
+                WholeTradeRequest(item.symbol, seal, deadline, item.action, watermark)
+            )
+
     # Recheck recently executed windows for invalidations even after no leg is pending.
     filled = {
         str(thaw(event.payload).get("proposal_id"))
         for event in events
         if event.event_type == FILL
     }
-    requests.update(
-        (action.proposal.symbol, seal)
-        for key, (seal, action) in actions.items()
-        if key in filled and now <= _whole_fill_deadline(opening, seal)
-    )
+    for key, (seal, action) in actions.items():
+        deadline = _whole_fill_deadline(opening, action.proposal.as_of)
+        if key in filled and now <= deadline:
+            requests.append(WholeTradeRequest(action.proposal.symbol, seal, deadline))
     feed = _feed(opening)
+    opening_at = opening.sessions[0].opened_at
+    series = {
+        point.series_kind
+        for point in opening.benchmark
+        if point.series_kind != "unspecified"
+        and point.available_at <= opening_at
+        and (point.session_date is None or point.session_date < opening_at.date())
+    }
     collection = collect_live(
         preferred_feed=feed,
-        trade_requests=tuple(sorted(requests)),
+        trade_requests=tuple(requests),
         excluded_trades=frozenset(used),
         session_bound_benchmark=True,
+        benchmark_series=next(iter(series)) if len(series) == 1 else None,
     )
     if collection.collected_at > _clock():
         raise ValueError("collector returned a future receipt")
     receipt = _market_receipt(collection, expected_feed=feed)
-    existing = packet_through(events)
     known = {item.evidence_id for item in existing.evidence}
     closes = {s.closed_at for s in opening.sessions}
     label = f"alpaca-bars-v2-{feed}-raw"

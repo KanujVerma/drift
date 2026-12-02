@@ -150,17 +150,23 @@ def _run(args: argparse.Namespace) -> dict[str, object]:
     args.state = args.state.resolve()
     if args.state.is_relative_to(source_tree):
         raise ValueError("prospective state must be outside the source tree")
-    if args.command == "whole":
-        whole.require_separate_state(args.state, DEFAULT_STATE)
-        with pilot_lock(args.state):
+    _require_state_kind(args.state, args.command)
+    with pilot_lock(args.state):
+        # A concurrent initializer may have claimed this state before the lock.
+        _require_state_kind(args.state, args.command)
+        if args.command == "whole":
             return whole.run(args, lambda: _moment(getattr(args, "now", None)))
-    if any(
+        return _run_locked(args)
+
+
+def _require_state_kind(state: Path, command: str) -> None:
+    if command == "whole":
+        whole.require_separate_state(state, DEFAULT_STATE)
+    elif any(
         (candidate / whole.BOOK).exists() or whole_market.configured(candidate)
-        for candidate in (args.state, *args.state.parents)
+        for candidate in (state, *state.parents)
     ):
         raise ValueError("use the whole command for this simulation state")
-    with pilot_lock(args.state):
-        return _run_locked(args)
 
 
 def _run_locked(args: argparse.Namespace) -> dict[str, object]:

@@ -82,6 +82,13 @@ from drift.manager.models import (
     parse_money,
 )
 from drift.memory.recorder import deterministic_memory_uuid7
+from drift.prospective.trade_identity import (
+    TradeOrder,
+    datetime_timestamp,
+    normalize_trade_id,
+    trade_order_key,
+    trade_timestamp,
+)
 from drift.serialization.canonical import canonical_json
 
 REPORT_LIMITATIONS = (
@@ -728,37 +735,10 @@ class PortfolioManager:
         head = _head(events)
         if whole:
             assert execution_after is not None
-            eligible_pending = []
-            for item in pending:
-                if item.proposal_id not in execution_after:
-                    continue
-                if as_of > _whole_fill_deadline(packet, item.as_of):
-                    result = _record_unfilled(
-                        self._ledger,
-                        book_id=book_id,
-                        as_of=as_of,
-                        item=item,
-                        reason=_WHOLE_EXPIRY,
-                        evidence_id=None,
-                        head=head,
-                    )
-                    results.append(result)
-                    head = _head(self._ledger.verified_events())
-                else:
-                    eligible_pending.append(item)
-            pending = eligible_pending
-            if not pending:
-                return {
-                    "results": results,
-                    "reasons": [],
-                    "status": "rejected" if results else "idle",
-                }
-        if live and not _whole_coverage_available(packet, events, as_of):
-            return {
-                "results": results,
-                "reasons": ["corporate action coverage is unavailable or insufficient"],
-                "status": "corporate_actions_unavailable",
-            }
+            pending = [item for item in pending if item.proposal_id in execution_after]
+        coverage_available = not live or _whole_coverage_available(
+            packet, events, as_of
+        )
         target = (
             _whole_report_session(packet, as_of)
             if whole
@@ -786,10 +766,12 @@ class PortfolioManager:
         advanced = False
         advances = advance_dates(packet, current, target)
         selected: dict[str, tuple[EvidenceItem, str | None] | None] = {}
+        deadlines: dict[str, datetime] = {}
         if whole:
             assert execution_after is not None
             watermark = _whole_trade_watermark(events, packet)
             for item in pending:
+                deadlines[item.proposal_id] = _whole_fill_deadline(packet, item.as_of)
                 selected[item.proposal_id] = _next_trade_observation(
                     packet,
                     mandate,
@@ -799,21 +781,48 @@ class PortfolioManager:
                     used=used,
                     whole_action=item.action,
                     watermark=watermark,
+                    deadline=deadlines[item.proposal_id],
                 )
+            settlement_stamp = datetime_timestamp(as_of)
             pending.sort(
                 key=lambda item: (
                     _whole_trade_key(item.action, chosen[0])
                     if (chosen := selected[item.proposal_id]) is not None
-                    else (as_of, True, item.symbol, "")
+                    else (settlement_stamp, True, item.symbol, "")
                 )
             )
-        for item in pending:
-            from drift.prospective.config import NY
+        from drift.prospective.config import NY
 
-            if (whole or _pilot_book(mandate)) and any(
-                item.as_of.astimezone(NY).date() < day <= as_of.astimezone(NY).date()
-                for day in _split_dates(packet, as_of).get(item.symbol, ())
+        split_dates = (
+            _split_dates(packet, as_of) if whole or _pilot_book(mandate) else {}
+        )
+        for item in pending:
+            split_after_decision = any(
+                item.as_of.astimezone(NY).date() < day
+                for day in split_dates.get(item.symbol, ())
+            )
+            if (
+                whole
+                and as_of >= deadlines[item.proposal_id]
+                and (selected[item.proposal_id] is None or split_after_decision)
             ):
+                results.append(
+                    _record_unfilled(
+                        self._ledger,
+                        book_id=book_id,
+                        as_of=as_of,
+                        item=item,
+                        reason=_WHOLE_EXPIRY,
+                        evidence_id=None,
+                        head=head,
+                    )
+                )
+                head = _head(self._ledger.verified_events())
+                continue
+            if not coverage_available:
+                continue
+
+            if split_after_decision:
                 results.append(
                     {
                         "proposal_id": item.proposal_id,
@@ -849,20 +858,6 @@ class PortfolioManager:
                 )
             )
             if found is None:
-                if whole and as_of == _whole_fill_deadline(packet, item.as_of):
-                    results.append(
-                        _record_unfilled(
-                            self._ledger,
-                            book_id=book_id,
-                            as_of=as_of,
-                            item=item,
-                            reason=_WHOLE_EXPIRY,
-                            evidence_id=None,
-                            head=head,
-                        )
-                    )
-                    head = _head(self._ledger.verified_events())
-                    continue
                 results.append(
                     {
                         "proposal_id": item.proposal_id,
@@ -983,6 +978,12 @@ class PortfolioManager:
                     "status": "filled",
                 }
             )
+        if not coverage_available and len(results) < len(pending):
+            return {
+                "results": results,
+                "reasons": ["corporate action coverage is unavailable or insufficient"],
+                "status": "corporate_actions_unavailable",
+            }
         status = "pending"
         if any(
             isinstance(row, dict) and row.get("status") == "filled" for row in results
@@ -1324,8 +1325,6 @@ class PortfolioManager:
             if whole or _pilot_book(mandate)
             else set()
         )
-        from drift.prospective.trade_identity import normalize_trade_id
-
         for item in packet.evidence:
             if (
                 item.available_at <= as_of
@@ -1549,8 +1548,6 @@ class PortfolioManager:
         )
         observation = _item(packet, request.observation_evidence_id)
         if _pilot_book(mandate):
-            from drift.prospective.trade_identity import normalize_trade_id
-
             if not _pilot_invalidations_agree(self._ledger, request.as_of):
                 return _note_result("rejected", ("shared_input_inconsistent",))
             identity = normalize_trade_id(request.observation_evidence_id)
@@ -2757,12 +2754,6 @@ def _valid_pilot_trade(
     if item.source_label != f"alpaca-trades-v2-{feed}":
         return False
     prefix = f"alpaca-trades-v2-{feed}:{symbol}:"
-    from drift.prospective.trade_identity import (
-        datetime_timestamp,
-        normalize_trade_id,
-        trade_timestamp,
-    )
-
     source_id = (
         item.evidence_id.removeprefix("alpaca:benchmark:")
         if benchmark
@@ -2802,20 +2793,17 @@ def _valid_pilot_trade(
     )
 
 
-type _TradeKey = tuple[datetime, bool, str, str]
-
-
-def _whole_trade_key(action: str, item: EvidenceItem) -> _TradeKey:
-    # A sale can fund a buy at the same timestamp, with a stable symbol tie-break.
-    return (item.observed_at, action == "buy", item.symbol, item.evidence_id)
+def _whole_trade_key(action: str, item: EvidenceItem) -> TradeOrder:
+    stamp = trade_timestamp(item.evidence_id) or datetime_timestamp(item.observed_at)
+    return trade_order_key(stamp, action, item.symbol, item.evidence_id)
 
 
 def _whole_trade_watermark(
     events: tuple[AuditEvent, ...], packet: ResearchPacket
-) -> _TradeKey | None:
+) -> TradeOrder | None:
     prices = {item.evidence_id: item for item in packet.evidence}
     actions: dict[str, str] = {}
-    last: _TradeKey | None = None
+    last: TradeOrder | None = None
     for event in events:
         payload = thaw(event.payload)
         if event.event_type == DECISION:
@@ -2851,11 +2839,14 @@ def _next_trade_observation(
     as_of: datetime,
     used: set[str],
     whole_action: str | None = None,
-    watermark: _TradeKey | None = None,
+    watermark: TradeOrder | None = None,
+    deadline: datetime | None = None,
 ) -> tuple[EvidenceItem, str | None] | None:
-    """Earliest unused trade print strictly after the decision."""
+    """Earliest unused trade after the decision and received by the cutoff."""
     pilot = _pilot_book(mandate) or WHOLE_LIVE in packet.limitations
-    from drift.prospective.trade_identity import normalize_trade_id, trade_timestamp
+    cutoff = as_of if deadline is None else min(as_of, deadline)
+    lower = datetime_timestamp(decision_at) if whole_action is not None else ""
+    upper = datetime_timestamp(cutoff) if whole_action is not None else ""
 
     used_keys = {normalize_trade_id(value) for value in used} if pilot else set()
     invalidated = (
@@ -2871,22 +2862,19 @@ def _next_trade_observation(
         and item.price_role == "trade"
         and item.symbol == symbol
         and item.price is not None
-        and item.observed_at > decision_at
-        and item.available_at > decision_at
-        and item.observed_at <= as_of
-        and item.available_at <= as_of
+        and decision_at < item.available_at <= cutoff
+        and item.observed_at <= cutoff
         and item.evidence_id not in used
         and (not pilot or normalize_trade_id(item.evidence_id) not in used_keys)
         and normalize_trade_id(item.evidence_id) not in invalidated
         and (not pilot or _valid_pilot_trade(item, packet, mandate, symbol))
         and (
-            whole_action is None
-            or (
+            item.observed_at > decision_at
+            if whole_action is None
+            else (
                 session_for(packet, item.observed_at) is not None
-                and (
-                    watermark is None
-                    or _whole_trade_key(whole_action, item) > watermark
-                )
+                and lower < (order := _whole_trade_key(whole_action, item))[0] <= upper
+                and (watermark is None or order > watermark)
             )
         )
     ]
@@ -2909,8 +2897,8 @@ def _next_trade_observation(
             key=lambda item: (item.observed_at, item.available_at, item.evidence_id),
         )
     age = timedelta(hours=mandate.max_evidence_age_hours)
-    observed_age = as_of - chosen.observed_at
-    available_age = as_of - chosen.available_at
+    observed_age = cutoff - chosen.observed_at
+    available_age = cutoff - chosen.available_at
     if observed_age > age or available_age > age:
         return (
             chosen,
@@ -2920,8 +2908,6 @@ def _next_trade_observation(
 
 
 def _invalidated_trade_ids(packet: ResearchPacket, as_of: datetime) -> set[str]:
-    from drift.prospective.trade_identity import normalize_trade_id
-
     found: set[str] = set()
     for item in packet.evidence:
         prefix = "alpaca:trade-invalid:"
@@ -2944,8 +2930,6 @@ def _invalidated_trade_ids(packet: ResearchPacket, as_of: datetime) -> set[str]:
 def _invalidated_executions(
     packet: ResearchPacket, events: tuple[AuditEvent, ...], as_of: datetime
 ) -> set[str]:
-    from drift.prospective.trade_identity import normalize_trade_id
-
     invalidated = _invalidated_trade_ids(packet, as_of)
     found: set[str] = set()
     for event in events:
@@ -2963,8 +2947,6 @@ def _invalidated_executions(
 def _invalidated_execution_proposals(
     packet: ResearchPacket, events: tuple[AuditEvent, ...], as_of: datetime
 ) -> set[str]:
-    from drift.prospective.trade_identity import normalize_trade_id
-
     invalidated = _invalidated_executions(packet, events, as_of)
     found: set[str] = set()
     for event in events:
@@ -3369,8 +3351,6 @@ def _price_benchmark(
     end = max(ends, key=lambda item: (item.observed_at, item.available_at))
     start_stamp: str | None = None
     if pilot:
-        from drift.prospective.trade_identity import normalize_trade_id, trade_timestamp
-
         baseline_id = normalize_trade_id(
             start.evidence_id.removeprefix("alpaca:benchmark:")
         )

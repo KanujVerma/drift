@@ -1,6 +1,7 @@
 """Drive the whole live CLI with controlled wall time and source responses."""
 
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -10,10 +11,12 @@ import pytest
 from test_prospective_whole import START, call, plan_document, refuse
 from test_prospective_window import _nyse_html
 
+from drift.historical import sources
+from drift.historical.sources import TimedPriceBar
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import WHOLE_MARKET, identity_hash, packet_through, thaw
 from drift.manager.service import PortfolioManager
-from drift.prospective import __main__, whole_market, window
+from drift.prospective import __main__, collect, whole_market, window
 from drift.prospective.collect import Bar, Collection, Trade, TradeInvalidation
 from drift.prospective.config import TRADING_SYMBOLS
 from drift.prospective.whole import BOOK, PortfolioPlan
@@ -215,7 +218,12 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
     )
     current = replace(market(now), trades=trades, corporate_actions_complete=False)
     collected = call(state, capsys, "collect-live")
-    assert requests[-1]["trade_requests"] == (("AAPL", seal_time),)
+    (request,) = requests[-1]["trade_requests"]
+    assert (request.symbol, request.sealed_at, request.action) == (
+        "AAPL",
+        seal_time,
+        "buy",
+    )
     assert collected["new_evidence"] == 1
     assert (
         call(state, capsys, "settle")["execution"]["status"]
@@ -264,8 +272,6 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
 def test_live_benchmark_retains_source_close_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from drift.prospective import collect
-
     received = CLOSE + timedelta(seconds=1)
     last_published = CLOSE - timedelta(seconds=1)
     payload: dict[str, Any] = {
@@ -292,3 +298,333 @@ def test_live_benchmark_retains_source_close_session(
         None, require_publisher_close=True
     )
     assert (value, session, fetched) == ("103", CLOSE.date(), received)
+
+
+def mock_live_sources(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Callable[[], datetime],
+    *,
+    trades: dict[str, list[dict[str, Any]]],
+    charts: dict[str, tuple[datetime, int]],
+) -> None:
+    monkeypatch.setattr(window, "_clock", clock)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), clock()))
+    monkeypatch.setattr(whole_market, "_clock", clock)
+    monkeypatch.setattr(__main__, "_moment", lambda _: clock())
+    monkeypatch.setattr(
+        whole_market,
+        "collect_live",
+        lambda **kwargs: collect.collect_live(clock() - timedelta(seconds=5), **kwargs),
+    )
+
+    def bars(
+        symbols: tuple[str, ...],
+        *_: str,
+        corporate_action_receipts: list[datetime],
+        **_kwargs: object,
+    ) -> tuple[object, ...]:
+        received = clock() - timedelta(seconds=3)
+        corporate_action_receipts.append(received)
+        return (
+            "iex",
+            tuple(
+                TimedPriceBar(
+                    symbol, PRIOR.date(), "100", "101", "10", SOURCE, received
+                )
+                for symbol in symbols
+            ),
+            (),
+            "",
+            frozenset(),
+        )
+
+    def corporate_actions(
+        *_: object, receipts: list[datetime], **_kwargs: object
+    ) -> tuple[object, ...]:
+        receipts.append(clock() - timedelta(seconds=1))
+        return frozenset(), 0, None, ()
+
+    def alpaca(path: str, query: dict[str, str]) -> tuple[object, int, datetime]:
+        assert path == "/v2/stocks/trades"
+        start, end = [datetime.fromisoformat(query[k]) for k in ("start", "end")]
+        symbol = query["symbols"]
+        rows = [
+            row
+            for row in trades.get(symbol, ())
+            if start <= datetime.fromisoformat(row["t"]) <= end
+        ]
+        return (
+            {"trades": {symbol: rows}, "next_page_token": None},
+            200,
+            clock() - timedelta(seconds=2),
+        )
+
+    def read_json(url: str, _: datetime | None) -> tuple[object, str | None, datetime]:
+        if "/chart/" not in url:
+            return None, "fixture gap", clock()
+        symbol = "SPY" if "/SPY?" in url else "SP500TR"
+        if symbol not in charts:
+            return None, "fixture chart unavailable", clock()
+        day, level = charts[symbol]
+        result = {
+            "meta": {
+                "regularMarketTime": int(day.replace(hour=21, minute=0).timestamp())
+            },
+            "timestamp": [int(day.timestamp())],
+            "indicators": {"quote": [{"open": [level], "close": [level]}]},
+        }
+        return {"chart": {"result": [result]}}, None, clock()
+
+    monkeypatch.setattr(sources, "load_alpaca_bars", bars)
+    monkeypatch.setattr(sources, "_pilot_corporate_actions", corporate_actions)
+    monkeypatch.setattr(sources, "_alpaca_json_timed", alpaca)
+    monkeypatch.setattr(collect, "_read_json", read_json)
+    monkeypatch.setattr(
+        collect, "_read_bytes", lambda *_: (b"", "fixture gap", clock())
+    )
+    monkeypatch.setattr(collect, "sleep", lambda _: None)
+
+
+def seal_live_buys(
+    state: Path, capsys: pytest.CaptureFixture[str], now: datetime, *symbols: str
+) -> None:
+    review = call(state, capsys, "context")
+    plan = plan_document(review, [(symbol, "buy", 1) for symbol in symbols])
+    for action in plan["actions"]:
+        proposal = action["proposal"]
+        proposal["evidence_ids"] = [
+            f"{SOURCE}:{proposal['symbol']}:close:{PRIOR.date()}"
+        ]
+    plan_file = state.parent / "live-plan.json"
+    plan_file.write_text(json.dumps(plan))
+    runtime_file = state.parent / "runtime.json"
+    runtime_file.write_text(
+        json.dumps(
+            {
+                "engine": "codex",
+                "model": "gpt-6.2-sol",
+                "reasoning_effort": "xhigh",
+                "session_id": "fixture-native-session",
+                "trace_sha256": "a" * 64,
+                "completed_at": now.isoformat(),
+                "receipt_hash": plan["receipt_hash"],
+                "plan_sha256": identity_hash(
+                    PortfolioPlan.model_validate_json(plan_file.read_bytes())
+                ),
+            }
+        )
+    )
+    stage = call(state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file))
+    stage_hash = stage["stage_hash"]
+    call(
+        state,
+        capsys,
+        "review-stage",
+        stage_hash,
+        "--actor",
+        "operator",
+        "--decision",
+        "approve",
+        "--rationale",
+        "Verified the exact fixture plan.",
+    )
+    assert call(state, capsys, "resume-stage", stage_hash)["status"] == "sealed"
+
+
+def test_live_delayed_leg_can_advance_past_an_older_print_and_keep_a_true_tie(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = PRIOR.replace(hour=22)
+    trades: dict[str, list[dict[str, Any]]] = {}
+    mock_live_sources(
+        monkeypatch, lambda: now, trades=trades, charts={"SP500TR": (PRIOR, 100)}
+    )
+    state = tmp_path / "live"
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=1)
+    call(state, capsys, "open-live")
+    now += timedelta(minutes=1)
+    call(state, capsys, "collect-live")
+    seal_live_buys(state, capsys, now, "AAPL", "MSFT")
+
+    def row(nanoseconds: str, identity: int, price: int) -> dict[str, Any]:
+        return {
+            "t": f"2026-12-01T14:35:00.{nanoseconds}Z",
+            "p": price,
+            "i": identity,
+            "s": 100,
+            "x": "V",
+            "c": ["@"],
+        }
+
+    first = row("123456500", 1, 100)
+    trades["AAPL"] = [first]
+    now = START + timedelta(minutes=6)
+    call(state, capsys, "collect-live")
+    partial = call(state, capsys, "settle")
+    assert partial["report"]["cash"] == "9899"
+    assert [r["status"] for r in partial["execution"]["results"]] == [
+        "filled",
+        "pending",
+    ]
+
+    old = row("123455999", 2, 90)
+    correction = dict(row("123456000", 8, 91), u="canceled")
+    trades["MSFT"] = [
+        old,
+        correction,
+        row("123456001", 9, 92),
+        row("123456500", 3, 101),
+        row("123456999", 4, 102),
+    ]
+    ledger = SQLiteLedger.open_existing(state / BOOK)
+    assert PortfolioManager.recover(state / BOOK)
+    now += timedelta(seconds=20)
+    call(state, capsys, "collect-live")
+    retained = packet_through(ledger.verified_events())
+    assert any(
+        item.evidence_id
+        == f"alpaca:trade-invalid:{TRADE_SOURCE}:MSFT:{correction['t']}:V:8:canceled"
+        for item in retained.evidence
+    )
+    settled = call(state, capsys, "settle")
+    assert settled["report"]["cash"] == "9797"
+    assert settled["execution"]["results"][0]["fill"]["price_evidence_id"] == (
+        f"{TRADE_SOURCE}:MSFT:2026-12-01T14:35:00.123456500Z:V:3"
+    )
+    assert call(state, capsys, "settle")["execution"]["status"] == "idle"
+
+    trades["MSFT"].insert(1, dict(old, u="canceled"))
+    trades["AAPL"].append(dict(first, u="incorrect"))
+    now += timedelta(seconds=20)
+    call(state, capsys, "collect-live")
+    retained = packet_through(ledger.verified_events())
+    assert {
+        f"alpaca:trade-invalid:{TRADE_SOURCE}:MSFT:{old['t']}:V:2:canceled",
+        f"alpaca:trade-invalid:{TRADE_SOURCE}:AAPL:{first['t']}:V:1:incorrect",
+    } <= {item.evidence_id for item in retained.evidence}
+    assert call(state, capsys, "status")["report"]["valuation_reason"] == (
+        "an executed trade was later invalidated"
+    )
+
+
+@pytest.mark.parametrize("spy_close_arrives", [True, False])
+def test_live_spy_opening_compares_only_with_a_received_spy_close(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    spy_close_arrives: bool,
+) -> None:
+    now = PRIOR.replace(hour=22)
+    charts = {"SPY": (PRIOR, 100)}
+    mock_live_sources(monkeypatch, lambda: now, trades={}, charts=charts)
+    state = tmp_path / "live"
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    opening_bytes = (state / whole_market.CAPTURE).read_bytes()
+    now = START + timedelta(minutes=1)
+    call(state, capsys, "open-live")
+
+    charts["SP500TR"] = (START, 8000)
+    if spy_close_arrives:
+        charts["SPY"] = (START, 103)
+    now = CLOSE + timedelta(minutes=5)
+    call(state, capsys, "collect-live")
+    comparison = call(state, capsys, "status")["report"]["benchmark_relative"]
+    if spy_close_arrives:
+        assert comparison["series_kind"] == "price_only_substitute"
+        assert comparison["series_change"] == "0.03"
+        assert comparison["baseline_session"] == PRIOR.date().isoformat()
+        assert comparison["end_session"] == START.date().isoformat()
+        assert datetime.fromisoformat(
+            comparison["baseline_available_at"]
+        ) == PRIOR.replace(hour=22)
+    else:
+        assert comparison["status"] == "unavailable"
+    assert (state / whole_market.CAPTURE).read_bytes() == opening_bytes
+
+
+@pytest.mark.parametrize("whole_first", [True, False])
+def test_configuration_rechecks_state_kind_after_lock_acquisition(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    whole_first: bool,
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    from drift.prospective import locking
+
+    now = PRIOR.replace(hour=22)
+    monkeypatch.setattr(window, "_clock", lambda: now)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), now))
+    state = tmp_path / "state"
+    base = ["--state", str(state)]
+    start = ["--start", START.date().isoformat()]
+    live = [*base, "whole", "configure-live", *start]
+    legacy = [*base, "configure-window", *start]
+    first, second = (live, legacy) if whole_first else (legacy, live)
+    lock = locking.pilot_lock
+
+    @contextmanager
+    def interleave(path: Path) -> Iterator[None]:
+        # The first CLI acquires and releases the lock before the stale precheck
+        # in the second CLI would otherwise proceed to initialization.
+        with monkeypatch.context() as override:
+            override.setattr(locking, "pilot_lock", lock)
+            result = __main__.main(first)
+            assert result == 0, capsys.readouterr().err
+            capsys.readouterr()
+        with lock(path):
+            yield
+
+    monkeypatch.setattr(locking, "pilot_lock", interleave)
+    assert __main__.main(second) == 2
+    assert whole_market.configured(state) == whole_first
+    assert (state / "window.json").exists() != whole_first
+
+
+@pytest.mark.parametrize("elapsed_seconds", [1, 3])
+def test_live_close_crossing_keeps_only_prints_received_by_deadline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    elapsed_seconds: int,
+) -> None:
+    now = PRIOR.replace(hour=22)
+    trades: dict[str, list[dict[str, Any]]] = {}
+    mock_live_sources(
+        monkeypatch, lambda: now, trades=trades, charts={"SP500TR": (PRIOR, 100)}
+    )
+    state = tmp_path / "live"
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=1)
+    call(state, capsys, "open-live")
+    now += timedelta(minutes=1)
+    call(state, capsys, "collect-live")
+    seal_live_buys(state, capsys, now, "AAPL")
+
+    deadline = CLOSE + timedelta(days=1)
+    trades["AAPL"] = [
+        {
+            "t": (deadline - timedelta(seconds=30)).isoformat(),
+            "p": 100,
+            "i": 1,
+            "s": 100,
+            "x": "V",
+            "c": ["@"],
+        }
+    ]
+    now = deadline + timedelta(seconds=elapsed_seconds)
+    with monkeypatch.context() as crossing:
+        ticks = iter((deadline, now))
+        crossing.setattr(whole_market, "_clock", lambda: next(ticks))
+        collected = call(state, capsys, "collect-live")
+    timely = elapsed_seconds == 1  # The trade response precedes market receipt by 2s.
+    assert collected["new_evidence"] == int(timely)
+    outcome = call(state, capsys, "settle")
+    assert outcome["execution"]["status"] == ("filled" if timely else "rejected")
+    assert outcome["report"]["cash"] == ("9899" if timely else "10000")

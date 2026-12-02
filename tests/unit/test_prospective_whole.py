@@ -731,3 +731,137 @@ def test_whole_settles_after_close_with_regular_session_print_only(
         "filled",
         "pending",
     ]
+
+
+def alpaca_evidence(
+    symbol: str, stamp: str, available: datetime, *, price: str = "100"
+) -> EvidenceItem:
+    return evidence(
+        symbol, "trade", datetime.fromisoformat(stamp), price=price, available=available
+    ).model_copy(update={"evidence_id": f"alpaca-trades-v2-iex:{symbol}:{stamp}:V:1"})
+
+
+@pytest.mark.parametrize("same_nanosecond", [False, True])
+def test_whole_sale_funds_buy_only_at_true_source_time_tie(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], same_nanosecond: bool
+) -> None:
+    state = open_book(tmp_path, capsys)
+    held = ("AAPL", "AMZN", "CAT", "MSFT")
+    at = START + timedelta(minutes=1)
+    stage = approve(state, capsys, at, [(symbol, "buy", 24) for symbol in held])
+    call(state, capsys, "resume-stage", stage, *clock(at))
+    traded = at + timedelta(minutes=1)
+    ingest(
+        state,
+        capsys,
+        items=tuple(evidence(symbol, "trade", traded, price="100") for symbol in held),
+    )
+    assert call(state, capsys, "settle", *clock(traded))["report"]["cash"] == "396"
+
+    at += timedelta(minutes=3)
+    stage = approve(
+        state,
+        capsys,
+        at,
+        [("AAPL", "sell", 10), ("XOM", "buy", 4)]
+        + [(symbol, "hold", 0) for symbol in held[1:]],
+    )
+    call(state, capsys, "resume-stage", stage, *clock(at))
+    receipt = at + timedelta(minutes=2)
+    buy_stamp = "2026-12-01T14:35:00.123456001Z"
+    sale_stamp = buy_stamp if same_nanosecond else "2026-12-01T14:35:00.123456999Z"
+    buy = alpaca_evidence("XOM", buy_stamp, receipt, price="99")
+    sale = alpaca_evidence("AAPL", sale_stamp, receipt)
+    ingest(state, capsys, items=(sale, buy))
+
+    settled = call(state, capsys, "settle", *clock(receipt))
+    assert settled["report"]["cash"] == ("998" if same_nanosecond else "1395")
+    statuses = [row["status"] for row in settled["execution"]["results"]]
+    assert statuses == (
+        ["filled", "filled"] if same_nanosecond else ["rejected", "filled"]
+    )
+    replayed = call(state, capsys, "settle", *clock(receipt))
+    assert replayed["execution"]["status"] == "idle"
+    assert replayed["report"] == settled["report"]
+    context = call(state, capsys, "status", *clock(receipt))["context"]
+    retained = {row.get("settlement_price_evidence_id") for row in context["decisions"]}
+    assert {buy.evidence_id, sale.evidence_id} <= retained
+
+
+@pytest.mark.parametrize("next_session", [False, True])
+def test_whole_late_settlement_respects_trade_and_receipt_deadlines(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], next_session: bool
+) -> None:
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import FILL
+    from drift.prospective.whole import BOOK
+
+    state = open_book(tmp_path, capsys)
+    decided = START + timedelta(minutes=1)
+    stage = approve(
+        state,
+        capsys,
+        decided,
+        [
+            (symbol, "buy", 1)
+            for symbol in ("AAPL", "AMZN", "CAT", "MSFT", "JNJ", "XOM", "JPM")
+        ],
+    )
+    call(state, capsys, "resume-stage", stage, *clock(decided))
+    early = decided + timedelta(minutes=1)
+    ingest(state, capsys, items=(evidence("AAPL", "trade", early, price="100"),))
+    assert call(state, capsys, "settle", *clock(early))["report"]["cash"] == "9899"
+
+    deadline = packet().sessions[1].closed_at
+    timely = evidence("AMZN", "trade", deadline, price="102")
+    canceled = alpaca_evidence("CAT", "2026-12-02T20:59:59.000000001Z", deadline)
+    jpm = evidence("JPM", "trade", deadline, price="100")
+    ingest(state, capsys, items=(timely, canceled, jpm))
+
+    late = deadline + timedelta(seconds=1)
+    notice = evidence("CAT", "research", late).model_copy(
+        update={
+            "evidence_id": f"alpaca:trade-invalid:{canceled.evidence_id}:canceled",
+            "source_label": "alpaca-trade-invalidation",
+            "kind": "news",
+        }
+    )
+    split = evidence("JPM", "research", late).model_copy(
+        update={
+            "evidence_id": f"alpaca:split:JPM:{deadline.date()}",
+            "source_label": "alpaca-corporate-action",
+            "kind": "news",
+        }
+    )
+    ingest(
+        state,
+        capsys,
+        items=(
+            notice,
+            split,
+            evidence("MSFT", "trade", deadline, price="100", available=late),
+        ),
+    )
+    # XOM's observation time exceeds this leg's deadline, even in a later session.
+    after = (packet().sessions[2].opened_at if next_session else late) + timedelta(
+        seconds=1
+    )
+    ingest(state, capsys, items=(evidence("XOM", "trade", after, price="100"),))
+    outcome = call(state, capsys, "settle", *clock(after))
+    assert outcome["report"]["cash"] == "9796"
+    assert [row["status"] for row in outcome["execution"]["results"]] == [
+        "filled",
+        *(["rejected"] * 5),
+    ]
+    context = call(state, capsys, "status", *clock(after))["context"]
+    legs = {row["symbol"]: row for row in context["decisions"]}
+    assert legs["AMZN"]["settlement_price_evidence_id"] == timely.evidence_id
+    for symbol in ("CAT", "JNJ", "JPM", "MSFT", "XOM"):
+        assert legs[symbol]["settlement_reasons"][0].startswith("execution_expired")
+    ledger = SQLiteLedger.open_existing(state / BOOK)
+    fills = [event for event in ledger.verified_events() if event.event_type == FILL]
+    assert [event.timestamp for event in fills] == [early, *([after] * 6)]
+    assert call(state, capsys, "settle", *clock(after))["execution"]["status"] == "idle"
+    assert [
+        event for event in ledger.verified_events() if event.event_type == FILL
+    ] == fills

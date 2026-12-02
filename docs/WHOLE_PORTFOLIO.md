@@ -59,15 +59,16 @@ unsealed plan that cannot resume.
 
 - Both the observation and availability times for each trade must be strictly
   after the plan seal. A trade observation must fall inside a declared session.
-  Use an eligible print per leg. Settle observed trades in timestamp order,
-  with sells before buys at a tie and the symbol as a stable tie-break. A late
-  print that precedes the last processed print in that order is ineligible.
+  Settle eligible trades in source timestamp order at nanosecond precision,
+  with sells before buys at an exact tie and the symbol as a stable tie-break.
+  A late print that precedes the last processed print in that order is ineligible.
 - Each fill checks the actual cash, holdings and cost basis left by the
   preceding fills. A risk refusal at the first eligible price closes the leg.
   A later sale can fund a later buy, and cannot fund an earlier buy. A leg
-  with missing input stays pending through the next declared session close
-  and expires at that cutoff or the first settlement after it. A new review
-  waits for the prior plan's legs to settle or expire.
+  can settle after the next declared session close if the trade was observed
+  and received by that close and passes the checks at settlement. A leg without
+  an eligible print expires at the cutoff or the first settlement after it.
+  A new review waits for the prior plan's legs to settle or expire.
 - Reports keep fees, cash, exposure, valuation and retained outcomes. They
   compare from the $10,000 opening to the reporting session. The preferred
   series is supplied S&P 500 total return with a level available at opening
@@ -103,7 +104,7 @@ whole resume-stage "$stage_hash"
 whole collect-live                          # after the seal, requests eligible prints
 whole settle
 whole collect-live                          # after publication of the session close
-whole settle                                # process eligible late receipts first
+whole settle                                # process retained trades received by cutoff
 whole mark                                  # when holding any positions
 whole status
 ```
@@ -111,10 +112,10 @@ whole status
 The initial receipt pins the Alpaca feed. Later collections retain inputs,
 coverage, and gaps in an atomic ledger delta. A missing pinned feed or
 corporate-action coverage can delay action. The close and benchmark retain their
-exchange session and receipt time separately. Reports disclose missing prices
-and benchmarks. As corrections appear in bounded trade queries, the book
-retains their source IDs and flags affected valuations. The collector's
-coverage and first-seen prices are limited to the responses it received.
+exchange session and receipt time separately. A SPY opening baseline uses
+later SPY closes. Reports disclose missing prices and benchmarks. The book
+retains correction IDs from bounded trade queries and flags affected valuations.
+The collector's coverage and first-seen prices are limited to its responses.
 
 Use the screening context to identify material events, evidence gaps and
 counter-theses. A supervised native session can check issuer releases,
