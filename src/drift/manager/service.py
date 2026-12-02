@@ -39,6 +39,7 @@ from drift.manager.book import (
     PROSPECTIVE_SUPERVISION_ENABLED,
     REFLECTION,
     WHOLE_MARKET,
+    WHOLE_TRADE_REFRESH_STARTED,
     advance_dates,
     append_manager_event,
     apply_fill_json,
@@ -2419,15 +2420,22 @@ def _pilot_invalidations_agree(ledger: SQLiteLedger, as_of: datetime) -> bool:
     return all(notice == notices[0] for notice in notices)
 
 
-def _latest_whole_market(
+def _latest_whole_market_event(
     events: tuple[AuditEvent, ...],
     as_of: datetime,
+    *,
+    include_refresh_start: bool = False,
 ) -> AuditEvent | None:
+    kinds = (
+        (WHOLE_MARKET, WHOLE_TRADE_REFRESH_STARTED)
+        if include_refresh_start
+        else (WHOLE_MARKET,)
+    )
     return next(
         (
             event
             for event in reversed(events)
-            if event.event_type == WHOLE_MARKET and event.timestamp <= as_of
+            if event.event_type in kinds and event.timestamp <= as_of
         ),
         None,
     )
@@ -2439,8 +2447,8 @@ def _whole_correction_checked(
     deadline: datetime,
     evidence_id: str,
 ) -> bool:
-    latest = _latest_whole_market(events, as_of)
-    if latest is None:
+    latest = _latest_whole_market_event(events, as_of, include_refresh_start=True)
+    if latest is None or latest.event_type == WHOLE_TRADE_REFRESH_STARTED:
         return False
     receipts = thaw(latest.payload).get("trade_correction_receipts")
     raw = receipts.get(evidence_id) if isinstance(receipts, dict) else None
@@ -2463,7 +2471,7 @@ def _whole_coverage_available(
     day = _whole_report_session(packet, as_of)
     if day is None:
         return False
-    latest = _latest_whole_market(events, as_of)
+    latest = _latest_whole_market_event(events, as_of)
     if latest is None:
         return False
     body = thaw(latest.payload)

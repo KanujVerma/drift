@@ -65,6 +65,7 @@ PROSPECTIVE_EXPIRED = "manager.prospective_expired"
 WHOLE_ABORT = "manager.whole_abort_v1"
 WHOLE_MARKET = "manager.whole_market_v1"
 WHOLE_RESEARCH = "manager.whole_research_v1"
+WHOLE_TRADE_REFRESH_STARTED = "manager.whole_trade_refresh_started_v1"
 PROSPECTIVE_CA_STATUS = "manager.prospective_corporate_action_status"
 PROSPECTIVE_REQUEST_ATTEMPT = "manager.prospective_request_attempt"
 PROSPECTIVE_REQUEST_COMPLETION = "manager.prospective_request_completion"
@@ -501,7 +502,12 @@ def replay(
             message = "ledger event belongs to a different book"
             raise LedgerIntegrityError(message)
         payload = thaw(event.payload)
-        if event.event_type in {WHOLE_MARKET, WHOLE_RESEARCH, WHOLE_ABORT}:
+        if event.event_type in {
+            WHOLE_ABORT,
+            WHOLE_MARKET,
+            WHOLE_RESEARCH,
+            WHOLE_TRADE_REFRESH_STARTED,
+        }:
             if WHOLE_PORTFOLIO_V1 not in mandate.acknowledgements or (
                 event.event_type != WHOLE_ABORT and WHOLE_LIVE not in packet.limitations
             ):

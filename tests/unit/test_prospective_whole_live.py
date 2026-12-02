@@ -317,6 +317,19 @@ def mock_live_sources(
         "collect_live",
         lambda **kwargs: collect.collect_live(clock() - timedelta(seconds=5), **kwargs),
     )
+    collect_into = whole_market.collect_into
+
+    def collect_timed(*args: Any) -> dict[str, object]:
+        if whole_market._clock is not clock:
+            return collect_into(*args)
+        # The provider receipts fall between command start and completion.
+        finished = clock()
+        ticks = iter((finished - timedelta(seconds=5), finished))
+        with monkeypatch.context() as collecting:
+            collecting.setattr(whole_market, "_clock", lambda: next(ticks))
+            return collect_into(*args)
+
+    monkeypatch.setattr(whole_market, "collect_into", collect_timed)
 
     def bars(
         symbols: tuple[str, ...],
@@ -760,3 +773,88 @@ def test_live_post_cutoff_requires_complete_check_of_retained_print(
             outcome["execution"]["results"][0]["fill"]["price_evidence_id"] == identity
         )
     assert outcome["report"]["cash"] == ("10000" if lookup == "canceled" else "9899")
+
+
+@pytest.mark.parametrize("canceled", [False, True])
+def test_live_interrupted_correction_refresh_requires_a_complete_retry(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    canceled: bool,
+) -> None:
+    now = PRIOR.replace(hour=22)
+    trades: dict[str, list[dict[str, Any]]] = {}
+    mock_live_sources(
+        monkeypatch, lambda: now, trades=trades, charts={"SP500TR": (PRIOR, 100)}
+    )
+    state = tmp_path / "live"
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=1)
+    call(state, capsys, "open-live")
+    now += timedelta(minutes=1)
+    call(state, capsys, "collect-live")
+    seal_live_buys(state, capsys, now, "AAPL")
+
+    deadline = CLOSE + timedelta(days=1)
+    stamp = (deadline - timedelta(seconds=30)).isoformat()
+    quote = {"t": stamp, "p": 100, "i": 1, "s": 100, "x": "V", "c": ["@"]}
+    identity = canonical_trade_id("iex", "AAPL", stamp, "V", 1)
+    trades["AAPL"] = [quote]
+    now = deadline - timedelta(seconds=10)
+    trade_received_at = now - timedelta(seconds=2)
+    assert call(state, capsys, "collect-live")["new_evidence"] == 1
+    now = deadline + timedelta(seconds=30)
+    clean = call(state, capsys, "collect-live")
+    assert identity in clean["market"]["trade_correction_receipts"]
+
+    now += timedelta(seconds=10)
+    if canceled:
+        trades["AAPL"].append(dict(quote, u="canceled"))
+
+    def interrupt_after_trades(*_args: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(collect, "_read_json", interrupt_after_trades)
+        with pytest.raises(KeyboardInterrupt):
+            call(state, capsys, "collect-live")
+
+    def assert_pending() -> None:
+        outcome = call(state, capsys, "settle")
+        assert outcome["execution"]["status"] == "pending"
+        assert outcome["execution"]["results"][0]["reasons"] == [
+            "post-cutoff trade correction check is unavailable"
+        ]
+        assert outcome["report"]["cash"] == "10000"
+
+    assert_pending()
+    now += timedelta(seconds=10)
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(sources, "_alpaca_json_timed", lambda *_: (None, 503, None))
+        retry = call(state, capsys, "collect-live")
+    assert any("HTTP 503" in gap for gap in retry["market"]["gaps"])
+    assert_pending()
+
+    now += timedelta(seconds=10)
+    retry = call(state, capsys, "collect-live")
+    outcome = call(state, capsys, "settle")
+    if canceled:
+        assert retry["new_evidence"] == 1
+        assert outcome["execution"]["status"] == "rejected"
+        assert outcome["report"]["cash"] == "10000"
+    else:
+        receipt = retry["market"]["trade_correction_receipts"][identity]
+        assert datetime.fromisoformat(receipt) == now - timedelta(seconds=2)
+        assert outcome["execution"]["status"] == "filled"
+        fill = outcome["execution"]["results"][0]["fill"]
+        assert fill["price_evidence_id"] == identity
+        assert outcome["report"]["cash"] == "9899"
+
+    ledger = SQLiteLedger.open_existing(state / BOOK)
+    trade = next(
+        item
+        for item in packet_through(ledger.verified_events()).evidence
+        if item.evidence_id == identity
+    )
+    assert trade.available_at == trade_received_at

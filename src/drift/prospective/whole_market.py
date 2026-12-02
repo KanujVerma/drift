@@ -21,6 +21,7 @@ from drift.manager.book import (
     FILL,
     WHOLE_MARKET,
     WHOLE_RESEARCH,
+    WHOLE_TRADE_REFRESH_STARTED,
     Json,
     append_manager_event,
     extend_packet,
@@ -404,10 +405,12 @@ def collect_into(
     opening: ResearchPacket,
     mandate: SimulationMandate,
 ) -> dict[str, object]:
-    from drift.prospective.whole import sealed_actions
+    from drift.prospective.whole import _append, sealed_actions
 
     verify_current_window(state / CALENDAR)
     now = _clock()
+    if now < events[-1].timestamp:
+        raise ValueError("operation time precedes the latest ledger event")
     actions = sealed_actions(events, now)
     pending, used = _pending_executions(events, now)
     existing = packet_through(events)
@@ -460,6 +463,12 @@ def collect_into(
         and point.available_at <= opening_at
         and (point.session_date is None or point.session_date < opening_at.date())
     }
+    if any(
+        request.retained is not None and now >= request.deadline for request in requests
+    ):
+        # A killed refresh must leave no usable clearance from the earlier lookup.
+        started = _append(ledger, events, WHOLE_TRADE_REFRESH_STARTED, now, {})
+        events = (*events, started)
     collection = collect_live(
         preferred_feed=feed,
         trade_requests=tuple(requests),
