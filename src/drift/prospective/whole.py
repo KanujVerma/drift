@@ -268,7 +268,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
     if applying:
         raise ValueError("resume or abort the interrupted plan before other writes")
     if operation == "collect-live":
-        return whole_market.collect_into(args.state, ledger, events, packet)
+        return whole_market.collect_into(args.state, ledger, events, packet, mandate)
     if operation == "ingest-research":
         return whole_market.ingest_research(ledger, events, args.research, now)
     if operation == "ingest":

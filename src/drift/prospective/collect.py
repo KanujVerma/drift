@@ -97,6 +97,7 @@ class WholeTradeRequest:
     deadline: datetime
     action: Literal["buy", "sell"] | None = None  # None scans for corrections only.
     watermark: TradeOrder | None = None
+    retained: EvidenceItem | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +181,7 @@ class Collection:
     trade_invalidations: tuple[TradeInvalidation, ...] = ()
     dispute_facts: tuple[Fact, ...] = ()
     benchmark_session_date: date | None = None
+    trade_correction_receipts: tuple[tuple[str, datetime], ...] = ()
 
 
 def load_suggestions(path: Path) -> tuple[UserSuggestion, ...]:
@@ -460,6 +462,7 @@ def collect_trades(
     *,
     excluded: frozenset[str] = frozenset(),
     invalidations: list[TradeInvalidation] | None = None,
+    correction_receipts: dict[str, datetime] | None = None,
 ) -> tuple[tuple[Trade, ...], tuple[str, ...]]:
     """Search regular sessions in order and retain distinct eligible prints."""
     found: dict[str, Trade] = {}
@@ -468,6 +471,12 @@ def collect_trades(
         symbol, boundary = _trade_request_start(request)
         whole = request if isinstance(request, WholeTradeRequest) else None
         cutoff = end if whole is None else min(end, whole.deadline)
+        if whole is not None and whole.action is None and whole.retained is not None:
+            # Trade IDs keep nanoseconds. Bracket the original print within
+            # the API window and match its full identity inside the scan.
+            observed = whole.retained.observed_at
+            boundary = observed - timedelta(microseconds=1)
+            cutoff = min(cutoff, observed + timedelta(microseconds=1))
         boundary_day = boundary.astimezone(NY).date()
         extra = (boundary_day,) if is_session_day(boundary_day) else ()
         for day in sorted(set(calendar_dates()) | set(extra)):
@@ -482,6 +491,7 @@ def collect_trades(
                 excluded=excluded | frozenset(found),
                 invalidations=invalidations,
                 whole=whole,
+                correction_receipts=correction_receipts,
             )
             if rows:
                 found.update({row.source_id: row for row in rows})
@@ -503,12 +513,18 @@ def _collect_trade_window(
     excluded: frozenset[str],
     invalidations: list[TradeInvalidation] | None,
     whole: WholeTradeRequest | None,
+    correction_receipts: dict[str, datetime] | None,
 ) -> tuple[tuple[Trade, ...], tuple[str, ...]]:
     """Read actual trades after each sealed boundary; never infer a print from a bar."""
     from drift.historical.sources import _alpaca_json_timed
 
     excluded_keys = {normalize_trade_id(item) for item in excluded}
     end_stamp = datetime_timestamp(end)
+    retained = whole.retained if whole is not None else None
+    retained_id = normalize_trade_id(retained.evidence_id) if retained else None
+    correction_only = (
+        retained is not None and whole is not None and whole.action is None
+    )
 
     found: dict[str, Trade] = {}
     gaps: list[str] = []
@@ -522,6 +538,7 @@ def _collect_trade_window(
         previous_stamp: str | None = None
         candidates: list[Trade] = []
         invalidated: set[str] = set()
+        confirmed = False
         last_received: datetime | None = None
         for _ in range(5):
             query = {
@@ -616,6 +633,8 @@ def _collect_trade_window(
                     malformed = True
                     break
                 previous_stamp = stamp
+                if correction_only and source_id != retained_id:
+                    continue
                 if update in ("canceled", "incorrect"):
                     invalidated.add(source_id)
                     page_invalidations.append(
@@ -623,6 +642,23 @@ def _collect_trade_window(
                     )
                     continue
                 # Corrections above are retained even before the forward watermark.
+                regular_way = conditions in ([], ["@"]) or (
+                    conditions == [" "] and row.get("z") in ("A", "B")
+                )
+                if (
+                    retained is not None
+                    and source_id == retained_id
+                    and stamp > start_stamp
+                ):
+                    if (
+                        update is None
+                        and regular_session
+                        and regular_way
+                        and cents(str(price)) == retained.price
+                    ):
+                        confirmed = True
+                    else:
+                        invalidated.add(source_id)
                 if (
                     (
                         observed > boundary
@@ -636,10 +672,7 @@ def _collect_trade_window(
                         )
                     )
                     and update is None
-                    and (
-                        conditions in ([], ["@"])
-                        or (conditions == [" "] and row.get("z") in ("A", "B"))
-                    )
+                    and regular_way
                     and regular_session
                     and source_id not in excluded_keys
                 ):
@@ -665,6 +698,15 @@ def _collect_trade_window(
                 invalidations.extend(page_invalidations)
             if not next_token:
                 assert last_received is not None
+                if (
+                    whole is not None
+                    and retained is not None
+                    and correction_receipts is not None
+                    and confirmed
+                    and retained_id not in invalidated
+                    and whole.deadline <= last_received
+                ):
+                    correction_receipts[retained.evidence_id] = last_received
                 eligible = (
                     row for row in candidates if row.source_id not in invalidated
                 )
@@ -743,6 +785,7 @@ def collect_live(
         sources.append(f"alpaca-bars-v2-{feed}-raw")
     trades: tuple[Trade, ...] = ()
     invalidations: list[TradeInvalidation] = []
+    correction_receipts: dict[str, datetime] = {}
     if feed in ("sip", "iex") and (trade_requests or benchmark_after is not None):
         selected_feed: Literal["sip", "iex"] = "sip" if feed == "sip" else "iex"
         trades, trade_gaps = collect_trades(
@@ -751,6 +794,7 @@ def collect_live(
             request_at,
             excluded=excluded_trades,
             invalidations=invalidations,
+            correction_receipts=correction_receipts,
         )
         gaps.extend(trade_gaps)
         if benchmark_after is not None:
@@ -765,8 +809,9 @@ def collect_live(
                 replace(item, source_id=f"alpaca:benchmark:{item.source_id}")
                 for item in baseline
             )
-        if trades or invalidations:
+        if trades or invalidations or correction_receipts:
             sources.append(f"alpaca-trades-v2-{feed}")
+        if trades or invalidations:
             coverage_receipts = []
             new_splits, _, action_gap, details = _pilot_corporate_actions(
                 symbols, start, end, receipts=coverage_receipts
@@ -928,6 +973,7 @@ def collect_live(
         else None,
         trades=trades,
         trade_invalidations=tuple(invalidations),
+        trade_correction_receipts=tuple(correction_receipts.items()),
     )
 
 

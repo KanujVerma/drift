@@ -19,6 +19,7 @@ from drift.manager.service import PortfolioManager
 from drift.prospective import __main__, collect, whole_market, window
 from drift.prospective.collect import Bar, Collection, Trade, TradeInvalidation
 from drift.prospective.config import TRADING_SYMBOLS
+from drift.prospective.trade_identity import canonical_trade_id
 from drift.prospective.whole import BOOK, PortfolioPlan
 
 PRIOR = START - timedelta(days=1)
@@ -626,5 +627,136 @@ def test_live_close_crossing_keeps_only_prints_received_by_deadline(
     timely = elapsed_seconds == 1  # The trade response precedes market receipt by 2s.
     assert collected["new_evidence"] == int(timely)
     outcome = call(state, capsys, "settle")
+    if timely:
+        assert outcome["execution"]["status"] == "pending"
+        assert outcome["report"]["cash"] == "10000"
+        now += timedelta(seconds=10)
+        assert call(state, capsys, "collect-live")["new_evidence"] == 0
+        outcome = call(state, capsys, "settle")
     assert outcome["execution"]["status"] == ("filled" if timely else "rejected")
     assert outcome["report"]["cash"] == ("9899" if timely else "10000")
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "canceled",
+        "clean",
+        "crossed",
+        "omitted",
+        "http_error",
+        "failed_after_clean",
+        "incomplete",
+        "missing",
+        "changed",
+        "stale_receipt",
+    ],
+)
+def test_live_post_cutoff_requires_complete_check_of_retained_print(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    lookup: str,
+) -> None:
+    now = PRIOR.replace(hour=22)
+    trades: dict[str, list[dict[str, Any]]] = {}
+    mock_live_sources(
+        monkeypatch, lambda: now, trades=trades, charts={"SP500TR": (PRIOR, 100)}
+    )
+    state = tmp_path / "live"
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=1)
+    call(state, capsys, "open-live")
+    now += timedelta(minutes=1)
+    call(state, capsys, "collect-live")
+    seal_live_buys(state, capsys, now, "AAPL")
+
+    deadline = CLOSE + timedelta(days=1)
+    stamp = (deadline - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    quote = {"t": stamp, "p": 100, "i": 1, "s": 100, "x": "V", "c": ["@"]}
+    identity = canonical_trade_id("iex", "AAPL", stamp, "V", 1)
+    trades["AAPL"] = [quote]
+    now = deadline - timedelta(seconds=10)
+    assert call(state, capsys, "collect-live")["new_evidence"] == 1
+
+    now = deadline + timedelta(seconds=30)
+    if lookup == "failed_after_clean":
+        clean = call(state, capsys, "collect-live")
+        assert identity in clean["market"]["trade_correction_receipts"]
+        now += timedelta(seconds=10)
+    if lookup == "canceled":
+        trades["AAPL"].append(dict(quote, u="canceled"))
+    elif lookup == "missing":
+        trades["AAPL"] = [dict(quote, i=2)]
+    elif lookup == "changed":
+        trades["AAPL"].append(dict(quote, p=105))
+    elif lookup == "clean":
+        trades["AAPL"].extend(
+            [
+                dict(quote, i=2, u="canceled"),
+                dict(quote, t=(deadline - timedelta(seconds=2)).isoformat(), i=3),
+            ]
+        )
+    fetch = sources._alpaca_json_timed
+    queries: list[dict[str, str]] = []
+
+    def response(path: str, query: dict[str, str]) -> tuple[object, int, datetime]:
+        queries.append(query)
+        if lookup in ("http_error", "failed_after_clean"):
+            return None, 503, now
+        if lookup == "incomplete":
+            page = int(query.get("page_token", "0"))
+            return (
+                {
+                    "trades": {"AAPL": [quote] if page == 0 else []},
+                    "next_page_token": str(page + 1),
+                },
+                200,
+                now,
+            )
+        payload, status, receipt = fetch(path, query)
+        assert status is not None and receipt is not None
+        if lookup == "stale_receipt":
+            receipt = deadline - timedelta(seconds=1)
+        return payload, status, receipt
+
+    if lookup != "omitted":
+        with monkeypatch.context() as provider:
+            provider.setattr(sources, "_alpaca_json_timed", response)
+            if lookup == "crossed":
+                ticks = iter((deadline - timedelta(seconds=1), now))
+                provider.setattr(whole_market, "_clock", lambda: next(ticks))
+            collection = call(state, capsys, "collect-live")
+        assert collection["new_evidence"] == int(lookup == "canceled")
+        if lookup == "crossed":
+            assert datetime.fromisoformat(queries[-1]["end"]) == deadline
+        else:
+            assert len(queries) == (5 if lookup == "incomplete" else 1)
+            assert all(
+                datetime.fromisoformat(query["end"]) < deadline for query in queries
+            )
+
+    outcome = call(state, capsys, "settle")
+    if lookup == "canceled":
+        assert outcome["execution"]["status"] == "rejected"
+        ledger = SQLiteLedger.open_existing(state / BOOK)
+        (notice,) = [
+            item
+            for item in packet_through(ledger.verified_events()).evidence
+            if item.evidence_id == f"alpaca:trade-invalid:{identity}:canceled"
+        ]
+        assert notice.available_at == now - timedelta(seconds=2)
+    elif lookup not in ("clean", "crossed"):
+        assert outcome["execution"]["status"] == "pending"
+        assert outcome["report"]["cash"] == "10000"
+        now += timedelta(seconds=10)
+        trades["AAPL"] = [quote]
+        call(state, capsys, "collect-live")
+        outcome = call(state, capsys, "settle")
+    if lookup != "canceled":
+        assert outcome["execution"]["status"] == "filled"
+        assert (
+            outcome["execution"]["results"][0]["fill"]["price_evidence_id"] == identity
+        )
+    assert outcome["report"]["cash"] == ("10000" if lookup == "canceled" else "9899")

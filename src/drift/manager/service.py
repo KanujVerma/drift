@@ -908,6 +908,24 @@ class PortfolioManager:
                 head = _head(self._ledger.verified_events())
                 used.add(chosen.evidence_id)
                 continue
+            if (
+                live
+                and as_of >= (deadline := deadlines[item.proposal_id])
+                and not _whole_correction_checked(
+                    events, as_of, deadline, chosen.evidence_id
+                )
+            ):
+                results.append(
+                    {
+                        "proposal_id": item.proposal_id,
+                        "reasons": [
+                            "post-cutoff trade correction check is unavailable"
+                        ],
+                        "status": "pending",
+                    }
+                )
+                # A later fill would advance the watermark beyond this print.
+                break
             if chosen.price is None:
                 message = "trade observation is missing a price"
                 raise ManagerError(message)
@@ -2401,6 +2419,40 @@ def _pilot_invalidations_agree(ledger: SQLiteLedger, as_of: datetime) -> bool:
     return all(notice == notices[0] for notice in notices)
 
 
+def _latest_whole_market(
+    events: tuple[AuditEvent, ...],
+    as_of: datetime,
+) -> AuditEvent | None:
+    return next(
+        (
+            event
+            for event in reversed(events)
+            if event.event_type == WHOLE_MARKET and event.timestamp <= as_of
+        ),
+        None,
+    )
+
+
+def _whole_correction_checked(
+    events: tuple[AuditEvent, ...],
+    as_of: datetime,
+    deadline: datetime,
+    evidence_id: str,
+) -> bool:
+    latest = _latest_whole_market(events, as_of)
+    if latest is None:
+        return False
+    receipts = thaw(latest.payload).get("trade_correction_receipts")
+    raw = receipts.get(evidence_id) if isinstance(receipts, dict) else None
+    if not isinstance(raw, str):
+        return False
+    try:
+        received = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    return received.tzinfo is not None and deadline <= received <= latest.timestamp
+
+
 def _whole_coverage_available(
     packet: ResearchPacket,
     events: tuple[AuditEvent, ...],
@@ -2411,14 +2463,7 @@ def _whole_coverage_available(
     day = _whole_report_session(packet, as_of)
     if day is None:
         return False
-    latest = next(
-        (
-            event
-            for event in reversed(events)
-            if event.event_type == WHOLE_MARKET and event.timestamp <= as_of
-        ),
-        None,
-    )
+    latest = _latest_whole_market(events, as_of)
     if latest is None:
         return False
     body = thaw(latest.payload)

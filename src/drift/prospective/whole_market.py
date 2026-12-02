@@ -41,6 +41,7 @@ from drift.manager.models import (
 )
 from drift.manager.service import (
     PortfolioManager,
+    _next_trade_observation,
     _pending_executions,
     _whole_fill_deadline,
     _whole_trade_watermark,
@@ -401,6 +402,7 @@ def collect_into(
     ledger: SQLiteLedger,
     events: tuple[AuditEvent, ...],
     opening: ResearchPacket,
+    mandate: SimulationMandate,
 ) -> dict[str, object]:
     from drift.prospective.whole import sealed_actions
 
@@ -412,11 +414,31 @@ def collect_into(
     watermark = _whole_trade_watermark(events, existing)
     requests: list[WholeTradeRequest] = []
     for item in pending:
+        if item.proposal_id not in actions:
+            continue
+        seal, _ = actions[item.proposal_id]
         deadline = _whole_fill_deadline(opening, item.as_of)
-        if item.proposal_id in actions and now <= deadline:
-            seal, _ = actions[item.proposal_id]
+        chosen = _next_trade_observation(
+            existing,
+            mandate,
+            symbol=item.symbol,
+            decision_at=seal,
+            as_of=now,
+            used=used,
+            whole_action=item.action,
+            watermark=watermark,
+            deadline=deadline,
+        )
+        retained = chosen[0] if chosen is not None and chosen[1] is None else None
+        if now <= deadline:
             requests.append(
-                WholeTradeRequest(item.symbol, seal, deadline, item.action, watermark)
+                WholeTradeRequest(
+                    item.symbol, seal, deadline, item.action, watermark, retained
+                )
+            )
+        elif retained is not None:
+            requests.append(
+                WholeTradeRequest(item.symbol, seal, deadline, retained=retained)
             )
 
     # Recheck recently executed windows for invalidations even after no leg is pending.
@@ -487,6 +509,13 @@ def collect_into(
     # derives its delta from the verified ledger, even after a lost CLI response.
     market = model_json(receipt)
     assert isinstance(market, dict)
+    corrections: dict[str, Json] = {
+        identifier: received.isoformat()
+        for identifier, received in collection.trade_correction_receipts
+        if events[-1].timestamp < received <= collection.collected_at
+    }
+    if corrections:
+        market["trade_correction_receipts"] = corrections
     event = _append_inputs(
         ledger,
         events,
