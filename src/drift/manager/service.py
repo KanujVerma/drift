@@ -38,6 +38,8 @@ from drift.manager.book import (
     PROSPECTIVE_REVIEW,
     PROSPECTIVE_SUPERVISION_ENABLED,
     REFLECTION,
+    WHOLE_MARKET,
+    WHOLE_TRADE_REFRESH_STARTED,
     advance_dates,
     append_manager_event,
     apply_fill_json,
@@ -45,6 +47,7 @@ from drift.manager.book import (
     evidence_hash,
     extend_packet,
     identity_hash,
+    load_inputs,
     model_json,
     packet_through,
     replay,
@@ -66,6 +69,9 @@ from drift.manager.decide import (
 from drift.manager.models import (
     PROSPECTIVE_READINESS,
     PROSPECTIVE_SEAL_REQUIRED,
+    WHOLE_LIVE,
+    WHOLE_PORTFOLIO_LEDGER,
+    WHOLE_PORTFOLIO_V1,
     EvidenceItem,
     FeedbackNote,
     IngestBatch,
@@ -77,6 +83,13 @@ from drift.manager.models import (
     parse_money,
 )
 from drift.memory.recorder import deterministic_memory_uuid7
+from drift.prospective.trade_identity import (
+    TradeOrder,
+    datetime_timestamp,
+    normalize_trade_id,
+    trade_order_key,
+    trade_timestamp,
+)
 from drift.serialization.canonical import canonical_json
 
 REPORT_LIMITATIONS = (
@@ -98,6 +111,7 @@ type Json = None | bool | int | str | list["Json"] | dict[str, "Json"]
 # returns do not terminate in the 34-digit portfolio context, so those
 # are half-even at 12 decimal places and labeled inexact.
 RETURN_RATIO_PLACES = 12
+_WHOLE_EXPIRY = "execution_expired: no eligible fill before the deadline"
 RETURN_RATIO_PRECISION = (
     "exact ratios stay exact in the 34-digit half-even portfolio context; "
     "every other finite ratio is half-even at 12 decimal places and is not cash"
@@ -145,6 +159,37 @@ def _serialize_pilot_book[**P, R](
     @wraps(method)
     def wrapped(self: PortfolioManager, *args: P.args, **kwargs: P.kwargs) -> R:
         path = self._ledger.path.resolve()
+        if path.name == WHOLE_PORTFOLIO_LEDGER:
+            from drift.prospective.locking import pilot_lock
+
+            with pilot_lock(path.parent):
+                if method.__name__ in {
+                    "propose",
+                    "execute_pending",
+                    "mark",
+                    "ingest",
+                    "reflect",
+                    "feedback",
+                }:
+                    from drift.prospective.whole import require_uninterrupted
+                    from drift.prospective.whole_market import (
+                        is_live_open,
+                        live_write_allowed,
+                    )
+
+                    events = self._ledger.verified_events()
+                    _, mandate, *_ = load_inputs(events)
+                    if WHOLE_PORTFOLIO_V1 in mandate.acknowledgements:
+                        if method.__name__ != "propose":
+                            require_uninterrupted(events)
+                        if is_live_open(events) and (
+                            not live_write_allowed(path.parent)
+                            or method.__name__ == "ingest"
+                        ):
+                            raise ValueError(
+                                "live book writes require the whole prospective command"
+                            )
+                return method(self, *args, **kwargs)
         if path.name in {"terra.sqlite", "sol.sqlite"} and path.parent.name in {
             "observation",
             "readiness",
@@ -184,10 +229,26 @@ class PortfolioManager:
 
     @classmethod
     def open(
-        cls, path: Path, packet: ResearchPacket, mandate: SimulationMandate
+        cls,
+        path: Path,
+        packet: ResearchPacket,
+        mandate: SimulationMandate,
+        *,
+        recorded_at: datetime | None = None,
     ) -> tuple[PortfolioManager, Json]:
         """Create a book or reopen the same packet and mandate."""
         resolved = path.resolve()
+        if WHOLE_PORTFOLIO_V1 in mandate.acknowledgements:
+            from drift.prospective.locking import pilot_lock
+
+            if resolved.name != WHOLE_PORTFOLIO_LEDGER:
+                raise ValueError(
+                    "whole-portfolio ledger requires its dedicated filename"
+                )
+            with pilot_lock(resolved.parent):
+                return cls._open_locked(path, packet, mandate, recorded_at=recorded_at)
+        if recorded_at is not None:
+            raise ValueError("recorded opening time is restricted to live whole books")
         if (
             _pilot_book(mandate)
             and resolved.name in {"terra.sqlite", "sol.sqlite"}
@@ -201,15 +262,36 @@ class PortfolioManager:
 
     @classmethod
     def _open_locked(
-        cls, path: Path, packet: ResearchPacket, mandate: SimulationMandate
+        cls,
+        path: Path,
+        packet: ResearchPacket,
+        mandate: SimulationMandate,
+        *,
+        recorded_at: datetime | None = None,
     ) -> tuple[PortfolioManager, Json]:
+        if WHOLE_LIVE in packet.limitations:
+            from drift.prospective.whole_market import live_write_allowed
+
+            first = packet.sessions[0]
+            if (
+                not live_write_allowed(path.resolve().parent)
+                or recorded_at is None
+                or not (first.opened_at <= recorded_at < first.closed_at)
+            ):
+                raise ValueError(
+                    "live opening requires the whole command in the first session"
+                )
+        elif recorded_at is not None:
+            raise ValueError("recorded opening time is restricted to live whole books")
         _require_window_binding(packet, mandate)
         _require_mandate_alignment(packet, mandate)
         if path.exists():
             return cls._reopen(path, packet, mandate)
 
         def build(private: Path) -> None:
-            _append_opening(SQLiteLedger(private), packet, mandate)
+            _append_opening(
+                SQLiteLedger(private), packet, mandate, recorded_at=recorded_at
+            )
 
         if not _publish_new_ledger(path, build):
             return cls._reopen(path, packet, mandate)
@@ -241,14 +323,23 @@ class PortfolioManager:
         """Reload a book from its ledger and refuse a broken chain."""
         ledger = _open_verified(path)
         try:
-            replay(ledger.verified_events())
+            _, mandate, *_ = replay(ledger.verified_events())
         except LedgerIntegrityError as error:
             raise ManagerError(str(error)) from error
+        if (
+            WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
+            and path.resolve().name != WHOLE_PORTFOLIO_LEDGER
+        ):
+            raise ManagerError("whole-portfolio ledger requires its dedicated filename")
         return cls(ledger)
 
     @_serialize_pilot_book
     def propose(
-        self, proposal: InvestmentProposal, *, enforce_event_time: bool = False
+        self,
+        proposal: InvestmentProposal,
+        *,
+        enforce_event_time: bool = False,
+        whole_intent_hash: str | None = None,
     ) -> Json:
         """Validate one proposal and simulate it only when it is eligible."""
         events = self._ledger.verified_events()
@@ -264,6 +355,18 @@ class PortfolioManager:
         existing = _find(events, dedup)
         if existing is not None:
             return _duplicate_view(events, existing, proposal)
+        whole = WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
+        whole_outcomes = None
+        if whole:
+            from drift.prospective.whole import require_plan_leg, sealed_actions
+
+            require_plan_leg(events, proposal, whole_intent_hash)
+            whole_outcomes = {
+                identifier: sealed_at
+                for identifier, (sealed_at, _) in sealed_actions(
+                    events, proposal.as_of
+                ).items()
+            }
         supervisor_approval = None
         supervised_review = None
         if requires_supervision:
@@ -368,7 +471,7 @@ class PortfolioManager:
             cash=kernel.state.cash_balance,
             cost_basis_by_symbol=_costs(kernel, packet),
             quantity_by_symbol=_quantities(kernel, packet),
-            outcomes=_outcomes(events, proposal.as_of),
+            outcomes=_outcomes(events, proposal.as_of, authorized=whole_outcomes),
             current_session=clock,
             session_date_ok=session_ok,
             session_in_future=target is None and proposal.as_of > clock,
@@ -425,7 +528,8 @@ class PortfolioManager:
             if target is None:
                 message = "accepted proposal has no session"
                 raise ManagerError(message)
-            advances = advance_dates(packet, current, target)
+            if not whole:
+                advances = advance_dates(packet, current, target)
             for day in advances:
                 kernel.advance_session(simulation_session_key(date.fromisoformat(day)))
             if proposal.action != "hold" and not defer_execution:
@@ -532,7 +636,27 @@ class PortfolioManager:
                     "reasons": ["activate local supervision before executing the book"],
                     "status": "supervision_not_activated",
                 }
+        whole = WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
         packet = packet_through(events, until=as_of)
+        if whole:
+            from drift.prospective.whole import sealed_actions
+
+            if as_of < events[-1].timestamp:
+                raise ValueError("settlement time precedes the latest ledger event")
+            barriers = {
+                identifier: sealed_at
+                for identifier, (sealed_at, _) in sealed_actions(events, as_of).items()
+            }
+            # Caller-supplied barriers can only narrow the book's authorization.
+            execution_after = (
+                barriers
+                if execution_after is None
+                else {
+                    identifier: max(when, execution_after[identifier])
+                    for identifier, when in barriers.items()
+                    if identifier in execution_after
+                }
+            )
         if mandate.fill_price_source != "post_decision_execution":
             return {
                 "results": [],
@@ -579,7 +703,8 @@ class PortfolioManager:
                     if identifier in execution_after
                 }
             )
-        if _pilot_book(mandate):
+        live = whole and WHOLE_LIVE in packet.limitations
+        if whole or _pilot_book(mandate):
             affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
             if affected:
                 return {
@@ -606,7 +731,20 @@ class PortfolioManager:
                 ],
                 "status": "rejected",
             }
-        target = session_for(packet, as_of)
+        pending, used = _pending_executions(events, as_of)
+        results: list[Json] = []
+        head = _head(events)
+        if whole:
+            assert execution_after is not None
+            pending = [item for item in pending if item.proposal_id in execution_after]
+        coverage_available = not live or _whole_coverage_available(
+            packet, events, as_of
+        )
+        target = (
+            _whole_report_session(packet, as_of)
+            if whole
+            else session_for(packet, as_of)
+        )
         current = kernel.state.session_key.local_date
         if target is None or target < current:
             return {
@@ -617,7 +755,6 @@ class PortfolioManager:
                 ],
                 "status": "rejected",
             }
-        pending, used = _pending_executions(events, as_of)
         if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements:
             from drift.prospective.run import _expired_review_ids
 
@@ -627,17 +764,66 @@ class PortfolioManager:
             pending = [item for item in pending if item.proposal_id not in expired]
         if not pending:
             return {"results": [], "reasons": [], "status": "idle"}
-        results: list[Json] = []
-        head = _head(events)
         advanced = False
         advances = advance_dates(packet, current, target)
-        for item in pending:
-            from drift.prospective.config import NY
+        selected: dict[str, tuple[EvidenceItem, str | None] | None] = {}
+        deadlines: dict[str, datetime] = {}
+        if whole:
+            assert execution_after is not None
+            watermark = _whole_trade_watermark(events, packet)
+            for item in pending:
+                deadlines[item.proposal_id] = _whole_fill_deadline(packet, item.as_of)
+                selected[item.proposal_id] = _next_trade_observation(
+                    packet,
+                    mandate,
+                    symbol=item.symbol,
+                    decision_at=execution_after[item.proposal_id],
+                    as_of=as_of,
+                    used=used,
+                    whole_action=item.action,
+                    watermark=watermark,
+                    deadline=deadlines[item.proposal_id],
+                )
+            settlement_stamp = datetime_timestamp(as_of)
+            pending.sort(
+                key=lambda item: (
+                    _whole_trade_key(item.action, chosen[0])
+                    if (chosen := selected[item.proposal_id]) is not None
+                    else (settlement_stamp, True, item.symbol, "")
+                )
+            )
+        from drift.prospective.config import NY
 
-            if _pilot_book(mandate) and any(
-                item.as_of.astimezone(NY).date() < day <= as_of.astimezone(NY).date()
-                for day in _split_dates(packet, as_of).get(item.symbol, ())
+        split_dates = (
+            _split_dates(packet, as_of) if whole or _pilot_book(mandate) else {}
+        )
+        for item in pending:
+            split_after_decision = any(
+                item.as_of.astimezone(NY).date() < day
+                for day in split_dates.get(item.symbol, ())
+            )
+            if (
+                whole
+                and as_of >= deadlines[item.proposal_id]
+                and (selected[item.proposal_id] is None or split_after_decision)
             ):
+                results.append(
+                    _record_unfilled(
+                        self._ledger,
+                        book_id=book_id,
+                        as_of=as_of,
+                        item=item,
+                        reason=_WHOLE_EXPIRY,
+                        evidence_id=None,
+                        head=head,
+                    )
+                )
+                head = _head(self._ledger.verified_events())
+                continue
+            if not coverage_available:
+                continue
+
+            if split_after_decision:
                 results.append(
                     {
                         "proposal_id": item.proposal_id,
@@ -660,13 +846,17 @@ class PortfolioManager:
             boundary = item.as_of
             if execution_after is not None:
                 boundary = max(boundary, execution_after[item.proposal_id])
-            found = _next_trade_observation(
-                packet,
-                mandate,
-                symbol=item.symbol,
-                decision_at=boundary,
-                as_of=as_of,
-                used=used,
+            found = (
+                selected[item.proposal_id]
+                if whole
+                else _next_trade_observation(
+                    packet,
+                    mandate,
+                    symbol=item.symbol,
+                    decision_at=boundary,
+                    as_of=as_of,
+                    used=used,
+                )
             )
             if found is None:
                 results.append(
@@ -681,11 +871,18 @@ class PortfolioManager:
                 )
                 continue
             chosen, refusal = found
-            if _pilot_book(mandate) and not _pilot_coverage_available(
-                self._ledger,
-                as_of,
-                reject_future=True,
-                required_at=chosen.available_at,
+            if (
+                _pilot_book(mandate)
+                and not _pilot_coverage_available(
+                    self._ledger,
+                    as_of,
+                    reject_future=True,
+                    required_at=chosen.available_at,
+                )
+                or live
+                and not _whole_coverage_available(
+                    packet, events, as_of, required_at=chosen.available_at
+                )
             ):
                 results.append(
                     {
@@ -712,6 +909,24 @@ class PortfolioManager:
                 head = _head(self._ledger.verified_events())
                 used.add(chosen.evidence_id)
                 continue
+            if (
+                live
+                and as_of >= (deadline := deadlines[item.proposal_id])
+                and not _whole_correction_checked(
+                    events, as_of, deadline, chosen.evidence_id
+                )
+            ):
+                results.append(
+                    {
+                        "proposal_id": item.proposal_id,
+                        "reasons": [
+                            "post-cutoff trade correction check is unavailable"
+                        ],
+                        "status": "pending",
+                    }
+                )
+                # A later fill would advance the watermark beyond this print.
+                break
             if chosen.price is None:
                 message = "trade observation is missing a price"
                 raise ManagerError(message)
@@ -782,6 +997,12 @@ class PortfolioManager:
                     "status": "filled",
                 }
             )
+        if not coverage_available and len(results) < len(pending):
+            return {
+                "results": results,
+                "reasons": ["corporate action coverage is unavailable or insufficient"],
+                "status": "corporate_actions_unavailable",
+            }
         status = "pending"
         if any(
             isinstance(row, dict) and row.get("status") == "filled" for row in results
@@ -805,6 +1026,7 @@ class PortfolioManager:
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
         opening_packet = packet
         packet = packet_through(events, until=as_of)
+        whole = WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
         if _pilot_book(mandate):
             if not _pilot_coverage_available(self._ledger, as_of, reject_future=True):
                 return _result(
@@ -826,6 +1048,18 @@ class PortfolioManager:
                     inference=None,
                     model_identity=None,
                 )
+        live = whole and WHOLE_LIVE in packet.limitations
+        if live and not _whole_coverage_available(packet, events, as_of):
+            return _result(
+                status="rejected",
+                reasons=("corporate_actions_unavailable",),
+                proposal_id=None,
+                snapshot=None,
+                fill=None,
+                inference=None,
+                model_identity=None,
+            )
+        if whole or _pilot_book(mandate):
             affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
             if affected:
                 return _result(
@@ -848,7 +1082,9 @@ class PortfolioManager:
                     model_identity=None,
                 )
         clock = _kernel_time(events)
-        target = session_for(packet, as_of)
+        target = (
+            _whole_close_session(packet, as_of) if whole else session_for(packet, as_of)
+        )
         current = kernel.state.session_key.local_date
         if target is None or target < current or as_of < clock:
             return _result(
@@ -892,11 +1128,18 @@ class PortfolioManager:
             if isinstance(chosen, str):
                 reasons.append(chosen)
                 continue
-            if _pilot_book(mandate) and not _pilot_coverage_available(
-                self._ledger,
-                as_of,
-                reject_future=True,
-                required_at=chosen.available_at,
+            if (
+                _pilot_book(mandate)
+                and not _pilot_coverage_available(
+                    self._ledger,
+                    as_of,
+                    reject_future=True,
+                    required_at=chosen.available_at,
+                )
+                or live
+                and not _whole_coverage_available(
+                    packet, events, as_of, required_at=chosen.available_at
+                )
             ):
                 reasons.append(
                     "corporate_actions_unavailable: coverage predates the close"
@@ -974,6 +1217,7 @@ class PortfolioManager:
         events = self._ledger.verified_events()
         packet, mandate, *_rest, kernel = replay(events, until=as_of)
         packet = packet_through(events, until=as_of)
+        whole = WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
         decisions: list[Json] = []
         feedback: list[Json] = []
         reflections: list[Json] = []
@@ -1015,7 +1259,7 @@ class PortfolioManager:
                         last_flat[fill_symbol] = index
         invalidated_proposals = (
             _invalidated_execution_proposals(packet, events, as_of)
-            if _pilot_book(mandate)
+            if whole or _pilot_book(mandate)
             else set()
         )
         expired: set[str] = set()
@@ -1044,7 +1288,7 @@ class PortfolioManager:
                     proposal.get("proposal_id") if isinstance(proposal, dict) else None
                 )
                 if isinstance(proposal_id, str) and proposal_id in settlements:
-                    view = _with_settlement(view, settlements[proposal_id])
+                    view = _with_settlement(view, settlements[proposal_id], whole=whole)
                 if (
                     isinstance(proposal_id, str)
                     and proposal_id in expired
@@ -1096,10 +1340,10 @@ class PortfolioManager:
                     reflections.append(note)
         evidence: list[Json] = []
         invalidated_prices = (
-            _invalidated_trade_ids(packet, as_of) if _pilot_book(mandate) else set()
+            _invalidated_trade_ids(packet, as_of)
+            if whole or _pilot_book(mandate)
+            else set()
         )
-        from drift.prospective.trade_identity import normalize_trade_id
-
         for item in packet.evidence:
             if (
                 item.available_at <= as_of
@@ -1187,6 +1431,7 @@ class PortfolioManager:
         packet, mandate, *_rest, kernel = replay(events, until=as_of)
         packet = packet_through(events, until=as_of)
         valuation, market, unrealized, nav, valuation_reason = _valuation(kernel)
+        whole = WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
         if _pilot_book(mandate):
             if kernel.state.holdings and not _pilot_coverage_available(
                 self._ledger, as_of
@@ -1196,6 +1441,18 @@ class PortfolioManager:
                 valuation_reason = (
                     "corporate action coverage is unavailable or inconsistent"
                 )
+        if (
+            whole
+            and WHOLE_LIVE in packet.limitations
+            and kernel.state.holdings
+            and not _whole_coverage_available(packet, events, as_of)
+        ):
+            valuation = "unavailable"
+            market = unrealized = nav = None
+            valuation_reason = (
+                "corporate action coverage is unavailable or insufficient"
+            )
+        if whole or _pilot_book(mandate):
             affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
             if affected:
                 valuation = "unavailable"
@@ -1207,11 +1464,16 @@ class PortfolioManager:
                 valuation = "unavailable"
                 market = unrealized = nav = None
                 valuation_reason = "an executed trade was later invalidated"
+        if _pilot_book(mandate):
             if not _pilot_invalidations_agree(self._ledger, as_of):
                 valuation = "unavailable"
                 market = unrealized = nav = None
                 valuation_reason = "books disagree on trade invalidations"
-        requested_session = session_for(packet, as_of)
+        requested_session = (
+            _whole_report_session(packet, as_of)
+            if whole
+            else session_for(packet, as_of)
+        )
         if requested_session is None or (
             kernel.state.holdings
             and requested_session != kernel.state.session_key.local_date
@@ -1228,6 +1490,9 @@ class PortfolioManager:
             packet, events, as_of, nav, kernel.state.session_key.local_date
         )
         relative_benchmark = _benchmark(packet, as_of, nav)
+        if whole:
+            relative_benchmark = _whole_benchmark(packet, as_of, nav)
+            price_benchmark = _whole_benchmark(packet, as_of, nav, price_only=True)
         if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements:
             relative_benchmark = _paired_close_benchmark(
                 self._ledger,
@@ -1255,7 +1520,7 @@ class PortfolioManager:
                     "valuation_samples": None,
                     "limitation": valuation_reason,
                 }
-                if nav is None and _pilot_book(mandate)
+                if nav is None and (whole or _pilot_book(mandate))
                 else _observed_drawdown(events, packet, as_of)
             ),
             "price_return_benchmark": price_benchmark,
@@ -1302,8 +1567,6 @@ class PortfolioManager:
         )
         observation = _item(packet, request.observation_evidence_id)
         if _pilot_book(mandate):
-            from drift.prospective.trade_identity import normalize_trade_id
-
             if not _pilot_invalidations_agree(self._ledger, request.as_of):
                 return _note_result("rejected", ("shared_input_inconsistent",))
             identity = normalize_trade_id(request.observation_evidence_id)
@@ -1507,7 +1770,11 @@ def _require_mandate_alignment(
 
 
 def _append_opening(
-    ledger: SQLiteLedger, packet: ResearchPacket, mandate: SimulationMandate
+    ledger: SQLiteLedger,
+    packet: ResearchPacket,
+    mandate: SimulationMandate,
+    *,
+    recorded_at: datetime | None = None,
 ) -> None:
     """Write the opening event into a ledger that does not yet have one."""
     packet_hash = identity_hash(packet)
@@ -1525,7 +1792,7 @@ def _append_opening(
         book_id=book_id,
         event_type=OPENED,
         dedup_key="book-opened",
-        timestamp=packet.sessions[0].opened_at,
+        timestamp=recorded_at or packet.sessions[0].opened_at,
         payload=payload,
         expected_previous_hash=None,
     )
@@ -1821,11 +2088,14 @@ def _indeterminate(kernel: PortfolioAccountingKernel) -> bool:
 
 
 def _outcomes(
-    events: tuple[AuditEvent, ...], as_of: datetime
+    events: tuple[AuditEvent, ...],
+    as_of: datetime,
+    *,
+    authorized: dict[str, datetime] | None = None,
 ) -> dict[str, RecordedOutcome]:
     found: dict[str, RecordedOutcome] = {}
     expired: set[str] = set()
-    if any(
+    if authorized is None and any(
         event.event_type == PROSPECTIVE_EXPIRED and event.timestamp <= as_of
         for event in events
     ):
@@ -1845,7 +2115,10 @@ def _outcomes(
         proposal_data = payload.get("proposal")
         if not isinstance(outcome_id, str) or not isinstance(proposal_data, dict):
             continue
-        if proposal_data.get("proposal_id") in expired | invalidated_proposals:
+        identifier = str(proposal_data.get("proposal_id"))
+        if identifier in expired | invalidated_proposals or (
+            authorized is not None and identifier not in authorized
+        ):
             continue
         symbol = proposal_data.get("symbol")
         recorded_as_of = proposal_data.get("as_of")
@@ -1854,7 +2127,11 @@ def _outcomes(
         found[outcome_id] = RecordedOutcome(
             outcome_id=outcome_id,
             symbol=symbol,
-            available_at=datetime.fromisoformat(recorded_as_of),
+            available_at=(
+                datetime.fromisoformat(recorded_as_of)
+                if authorized is None
+                else authorized[identifier]
+            ),
         )
     return found
 
@@ -1930,12 +2207,18 @@ def _valid_pilot_close(
         and row.source_label in {"alpaca-bars-v2-iex-raw", "alpaca-bars-v2-sip-raw"}
     }
     day = item.observed_at.astimezone(NY).date()
-    if not is_session_day(day):
-        return False
+    if opening_packet is not None and WHOLE_LIVE in opening_packet.limitations:
+        if session_for(opening_packet, item.observed_at) != day:
+            return False
+        close = _session_bounds(opening_packet, day)[1]
+    else:
+        if not is_session_day(day):
+            return False
+        close = session_close_utc(day)
     return (
         len(labels) == 1
         and item.source_label in labels
-        and item.observed_at == session_close_utc(day)
+        and item.observed_at == close
         and item.available_at >= item.observed_at
         and item.evidence_id == f"{item.source_label}:{symbol}:close:{day.isoformat()}"
     )
@@ -1960,10 +2243,15 @@ def _close_observation(
         and item.symbol == symbol
         and item.price_role == "close"
         and item.price is not None
-        and session_open <= item.observed_at <= session_close
+        and (
+            item.observed_at == session_close
+            if WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
+            else session_open <= item.observed_at <= session_close
+        )
         and item.available_at <= as_of
         and (
-            not _pilot_book(mandate) or _valid_pilot_close(item, symbol, opening_packet)
+            not (_pilot_book(mandate) or WHOLE_LIVE in packet.limitations)
+            or _valid_pilot_close(item, symbol, opening_packet)
         )
     ]
     fresh = [
@@ -2023,6 +2311,7 @@ def _evidence_context(item: EvidenceItem) -> Json:
         "price": item.price,
         "price_role": item.price_role,
         "source_label": item.source_label,
+        **({"source_url": item.source_url} if item.source_url else {}),
         "summary": item.summary,
         "symbol": item.symbol,
         "untrusted_text": True,
@@ -2043,13 +2332,18 @@ def _settlements(
     return found
 
 
-def _with_settlement(view: Json, settlement: dict[str, Json]) -> Json:
+def _with_settlement(
+    view: Json, settlement: dict[str, Json], *, whole: bool = False
+) -> Json:
     if not isinstance(view, dict):
         return view
     updated = dict(view)
     updated["fill"] = settlement.get("fill")
     status = settlement.get("status")
     updated["settlement_status"] = status if isinstance(status, str) else None
+    if whole:
+        updated["settlement_reasons"] = settlement.get("reasons")
+        updated["settlement_price_evidence_id"] = settlement.get("price_evidence_id")
     return updated
 
 
@@ -2124,6 +2418,72 @@ def _pilot_invalidations_agree(ledger: SQLiteLedger, as_of: datetime) -> bool:
             )
         )
     return all(notice == notices[0] for notice in notices)
+
+
+def _latest_whole_market_event(
+    events: tuple[AuditEvent, ...],
+    as_of: datetime,
+    *,
+    include_refresh_start: bool = False,
+) -> AuditEvent | None:
+    kinds = (
+        (WHOLE_MARKET, WHOLE_TRADE_REFRESH_STARTED)
+        if include_refresh_start
+        else (WHOLE_MARKET,)
+    )
+    return next(
+        (
+            event
+            for event in reversed(events)
+            if event.event_type in kinds and event.timestamp <= as_of
+        ),
+        None,
+    )
+
+
+def _whole_correction_checked(
+    events: tuple[AuditEvent, ...],
+    as_of: datetime,
+    deadline: datetime,
+    evidence_id: str,
+) -> bool:
+    latest = _latest_whole_market_event(events, as_of, include_refresh_start=True)
+    if latest is None or latest.event_type == WHOLE_TRADE_REFRESH_STARTED:
+        return False
+    receipts = thaw(latest.payload).get("trade_correction_receipts")
+    raw = receipts.get(evidence_id) if isinstance(receipts, dict) else None
+    if not isinstance(raw, str):
+        return False
+    try:
+        received = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    return received.tzinfo is not None and deadline <= received <= latest.timestamp
+
+
+def _whole_coverage_available(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    as_of: datetime,
+    *,
+    required_at: datetime | None = None,
+) -> bool:
+    day = _whole_report_session(packet, as_of)
+    if day is None:
+        return False
+    latest = _latest_whole_market_event(events, as_of)
+    if latest is None:
+        return False
+    body = thaw(latest.payload)
+    raw = body.get("corporate_actions_received_at")
+    if not isinstance(raw, str) or body.get("corporate_actions_status") != "complete":
+        return False
+    coverage = datetime.fromisoformat(raw)
+    opened, _ = _session_bounds(packet, day)
+    return (
+        coverage.tzinfo is not None
+        and max(opened, required_at or opened) <= coverage <= latest.timestamp
+    )
 
 
 def _pilot_coverage_available(
@@ -2447,12 +2807,6 @@ def _valid_pilot_trade(
     if item.source_label != f"alpaca-trades-v2-{feed}":
         return False
     prefix = f"alpaca-trades-v2-{feed}:{symbol}:"
-    from drift.prospective.trade_identity import (
-        datetime_timestamp,
-        normalize_trade_id,
-        trade_timestamp,
-    )
-
     source_id = (
         item.evidence_id.removeprefix("alpaca:benchmark:")
         if benchmark
@@ -2470,6 +2824,13 @@ def _valid_pilot_trade(
     except ValueError:
         return False
     day = item.observed_at.astimezone(NY).date()
+    if WHOLE_LIVE in packet.limitations:
+        if session_for(packet, item.observed_at) != day:
+            return False
+        opened, closed = _session_bounds(packet, day)
+        return observed == item.observed_at and datetime_timestamp(
+            opened
+        ) <= stamp <= datetime_timestamp(closed)
     allowed = (
         calendar_dates()
         if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
@@ -2485,6 +2846,43 @@ def _valid_pilot_trade(
     )
 
 
+def _whole_trade_key(action: str, item: EvidenceItem) -> TradeOrder:
+    stamp = trade_timestamp(item.evidence_id) or datetime_timestamp(item.observed_at)
+    return trade_order_key(stamp, action, item.symbol, item.evidence_id)
+
+
+def _whole_trade_watermark(
+    events: tuple[AuditEvent, ...], packet: ResearchPacket
+) -> TradeOrder | None:
+    prices = {item.evidence_id: item for item in packet.evidence}
+    actions: dict[str, str] = {}
+    last: TradeOrder | None = None
+    for event in events:
+        payload = thaw(event.payload)
+        if event.event_type == DECISION:
+            proposal = payload.get("proposal")
+            if isinstance(proposal, dict):
+                actions[str(proposal["proposal_id"])] = str(proposal["action"])
+        if event.event_type == FILL:
+            price = prices.get(str(payload.get("price_evidence_id")))
+            if price is not None:
+                key = _whole_trade_key(actions[str(payload["proposal_id"])], price)
+                if last is None or key > last:
+                    last = key
+    return last
+
+
+def _whole_fill_deadline(packet: ResearchPacket, decided_at: datetime) -> datetime:
+    return next(
+        (
+            session.closed_at
+            for session in packet.sessions
+            if session.opened_at > decided_at
+        ),
+        packet.sessions[-1].closed_at,
+    )
+
+
 def _next_trade_observation(
     packet: ResearchPacket,
     mandate: SimulationMandate,
@@ -2493,13 +2891,22 @@ def _next_trade_observation(
     decision_at: datetime,
     as_of: datetime,
     used: set[str],
+    whole_action: str | None = None,
+    watermark: TradeOrder | None = None,
+    deadline: datetime | None = None,
 ) -> tuple[EvidenceItem, str | None] | None:
-    """Earliest unused trade print strictly after the decision."""
-    pilot = _pilot_book(mandate)
-    from drift.prospective.trade_identity import normalize_trade_id, trade_timestamp
+    """Earliest unused trade after the decision and received by the cutoff."""
+    pilot = _pilot_book(mandate) or WHOLE_LIVE in packet.limitations
+    cutoff = as_of if deadline is None else min(as_of, deadline)
+    lower = datetime_timestamp(decision_at) if whole_action is not None else ""
+    upper = datetime_timestamp(cutoff) if whole_action is not None else ""
 
     used_keys = {normalize_trade_id(value) for value in used} if pilot else set()
-    invalidated = _invalidated_trade_ids(packet, as_of) if pilot else set()
+    invalidated = (
+        _invalidated_trade_ids(packet, as_of)
+        if pilot or whole_action is not None
+        else set()
+    )
 
     candidates = [
         item
@@ -2508,18 +2915,27 @@ def _next_trade_observation(
         and item.price_role == "trade"
         and item.symbol == symbol
         and item.price is not None
-        and item.observed_at > decision_at
-        and item.available_at > decision_at
-        and item.observed_at <= as_of
-        and item.available_at <= as_of
+        and decision_at < item.available_at <= cutoff
+        and item.observed_at <= cutoff
         and item.evidence_id not in used
         and (not pilot or normalize_trade_id(item.evidence_id) not in used_keys)
-        and (not pilot or normalize_trade_id(item.evidence_id) not in invalidated)
+        and normalize_trade_id(item.evidence_id) not in invalidated
         and (not pilot or _valid_pilot_trade(item, packet, mandate, symbol))
+        and (
+            item.observed_at > decision_at
+            if whole_action is None
+            else (
+                session_for(packet, item.observed_at) is not None
+                and lower < (order := _whole_trade_key(whole_action, item))[0] <= upper
+                and (watermark is None or order > watermark)
+            )
+        )
     ]
     if not candidates:
         return None
-    if pilot:
+    if whole_action is not None:
+        chosen = min(candidates, key=lambda item: _whole_trade_key(whole_action, item))
+    elif pilot:
         chosen = min(
             candidates,
             key=lambda item: (
@@ -2534,8 +2950,8 @@ def _next_trade_observation(
             key=lambda item: (item.observed_at, item.available_at, item.evidence_id),
         )
     age = timedelta(hours=mandate.max_evidence_age_hours)
-    observed_age = as_of - chosen.observed_at
-    available_age = as_of - chosen.available_at
+    observed_age = cutoff - chosen.observed_at
+    available_age = cutoff - chosen.available_at
     if observed_age > age or available_age > age:
         return (
             chosen,
@@ -2545,8 +2961,6 @@ def _next_trade_observation(
 
 
 def _invalidated_trade_ids(packet: ResearchPacket, as_of: datetime) -> set[str]:
-    from drift.prospective.trade_identity import normalize_trade_id
-
     found: set[str] = set()
     for item in packet.evidence:
         prefix = "alpaca:trade-invalid:"
@@ -2569,8 +2983,6 @@ def _invalidated_trade_ids(packet: ResearchPacket, as_of: datetime) -> set[str]:
 def _invalidated_executions(
     packet: ResearchPacket, events: tuple[AuditEvent, ...], as_of: datetime
 ) -> set[str]:
-    from drift.prospective.trade_identity import normalize_trade_id
-
     invalidated = _invalidated_trade_ids(packet, as_of)
     found: set[str] = set()
     for event in events:
@@ -2588,8 +3000,6 @@ def _invalidated_executions(
 def _invalidated_execution_proposals(
     packet: ResearchPacket, events: tuple[AuditEvent, ...], as_of: datetime
 ) -> set[str]:
-    from drift.prospective.trade_identity import normalize_trade_id
-
     invalidated = _invalidated_executions(packet, events, as_of)
     found: set[str] = set()
     for event in events:
@@ -2639,7 +3049,7 @@ def _record_unfilled(
     as_of: datetime,
     item: _PendingFill,
     reason: str,
-    evidence_id: str,
+    evidence_id: str | None,
     head: str,
 ) -> Json:
     """Close one pending trade without a fill. A later price is not tried."""
@@ -2994,8 +3404,6 @@ def _price_benchmark(
     end = max(ends, key=lambda item: (item.observed_at, item.available_at))
     start_stamp: str | None = None
     if pilot:
-        from drift.prospective.trade_identity import normalize_trade_id, trade_timestamp
-
         baseline_id = normalize_trade_id(
             start.evidence_id.removeprefix("alpaca:benchmark:")
         )
@@ -3073,6 +3481,74 @@ def _price_benchmark(
         "end_evidence_id": end.evidence_id,
         "source_label": start.source_label,
         "limitation": limitation,
+    }
+
+
+def _whole_report_session(packet: ResearchPacket, as_of: datetime) -> date | None:
+    return next(
+        (s.local_date for s in reversed(packet.sessions) if s.opened_at <= as_of), None
+    )
+
+
+def _whole_close_session(packet: ResearchPacket, as_of: datetime) -> date | None:
+    day = _whole_report_session(packet, as_of)
+    return day if day is not None and _session_bounds(packet, day)[1] <= as_of else None
+
+
+def _whole_benchmark(
+    packet: ResearchPacket,
+    as_of: datetime,
+    nav: str | None,
+    *,
+    price_only: bool = False,
+) -> Json:
+    """Compare a baseline known at opening with a close from the reporting session."""
+    day = _whole_close_session(packet, as_of)
+    opening = packet.sessions[0].opened_at
+    if day is not None:
+        _, close = _session_bounds(packet, day)
+        kinds = (
+            ("price_only_substitute",)
+            if price_only
+            else ("sp500_total_return", "price_only_substitute")
+        )
+        for series in kinds:
+            points = [
+                point for point in packet.benchmark if point.series_kind == series
+            ]
+            start = [
+                point
+                for point in points
+                if point.available_at <= opening
+                and (point.session_date is None or point.session_date < opening.date())
+            ]
+            end = [
+                point
+                for point in points
+                if point.session_date == day and close <= point.available_at <= as_of
+            ]
+            if start and end:
+                result = _benchmark(
+                    packet.model_copy(update={"benchmark": (start[-1], end[-1])}),
+                    as_of,
+                    nav,
+                )
+                if isinstance(result, dict):
+                    result.update(
+                        {
+                            "baseline_available_at": start[-1].available_at.isoformat(),
+                            "end_available_at": end[-1].available_at.isoformat(),
+                            "baseline_session": start[-1].session_date.isoformat()
+                            if start[-1].session_date
+                            else None,
+                            "end_session": day.isoformat(),
+                        }
+                    )
+                return result
+    return {
+        "portfolio_change": None,
+        "reason": "no same-series opening and current-session benchmark receipts",
+        "status": "unavailable",
     }
 
 

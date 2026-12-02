@@ -43,6 +43,14 @@ from drift.prospective.config import (
     session_for,
     session_open_utc,
 )
+from drift.prospective.trade_identity import (
+    TradeOrder,
+    canonical_trade_id,
+    datetime_timestamp,
+    normalize_trade_id,
+    trade_order_key,
+    trade_timestamp,
+)
 from drift.prospective.window import active_window
 from drift.research.universe import RESEARCH_UNIVERSE
 
@@ -51,6 +59,7 @@ from drift.research.universe import RESEARCH_UNIVERSE
 USER_AGENT = "Drift prospective study research@example.com"
 SEC_FORMS = frozenset({"10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A"})
 SIGNIFICANT_FORMS = frozenset({"8-K", "8-K/A"})
+type BenchmarkSeries = Literal["sp500_total_return", "price_only_substitute"]
 X_GAP = "X posts are not collected; no authorized X API credential is configured"
 IR_GAP = (
     "company investor-relations pages are not scraped; "
@@ -79,6 +88,16 @@ class Trade:
     source_label: str
     source_id: str
     update: str | None = None
+
+
+@dataclass(frozen=True)
+class WholeTradeRequest:
+    symbol: str
+    sealed_at: datetime
+    deadline: datetime
+    action: Literal["buy", "sell"] | None = None  # None scans for corrections only.
+    watermark: TradeOrder | None = None
+    retained: EvidenceItem | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +180,8 @@ class Collection:
     trades: tuple[Trade, ...] = ()
     trade_invalidations: tuple[TradeInvalidation, ...] = ()
     dispute_facts: tuple[Fact, ...] = ()
+    benchmark_session_date: date | None = None
+    trade_correction_receipts: tuple[tuple[str, datetime], ...] = ()
 
 
 def load_suggestions(path: Path) -> tuple[UserSuggestion, ...]:
@@ -426,31 +447,51 @@ def rss_headlines(
     return tuple(rows)
 
 
+def _trade_request_start(
+    request: tuple[str, datetime] | WholeTradeRequest,
+) -> tuple[str, datetime]:
+    if isinstance(request, WholeTradeRequest):
+        return request.symbol, request.sealed_at
+    return request
+
+
 def collect_trades(
     feed: Literal["sip", "iex"],
-    requests: tuple[tuple[str, datetime], ...],
+    requests: tuple[tuple[str, datetime] | WholeTradeRequest, ...],
     end: datetime,
     *,
     excluded: frozenset[str] = frozenset(),
     invalidations: list[TradeInvalidation] | None = None,
+    correction_receipts: dict[str, datetime] | None = None,
 ) -> tuple[tuple[Trade, ...], tuple[str, ...]]:
     """Search regular sessions in order and retain distinct eligible prints."""
     found: dict[str, Trade] = {}
     gaps: list[str] = []
-    for symbol, boundary in sorted(requests):
+    for request in sorted(requests, key=_trade_request_start):
+        symbol, boundary = _trade_request_start(request)
+        whole = request if isinstance(request, WholeTradeRequest) else None
+        cutoff = end if whole is None else min(end, whole.deadline)
+        if whole is not None and whole.action is None and whole.retained is not None:
+            # Trade IDs keep nanoseconds. Bracket the original print within
+            # the API window and match its full identity inside the scan.
+            observed = whole.retained.observed_at
+            boundary = observed - timedelta(microseconds=1)
+            cutoff = min(cutoff, observed + timedelta(microseconds=1))
         boundary_day = boundary.astimezone(NY).date()
         extra = (boundary_day,) if is_session_day(boundary_day) else ()
         for day in sorted(set(calendar_dates()) | set(extra)):
             opened, closed = session_open_utc(day), session_close_utc(day)
-            if closed <= boundary or opened > end:
+            if closed <= boundary or opened > cutoff:
                 continue
             start = max(boundary, opened - timedelta(microseconds=1))
             rows, errors = _collect_trade_window(
                 feed,
                 ((symbol, start),),
-                min(end, closed),
+                min(cutoff, closed),
                 excluded=excluded | frozenset(found),
                 invalidations=invalidations,
+                whole=whole,
+                correction_receipts=correction_receipts,
             )
             if rows:
                 found.update({row.source_id: row for row in rows})
@@ -459,7 +500,8 @@ def collect_trades(
                 gaps.extend(errors)
                 break
         else:
-            gaps.append(f"{symbol} trades: no eligible post-decision print")
+            if whole is None or whole.action is not None:
+                gaps.append(f"{symbol} trades: no eligible post-decision print")
     return tuple(found.values()), tuple(gaps)
 
 
@@ -470,29 +512,33 @@ def _collect_trade_window(
     *,
     excluded: frozenset[str],
     invalidations: list[TradeInvalidation] | None,
+    whole: WholeTradeRequest | None,
+    correction_receipts: dict[str, datetime] | None,
 ) -> tuple[tuple[Trade, ...], tuple[str, ...]]:
     """Read actual trades after each sealed boundary; never infer a print from a bar."""
     from drift.historical.sources import _alpaca_json_timed
-    from drift.prospective.trade_identity import (
-        canonical_trade_id,
-        datetime_timestamp,
-        normalize_trade_id,
-        trade_timestamp,
-    )
 
     excluded_keys = {normalize_trade_id(item) for item in excluded}
+    end_stamp = datetime_timestamp(end)
+    retained = whole.retained if whole is not None else None
+    retained_id = normalize_trade_id(retained.evidence_id) if retained else None
+    correction_only = (
+        retained is not None and whole is not None and whole.action is None
+    )
 
     found: dict[str, Trade] = {}
     gaps: list[str] = []
     for symbol, boundary in sorted(set(requests)):
         if boundary >= end:
             continue
+        start_stamp = datetime_timestamp(boundary)
         token: str | None = None
         seen: set[str] = set()
         previous: datetime | None = None
         previous_stamp: str | None = None
         candidates: list[Trade] = []
         invalidated: set[str] = set()
+        confirmed = False
         last_received: datetime | None = None
         for _ in range(5):
             query = {
@@ -525,6 +571,7 @@ def _collect_trade_window(
                 gaps.append(f"{symbol} trades: malformed page or pagination")
                 break
             last_received = max(last_received or received, received)
+            received_stamp = datetime_timestamp(received)
             page_invalidations: list[TradeInvalidation] = []
             malformed = False
             for row in groups.get(symbol, []):
@@ -579,26 +626,53 @@ def _collect_trade_window(
                 stamp = trade_timestamp(source_id)
                 if (
                     stamp is None
-                    or stamp > datetime_timestamp(end)
-                    or stamp > datetime_timestamp(received)
+                    or stamp > end_stamp
+                    or stamp > received_stamp
                     or (previous_stamp is not None and stamp < previous_stamp)
                 ):
                     malformed = True
                     break
                 previous_stamp = stamp
+                if correction_only and source_id != retained_id:
+                    continue
                 if update in ("canceled", "incorrect"):
                     invalidated.add(source_id)
                     page_invalidations.append(
                         TradeInvalidation(symbol, source_id, received, update)
                     )
                     continue
+                # Corrections above are retained even before the forward watermark.
+                regular_way = conditions in ([], ["@"]) or (
+                    conditions == [" "] and row.get("z") in ("A", "B")
+                )
                 if (
-                    observed > boundary
-                    and update is None
-                    and (
-                        conditions in ([], ["@"])
-                        or (conditions == [" "] and row.get("z") in ("A", "B"))
+                    retained is not None
+                    and source_id == retained_id
+                    and stamp > start_stamp
+                ):
+                    if (
+                        update is None
+                        and regular_session
+                        and regular_way
+                        and cents(str(price)) == retained.price
+                    ):
+                        confirmed = True
+                    else:
+                        invalidated.add(source_id)
+                if (
+                    (
+                        observed > boundary
+                        if whole is None
+                        else whole.action is not None
+                        and stamp > start_stamp
+                        and (
+                            whole.watermark is None
+                            or trade_order_key(stamp, whole.action, symbol, source_id)
+                            > whole.watermark
+                        )
                     )
+                    and update is None
+                    and regular_way
                     and regular_session
                     and source_id not in excluded_keys
                 ):
@@ -623,17 +697,35 @@ def _collect_trade_window(
             if invalidations is not None:
                 invalidations.extend(page_invalidations)
             if not next_token:
-                candidate = next(
-                    (row for row in candidates if row.source_id not in invalidated),
-                    None,
+                assert last_received is not None
+                if (
+                    whole is not None
+                    and retained is not None
+                    and correction_receipts is not None
+                    and confirmed
+                    and retained_id not in invalidated
+                    and whole.deadline <= last_received
+                ):
+                    correction_receipts[retained.evidence_id] = last_received
+                eligible = (
+                    row for row in candidates if row.source_id not in invalidated
                 )
-                if candidate is None:
-                    gaps.append(f"{symbol} trades: no eligible post-decision print")
+                if whole is None:
+                    candidate = next(eligible, None)
+                elif last_received <= whole.deadline:
+                    # Within one symbol the canonical ID sorts by UTC nanoseconds,
+                    # then by the same ID used as the settlement tie-break.
+                    candidate = min(
+                        eligible, key=lambda row: row.source_id, default=None
+                    )
                 else:
-                    assert last_received is not None
+                    candidate = None
+                if candidate is not None:
                     found[candidate.source_id] = replace(
                         candidate, received_at=last_received
                     )
+                elif whole is None or whole.action is not None:
+                    gaps.append(f"{symbol} trades: no eligible post-decision print")
                 break
             seen.add(next_token)
             token = next_token
@@ -646,9 +738,11 @@ def collect_live(
     now: datetime | None = None,
     *,
     preferred_feed: Literal["sip", "iex"] | None = None,
-    trade_requests: tuple[tuple[str, datetime], ...] = (),
+    trade_requests: tuple[tuple[str, datetime] | WholeTradeRequest, ...] = (),
     benchmark_after: datetime | None = None,
     excluded_trades: frozenset[str] = frozenset(),
+    session_bound_benchmark: bool = False,
+    benchmark_series: BenchmarkSeries | None = None,
 ) -> Collection:
     """Fetch the current public inputs. Network errors become gaps."""
     from drift.historical.sources import (
@@ -691,6 +785,7 @@ def collect_live(
         sources.append(f"alpaca-bars-v2-{feed}-raw")
     trades: tuple[Trade, ...] = ()
     invalidations: list[TradeInvalidation] = []
+    correction_receipts: dict[str, datetime] = {}
     if feed in ("sip", "iex") and (trade_requests or benchmark_after is not None):
         selected_feed: Literal["sip", "iex"] = "sip" if feed == "sip" else "iex"
         trades, trade_gaps = collect_trades(
@@ -699,6 +794,7 @@ def collect_live(
             request_at,
             excluded=excluded_trades,
             invalidations=invalidations,
+            correction_receipts=correction_receipts,
         )
         gaps.extend(trade_gaps)
         if benchmark_after is not None:
@@ -713,8 +809,9 @@ def collect_live(
                 replace(item, source_id=f"alpaca:benchmark:{item.source_id}")
                 for item in baseline
             )
-        if trades or invalidations:
+        if trades or invalidations or correction_receipts:
             sources.append(f"alpaca-trades-v2-{feed}")
+        if trades or invalidations:
             coverage_receipts = []
             new_splits, _, action_gap, details = _pilot_corporate_actions(
                 symbols, start, end, receipts=coverage_receipts
@@ -836,7 +933,15 @@ def collect_live(
                 gaps.append(f"{symbol} headlines: {exc}")
     for identity in _conflicting_fact_ids(facts):
         gaps.append(f"companyfacts conflicting rows omitted: {identity}")
-    level, kind, limitation, bench_gap, benchmark_fetched_at = _benchmark(now)
+    benchmark_day = None
+    if session_bound_benchmark:
+        level, kind, limitation, bench_gap, benchmark_fetched_at, benchmark_day = (
+            _benchmark_with_session(
+                now, require_publisher_close=True, series=benchmark_series
+            )
+        )
+    else:
+        level, kind, limitation, bench_gap, benchmark_fetched_at = _benchmark(now)
     collected_at = benchmark_fetched_at
     if bench_gap is not None:
         gaps.append(bench_gap)
@@ -858,6 +963,7 @@ def collect_live(
         benchmark_kind=kind,
         benchmark_limitation=limitation,
         benchmark_fetched_at=benchmark_fetched_at,
+        benchmark_session_date=benchmark_day,
         gaps=tuple(gaps),
         sources=tuple(sources),
         splits=tuple(split_rows.values()),
@@ -867,6 +973,7 @@ def collect_live(
         else None,
         trades=trades,
         trade_invalidations=tuple(invalidations),
+        trade_correction_receipts=tuple(correction_receipts.items()),
     )
 
 
@@ -1284,6 +1391,7 @@ def benchmark_point(collection: Collection) -> BenchmarkPoint | None:
     kind = _benchmark_kind(collection.benchmark_kind)
     return BenchmarkPoint(
         available_at=collection.benchmark_fetched_at.astimezone(UTC),
+        session_date=collection.benchmark_session_date,
         level=collection.benchmark_level,
         limitations=(collection.benchmark_limitation,),
         series_kind=kind,
@@ -1292,7 +1400,7 @@ def benchmark_point(collection: Collection) -> BenchmarkPoint | None:
 
 def _benchmark_kind(
     kind: str,
-) -> Literal["sp500_total_return", "price_only_substitute"]:
+) -> BenchmarkSeries:
     if kind == "sp500_total_return":
         return "sp500_total_return"
     if kind == "price_only_substitute":
@@ -1353,55 +1461,103 @@ def _fact_time(filed: str, when: datetime) -> datetime | None:
 def _benchmark(
     pinned: datetime | None,
 ) -> tuple[str | None, str, str, str | None, datetime]:
-    url = (
-        "https://query1.finance.yahoo.com/v8/finance/chart/"
-        "%5ESP500TR?interval=1d&range=1mo"
+    level, kind, limitation, gap, received, _ = _benchmark_with_session(pinned)
+    return level, kind, limitation, gap, received
+
+
+def _benchmark_with_session(
+    pinned: datetime | None,
+    *,
+    require_publisher_close: bool = False,
+    series: BenchmarkSeries | None = None,
+) -> tuple[str | None, str, str, str | None, datetime, date | None]:
+    candidates = (
+        ("sp500_total_return", "price_only_substitute") if series is None else (series,)
     )
-    payload, error, received = _read_json(url, pinned)
-    if error is None:
-        bars = yahoo_bars("SP500TR", payload)
-        usable = [bar for bar in bars if _close_is_final(bar, received)]
-        if usable:
-            level = usable[-1].close_price
-            assert level is not None
-            return (
-                level,
-                "sp500_total_return",
-                (
-                    "Yahoo chart ^SP500TR daily close rounded half-up to cents; "
-                    f"collected {received.isoformat()}; not an official S&P calculation"
-                ),
-                None,
-                received,
+    first_error = None
+    for kind in candidates:
+        total_return = kind == "sp500_total_return"
+        symbol = "SP500TR" if total_return else "SPY"
+        chart = (
+            "%5ESP500TR?interval=1d&range=1mo"
+            if total_return
+            else "SPY?interval=1d&range=5d"
+        )
+        payload, error, received = _read_json(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{chart}", pinned
+        )
+        if error is not None:
+            first_error = first_error or error
+            continue
+        usable = _completed_benchmark_bars(
+            yahoo_bars(symbol, payload), payload, received, require_publisher_close
+        )
+        if not usable:
+            continue
+        level = usable[-1].close_price
+        assert level is not None
+        limitation = (
+            "Yahoo chart ^SP500TR daily close rounded half-up to cents; "
+            f"collected {received.isoformat()}; not an official S&P calculation"
+            if total_return
+            else (
+                "SPY price close, not S&P 500 total return; "
+                f"collected {received.isoformat()}"
             )
-    spy, spy_error, received = _read_json(
-        "https://query1.finance.yahoo.com/v8/finance/chart/SPY?interval=1d&range=5d",
-        pinned,
-    )
-    if spy_error is None:
-        bars = yahoo_bars("SPY", spy)
-        usable = [bar for bar in bars if _close_is_final(bar, received)]
-        if usable:
-            level = usable[-1].close_price
-            assert level is not None
-            return (
-                level,
-                "price_only_substitute",
-                (
-                    "SPY price close, not S&P 500 total return; "
-                    f"collected {received.isoformat()}"
-                ),
-                "^SP500TR was unavailable; benchmark is a SPY price substitute",
-                received,
-            )
-    detail = error or spy_error or "no benchmark bar"
+        )
+        gap = (
+            "^SP500TR was unavailable; benchmark is a SPY price substitute"
+            if series is None and not total_return
+            else None
+        )
+        return (
+            level,
+            kind,
+            limitation,
+            gap,
+            received,
+            bar_session_day(usable[-1].observed_at),
+        )
     return (
         None,
-        "price_only_substitute",
+        series or "price_only_substitute",
         "no benchmark level",
-        f"benchmark: {detail}",
+        f"benchmark: {first_error or 'no benchmark bar'}",
         received,
+        None,
     )
+
+
+def _completed_benchmark_bars(
+    bars: tuple[Bar, ...],
+    payload: object,
+    received: datetime,
+    require_publisher_close: bool,
+) -> list[Bar]:
+    publisher_time = None
+    if require_publisher_close and isinstance(payload, dict):
+        chart = payload.get("chart")
+        results = chart.get("result") if isinstance(chart, dict) else None
+        first = results[0] if isinstance(results, list) and results else None
+        meta = first.get("meta") if isinstance(first, dict) else None
+        stamp = meta.get("regularMarketTime") if isinstance(meta, dict) else None
+        if isinstance(stamp, int) and not isinstance(stamp, bool):
+            try:
+                publisher_time = datetime.fromtimestamp(stamp, UTC)
+            except OverflowError, OSError, ValueError:
+                pass
+    return [
+        bar
+        for bar in bars
+        if _close_is_final(bar, received)
+        and (
+            not require_publisher_close
+            or publisher_time is not None
+            and session_close_utc(bar_session_day(bar.observed_at))
+            <= publisher_time
+            <= received
+        )
+    ]
 
 
 def _close_is_final(bar: Bar, when: datetime) -> bool:

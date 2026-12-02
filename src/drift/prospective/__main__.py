@@ -17,6 +17,7 @@ from pathlib import Path
 
 from drift.errors import LedgerIntegrityError
 from drift.manager.service import ManagerError
+from drift.prospective import whole, whole_market
 from drift.prospective.collect import Collection, collect_live, load_suggestions
 from drift.prospective.config import (
     active_models,
@@ -122,6 +123,9 @@ def main(argv: list[str] | None = None) -> int:
     status = sub.add_parser("status", help="recover the book and report")
     _now(status)
     status.add_argument("--role", choices=("observation", "readiness"), required=True)
+    whole.add_commands(
+        sub.add_parser("whole", help="supervised whole-portfolio simulation")
+    )
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help(sys.stderr)
@@ -146,8 +150,23 @@ def _run(args: argparse.Namespace) -> dict[str, object]:
     args.state = args.state.resolve()
     if args.state.is_relative_to(source_tree):
         raise ValueError("prospective state must be outside the source tree")
+    _require_state_kind(args.state, args.command)
     with pilot_lock(args.state):
+        # A concurrent initializer may have claimed this state before the lock.
+        _require_state_kind(args.state, args.command)
+        if args.command == "whole":
+            return whole.run(args, lambda: _moment(getattr(args, "now", None)))
         return _run_locked(args)
+
+
+def _require_state_kind(state: Path, command: str) -> None:
+    if command == "whole":
+        whole.require_separate_state(state, DEFAULT_STATE)
+    elif any(
+        (candidate / whole.BOOK).exists() or whole_market.configured(candidate)
+        for candidate in (state, *state.parents)
+    ):
+        raise ValueError("use the whole command for this simulation state")
 
 
 def _run_locked(args: argparse.Namespace) -> dict[str, object]:

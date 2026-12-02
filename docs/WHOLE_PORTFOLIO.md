@@ -1,0 +1,148 @@
+# Supervised whole-portfolio simulation v1
+
+Run this path with `python -m drift.prospective --state <separate-directory> whole`.
+It opens one local SQLite book with $10,000 of simulated cash. Its files and
+mandate are separate from the [v0.6 pilot](V02.md). The 13-symbol prospective
+trade universe, the 25% cost-basis position limit, the $1 fee per fill and
+whole-share sizing apply. Simulated cash may reach zero after fees. Borrowing,
+short sales and leverage are outside the mandate. A market move can take a
+marked position above the cost-basis limit without triggering a sale.
+
+## Run a local scenario
+
+Use a new directory outside the checkout and a supplied `ResearchPacket`. The
+packet declares the scenario calendar and the 13 trade instruments. Its
+opening evidence and baseline levels must have been available by the first
+session open. Use the existing `CENT_BASIS_ALLOCATION` packet limitation to
+select cent-rounded partial-sale basis. See
+[test_prospective_whole.py](../tests/unit/test_prospective_whole.py) for a complete
+synthetic packet, plan and sequence of ingest batches.
+
+```sh
+uv run --locked python -m drift.prospective --state "$drift_state" whole open "$packet"
+uv run --locked python -m drift.prospective --state "$drift_state" whole context --now "$review_time"
+uv run --locked python -m drift.prospective --state "$drift_state" whole stage "$plan" --now "$review_time"
+uv run --locked python -m drift.prospective --state "$drift_state" whole inspect-stage
+uv run --locked python -m drift.prospective --state "$drift_state" whole review-stage "$stage_hash" --actor "$operator" --decision approve --rationale "$judgment" --now "$approval_time"
+uv run --locked python -m drift.prospective --state "$drift_state" whole resume-stage "$stage_hash" --now "$seal_time"
+uv run --locked python -m drift.prospective --state "$drift_state" whole ingest "$batch"
+uv run --locked python -m drift.prospective --state "$drift_state" whole settle --now "$settlement_time"
+uv run --locked python -m drift.prospective --state "$drift_state" whole mark --now "$mark_time"
+uv run --locked python -m drift.prospective --state "$drift_state" whole status --now "$mark_time"
+```
+
+The scenario clock defaults to UTC wall time. Explicit `--now` is for local
+scenarios. Submit each `IngestBatch` in availability order. Each batch uses one
+availability timestamp and only forward-moving inputs enter the ledger.
+A mark requires a close for every holding, observed at the declared close and
+received by the mark cutoff. Later benchmark points need an explicit
+`session_date` and a receipt at or after that session's close.
+
+One context contains cash, holdings, the mandate, retained outcomes and
+evidence, and the JSON schema for a single plan. Copy its receipt hash,
+per-symbol proposal IDs, cutoff and model label. Supply one action per holding.
+A buy on an existing holding increases it. A sell can reduce or fully close a
+holding. A hold keeps the quantity. An empty list means an all-cash hold. Each
+leg carries a thesis, horizon and explicit reassessment conditions. For this
+version, evidence citations must be visible in that receipt and concern the
+leg's symbol. A local supervisor judges the exact staged plan and records a
+rationale for the whole plan and its citations.
+
+The receipt, exact staged proposal, approval, submission intent, recorded
+decisions and final seal are linked in the ledger. The final seal authorizes
+fills only if every decision was accepted. Any rejection invalidates the
+whole submission. After an interruption, resume with the same stage hash
+within the receipt's session. Use `whole abort-stage --reason ...` to close an
+unsealed plan that cannot resume.
+
+## Settlement and performance
+
+- Both the observation and availability times for each trade must be strictly
+  after the plan seal. A trade observation must fall inside a declared session.
+  Settle eligible trades in source timestamp order at nanosecond precision,
+  with sells before buys at an exact tie and the symbol as a stable tie-break.
+  A late print that precedes the last processed print in that order is ineligible.
+- Each fill checks the actual cash, holdings and cost basis left by the
+  preceding fills. A risk refusal at the first eligible price closes the leg.
+  A later sale can fund a later buy, and cannot fund an earlier buy. A leg
+  can settle after the next declared session close if the trade was observed
+  and received by that close and passes the checks at settlement. A leg without
+  an eligible print expires at the cutoff or the first settlement after it.
+  A new review waits for the prior plan's legs to settle or expire.
+- Reports keep fees, cash, exposure, valuation and retained outcomes. They
+  compare from the $10,000 opening to the reporting session. The preferred
+  series is supplied S&P 500 total return with a level available at opening
+  and the reporting session's completed level after its receipt. A complete
+  price-only series can substitute with an explicit label. If neither has
+  both endpoints, the comparison is unavailable. After close, the report
+  continues to refer to that session until the next session opens. Simulated
+  holdings do not receive dividends or cash interest.
+
+## Run one supervised live-data cycle
+
+Use a fresh state directory outside the checkout. The commands use wall time
+and the retained NYSE source. Configure before the first open. Prepare after
+the preceding session's completed bars and benchmark have arrived and before
+the first open. A run needs a complete raw Alpaca close feed for the trading
+universe, corporate-action coverage and a benchmark close available by
+opening. A missed opening needs a fresh window.
+
+```sh
+drift_state=/absolute/path/to/new-whole-state
+whole() { uv run --locked python -m drift.prospective --state "$drift_state" whole "$@"; }
+whole configure-live                       # optional --start YYYY-MM-DD
+whole prepare-live                          # after the preceding close
+whole open-live                             # during the first NYSE session
+whole collect-live                          # current public inputs and coverage
+whole screen > screen.json                  # optional, no decision receipt yet
+whole ingest-research research.json         # optional, after source vetting
+whole context > review.json                 # freezes the final visible evidence
+whole stage plan.json --runtime runtime.json
+whole inspect-stage
+whole review-stage "$stage_hash" --actor "$operator" --decision approve --rationale "$judgment"
+whole resume-stage "$stage_hash"
+whole collect-live                          # after the seal, requests eligible prints
+whole settle
+whole collect-live                          # after publication of the session close
+whole settle                                # process retained trades received by cutoff
+whole mark                                  # when holding any positions
+whole status
+```
+
+The initial receipt pins the Alpaca feed. Later collections retain inputs,
+coverage, and gaps in an atomic ledger delta. A missing pinned feed or
+corporate-action coverage can delay action. The close and benchmark retain their
+exchange session and receipt time separately. A SPY opening baseline uses
+later SPY closes. Reports disclose missing prices and benchmarks. The book
+retains correction IDs from bounded trade queries and flags affected valuations.
+The collector's coverage and first-seen prices are limited to its responses.
+
+Use the screening context to identify material events, evidence gaps and
+counter-theses. A supervised native session can check issuer releases,
+regulatory filings and primary macro releases. Point-in-time FRED or ALFRED
+vintages are relevant where the hypothesis depends on data as originally
+released. Each `research.json` item has `symbol`, `kind` (`fundamental` or
+`news`), `canonical_url`, `observed_at`, `received_at`, `summary`, and
+`limitations`. The receipt also carries `vetted_by`, `rationale`, and a
+`runtime` object with `engine` (`codex`), `model` (`gpt-6.2-sol`),
+`reasoning_effort` (`xhigh`), `session_id`, `completed_at`, and
+`trace_sha256`. Use timezone-aware timestamps. Record the actual release
+and receipt. The operator checks each URL, claim and source limitation.
+Notes and hypothetical research remain outside the evidence receipt.
+
+Give the final `review.json` to the authorized native session and use its
+`plan_schema` for `plan.json`. The stage `runtime.json` has the same runtime
+fields plus the final `receipt_hash` and `plan_sha256`. Compute the plan hash
+from the validated JSON with the locked repository environment.
+
+```sh
+uv run --locked python -c 'import sys; from pathlib import Path; from drift.manager.book import identity_hash; from drift.prospective.whole import PortfolioPlan; print(identity_hash(PortfolioPlan.model_validate_json(Path(sys.argv[1]).read_bytes())))' plan.json
+```
+
+Keep the native trace in its authorized local location and record its SHA-256 in
+`trace_sha256`. The ledger binds the supplied runtime record to the exact plan
+and review. The operator checks the trace and supervises the recorded stage.
+Copy its `stage_hash` into the approval and resume commands. If resume is
+interrupted inside the session, use the same hash. To stop the unsealed plan,
+run `whole abort-stage --reason "$judgment"`. Model calls, account verification,
+order placement and scheduling are outside this CLI.
