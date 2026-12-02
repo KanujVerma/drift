@@ -55,7 +55,7 @@ def packet() -> ResearchPacket:
         SimulationSession(
             local_date=day.date(),
             opened_at=day,
-            closed_at=day.replace(hour=23, minute=59),
+            closed_at=day.replace(hour=21, minute=0),
         )
         for day in (START + timedelta(days=i) for i in range(4))
     )
@@ -265,11 +265,16 @@ def test_multiple_fills_rebalance_and_resume_after_interruption(
     assert call(state, capsys, "inspect-stage", *clock(first))["applying"]
     refuse(state, capsys, "resume or abort", "settle", *clock(first))
     manager = service.PortfolioManager.recover(state / BOOK)
-    assert manager.execute_pending(first) == {
-        "results": [],
-        "reasons": [],
-        "status": "idle",
-    }
+    from drift.manager.models import IngestBatch
+
+    later = first + timedelta(seconds=10)
+    batch = IngestBatch(evidence=(evidence("AAPL", "trade", later, price="100"),))
+    with pytest.raises(ValueError, match="resume or abort"):
+        manager.ingest(batch)
+    with pytest.raises(ValueError, match="resume or abort"):
+        manager.mark(later)
+    with pytest.raises(ValueError, match="resume or abort"):
+        manager.execute_pending(later)
     assert call(state, capsys, "status", *clock(first))["context"]["decisions"] == []
     sealed_at = first + timedelta(minutes=1)
     result = call(state, capsys, "resume-stage", stage, *clock(sealed_at))
@@ -352,6 +357,7 @@ def test_multiple_fills_rebalance_and_resume_after_interruption(
         points=(
             BenchmarkPoint(
                 available_at=market_close,
+                session_date=market_close.date(),
                 level="101",
                 series_kind="sp500_total_return",
                 limitations=("synthetic index level",),
@@ -417,6 +423,9 @@ def test_rejects_incomplete_cross_symbol_and_oversell_plans(
     assert snapshot["execution"]["status"] == "idle"
     assert snapshot["report"]["cash"] == "9598"
     assert len(call(state, capsys, "status", *clock(now))["context"]["decisions"]) == 2
+    now += timedelta(minutes=1)
+    valid = approve(state, capsys, now, [("AAPL", "hold", 0), ("MSFT", "hold", 0)])
+    assert call(state, capsys, "resume-stage", valid, *clock(now))["status"] == "sealed"
 
 
 def test_later_sale_cannot_fund_earlier_buy_and_missing_leg_expires(
@@ -517,10 +526,15 @@ def test_benchmark_prefers_complete_eligible_series_and_preserves_cash(
         ]
         == "unavailable"
     )
+    at = START.replace(hour=21, minute=0)
     ingest(
         state,
         capsys,
-        points=(fallback.model_copy(update={"available_at": at, "level": "55"}),),
+        points=(
+            fallback.model_copy(
+                update={"available_at": at, "session_date": at.date(), "level": "55"}
+            ),
+        ),
     )
     report = call(state, capsys, "status", *clock(at))["report"]
     assert report["cash"] == "10000"
@@ -536,7 +550,11 @@ def test_benchmark_prefers_complete_eligible_series_and_preserves_cash(
         capsys,
         points=(
             opening.benchmark[0].model_copy(
-                update={"available_at": later, "level": "103"}
+                update={
+                    "available_at": later,
+                    "session_date": later.date(),
+                    "level": "103",
+                }
             ),
         ),
     )
@@ -588,3 +606,128 @@ def test_exact_fee_inclusive_cash_boundary_can_reach_full_exposure(
     report = call(state, capsys, "status", *clock(now))["report"]
     assert report["net_asset_value"] == "9996"
     assert report["exposure"] == "1"
+
+
+def test_valid_plan_after_manual_abort(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = open_book(tmp_path, capsys)
+    at = START + timedelta(minutes=1)
+    call(state, capsys, "context", *clock(at))
+    call(state, capsys, "abort-stage", "--reason", "Reassess the plan.", *clock(at))
+    at += timedelta(minutes=1)
+    stage = approve(state, capsys, at, [("AAPL", "buy", 1)])
+    assert call(state, capsys, "resume-stage", stage, *clock(at))["status"] == "sealed"
+
+
+@pytest.mark.parametrize("hour", [18, 21])
+def test_whole_close_uses_exchange_session_and_receipt_cutoff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], hour: int
+) -> None:
+    original = packet()
+    close = START.replace(hour=hour, minute=0)
+    sessions = (
+        original.sessions[0].model_copy(update={"closed_at": close}),
+        *original.sessions[1:],
+    )
+    path = tmp_path / "packet.json"
+    path.write_text(
+        original.model_copy(update={"sessions": sessions}).model_dump_json()
+    )
+    state = tmp_path / "state"
+    call(state, capsys, "open", str(path))
+    at = START + timedelta(minutes=1)
+    stage = approve(state, capsys, at, [("AAPL", "buy", 1)])
+    call(state, capsys, "resume-stage", stage, *clock(at))
+    traded = at + timedelta(minutes=1)
+    ingest(state, capsys, items=(evidence("AAPL", "trade", traded, price="100"),))
+    call(state, capsys, "settle", *clock(traded))
+    intraday = close - timedelta(minutes=1)
+    ingest(state, capsys, items=(evidence("AAPL", "close", intraday, price="200"),))
+    assert call(state, capsys, "mark", *clock(close))["status"] == "rejected"
+    received = close + timedelta(seconds=1)
+    ingest(
+        state,
+        capsys,
+        items=(evidence("AAPL", "close", close, price="102", available=received),),
+    )
+    assert call(state, capsys, "mark", *clock(received))["status"] == "marked"
+    report = call(state, capsys, "status", *clock(received))["report"]
+    assert report["net_asset_value"] == "10001"
+    assert report["benchmark_relative"]["status"] == "unavailable"
+    delayed = close + timedelta(hours=2)
+    ingest(
+        state,
+        capsys,
+        points=(
+            BenchmarkPoint.model_validate(
+                {
+                    "available_at": delayed,
+                    "session_date": close.date(),
+                    "level": "101",
+                    "series_kind": "sp500_total_return",
+                    "limitations": ("fixture",),
+                }
+            ),
+        ),
+    )
+    report = call(state, capsys, "status", *clock(delayed))["report"]
+    assert report["benchmark_relative"]["status"] == "available"
+    assert report["benchmark_relative"]["end_session"] == close.date().isoformat()
+    next_open = sessions[1].opened_at
+    assert (
+        call(state, capsys, "status", *clock(next_open))["report"][
+            "benchmark_relative"
+        ]["status"]
+        == "unavailable"
+    )
+
+
+def test_whole_outcome_keeps_settlement_evidence_and_reasons(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = open_book(tmp_path, capsys)
+    at = START + timedelta(minutes=1)
+    stage = approve(state, capsys, at, [("AAPL", "buy", 1), ("MSFT", "buy", 30)])
+    assert call(state, capsys, "resume-stage", stage, *clock(at))["status"] == "sealed"
+    traded = at + timedelta(minutes=1)
+    items = tuple(
+        evidence(symbol, "trade", traded, price="100") for symbol in ("AAPL", "MSFT")
+    )
+    ingest(state, capsys, items=items)
+    call(state, capsys, "settle", *clock(traded))
+    rows = {
+        row["symbol"]: row
+        for row in call(state, capsys, "status", *clock(traded))["context"]["decisions"]
+    }
+    for item in items:
+        row = rows[item.symbol]
+        assert row["settlement_price_evidence_id"] == item.evidence_id
+        assert row["settlement_reasons"] != row["reasons"]
+    assert rows["AAPL"]["settlement_status"] == "filled"
+    assert rows["MSFT"]["settlement_status"] == "rejected"
+
+
+def test_whole_settles_after_close_with_regular_session_print_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = open_book(tmp_path, capsys)
+    close = packet().sessions[0].closed_at
+    decided = close - timedelta(minutes=1)
+    stage = approve(state, capsys, decided, [("AAPL", "buy", 1), ("MSFT", "buy", 1)])
+    call(state, capsys, "resume-stage", stage, *clock(decided))
+    received = close + timedelta(seconds=2)
+    regular = evidence(
+        "AAPL", "trade", close - timedelta(seconds=1), price="100", available=received
+    )
+    extended = evidence(
+        "MSFT", "trade", close + timedelta(seconds=1), price="110", available=received
+    )
+    ingest(state, capsys, items=(regular, extended))
+    snapshot = call(state, capsys, "settle", *clock(received))
+    assert snapshot["report"]["cash"] == "9899"
+    assert snapshot["report"]["positions"][0]["symbol"] == "AAPL"
+    assert [row["status"] for row in snapshot["execution"]["results"]] == [
+        "filled",
+        "pending",
+    ]

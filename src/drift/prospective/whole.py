@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable, Iterable, Iterator
-from datetime import datetime
+from contextlib import nullcontext
+from datetime import date, datetime
 from pathlib import Path
 from uuid import uuid7
 
@@ -23,8 +24,10 @@ from drift.manager.book import (
     PROSPECTIVE_SEAL,
     PROSPECTIVE_STAGE,
     PROSPECTIVE_SUPERVISOR_REVIEW,
+    WHOLE_ABORT,
     Json,
     append_manager_event,
+    identity_hash,
     model_json,
     replay,
     session_for,
@@ -40,8 +43,13 @@ from drift.manager.models import (
     ResearchPacket,
     SimulationMandate,
 )
-from drift.manager.service import PortfolioManager, _pending_executions
+from drift.manager.service import (
+    PortfolioManager,
+    _pending_executions,
+    _whole_coverage_available,
+)
 from drift.memory.recorder import deterministic_memory_uuid7
+from drift.prospective import whole_market
 from drift.prospective.config import CASH, MODELS, TRADING_SYMBOLS, pilot_mandate
 
 BOOK = WHOLE_PORTFOLIO_LEDGER
@@ -62,8 +70,15 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="operation", required=True)
     commands.add_parser("open").add_argument("packet", type=Path)
     commands.add_parser("ingest").add_argument("batch", type=Path)
+    commands.add_parser("configure-live").add_argument(
+        "--start", type=date.fromisoformat
+    )
+    for name in ("prepare-live", "open-live", "collect-live", "screen"):
+        commands.add_parser(name)
+    commands.add_parser("ingest-research").add_argument("research", type=Path)
     stage = commands.add_parser("stage")
     stage.add_argument("plan", type=Path)
+    stage.add_argument("--runtime", type=Path)
     approval = commands.add_parser("review-stage")
     approval.add_argument("stage_hash")
     approval.add_argument("--actor", required=True)
@@ -106,6 +121,7 @@ def require_separate_state(state: Path, legacy_default: Path) -> None:
         or any(
             (parent / BOOK).exists()
             or (parent / "window.json").exists()
+            or whole_market.configured(parent)
             or any(
                 (parent / role / "sol.sqlite").exists()
                 for role in ("observation", "readiness")
@@ -117,15 +133,43 @@ def require_separate_state(state: Path, legacy_default: Path) -> None:
         raise ValueError(
             "whole-portfolio simulation requires a separate state directory"
         )
-    if (state / BOOK).is_symlink():
-        raise ValueError("whole-portfolio ledger must be local to its state directory")
+    if any(
+        (state / name).is_symlink()
+        for name in (BOOK, whole_market.CALENDAR, whole_market.CAPTURE)
+    ):
+        raise ValueError("whole-portfolio files must be local to their state directory")
 
 
 def run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, object]:
     """Run under the prospective state lock, separate from the v0.6 files."""
+    operation = args.operation
+    if operation == "configure-live":
+        return whole_market.configure(args.state, args.start)
+    live = whole_market.configured(args.state)
+    if live and (
+        getattr(args, "now", None) is not None or operation in {"open", "ingest"}
+    ):
+        raise ValueError(
+            "live whole books require the wall clock and verified input commands"
+        )
+    if (
+        operation
+        in {"prepare-live", "open-live", "collect-live", "ingest-research", "screen"}
+        and not live
+    ):
+        raise ValueError("configure a source-checked whole live window first")
+    with whole_market.live_scope(args.state) if live else nullcontext():
+        return _run(args, clock)
+
+
+def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, object]:
     path = args.state / BOOK
     operation = args.operation
     rules = _rules()
+    if operation == "prepare-live":
+        return whole_market.prepare(args.state)
+    if operation == "open-live":
+        return whole_market.open_live(args.state, rules)
     if operation == "open":
         packet = ResearchPacket.model_validate_json(args.packet.read_bytes())
         if CENT_BASIS_ALLOCATION not in packet.limitations:
@@ -152,18 +196,25 @@ def run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, ob
     packet, mandate, *_rest = replay(events)
     if mandate != rules:
         raise ValueError("ledger does not use the whole-portfolio mandate")
+    live = whole_market.require_live_book(args.state, packet)
     manager = PortfolioManager(ledger)
+    if live and operation in {"stage", "review-stage", "resume-stage"}:
+        from drift.prospective.window import verify_current_window
+
+        verify_current_window(args.state / whole_market.CALENDAR)
     now = clock()
     review = _latest(events, PROSPECTIVE_REVIEW)
     stage = _linked(events, PROSPECTIVE_STAGE, "review_hash", review)
     approval = _linked(events, PROSPECTIVE_SUPERVISOR_REVIEW, "stage_hash", stage)
     intent = _linked(events, PROSPECTIVE_INTENT, "approval_hash", approval)
     seal = _linked(events, PROSPECTIVE_SEAL, "intent_hash", intent)
-    aborted = _linked(events, PROSPECTIVE_EXPIRED, "review_hash", review)
+    aborted = _abort_for_review(events, review, intent)
     applying = intent is not None and seal is None and aborted is None
 
     if operation == "status":
         context = _context(manager, events, now)
+        if live:
+            context.update(whole_market.input_receipts(events, now))
         return {
             "mandate": WHOLE_PORTFOLIO_V1,
             "report": context["performance"],
@@ -183,10 +234,10 @@ def run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, ob
             raise ValueError("there is no unsealed review to abort")
         if not args.reason.strip():
             raise ValueError("an abort reason is required")
-        payload = {"review_hash": review.event_hash, "reason": args.reason}
+        payload = _abort_payload(review, intent, reason=args.reason)
         if aborted is None:
-            aborted = _append(ledger, events, PROSPECTIVE_EXPIRED, now, payload)
-        elif thaw(aborted.payload) != payload:
+            aborted = _append(ledger, events, WHOLE_ABORT, now, payload)
+        elif thaw(aborted.payload).get("reason") != args.reason:
             raise ValueError("review already aborted with a different reason")
         return {"status": "aborted", "abort_hash": aborted.event_hash}
     if operation == "resume-stage":
@@ -202,8 +253,24 @@ def run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, ob
                 }
             raise ValueError("the plan was aborted")
         return _resume(ledger, manager, events, stage, approval, intent, seal, clock)
+    if operation == "screen":
+        context = _context(manager, events, now)
+        context.update(whole_market.input_receipts(events, now))
+        return {
+            "status": "screening",
+            "context": context,
+            "instruction": (
+                "Identify material gaps and counter-theses for the book. Assess "
+                "primary releases, including point-in-time macro data when material. "
+                "Use ingest-research to admit vetted native citations."
+            ),
+        }
     if applying:
         raise ValueError("resume or abort the interrupted plan before other writes")
+    if operation == "collect-live":
+        return whole_market.collect_into(args.state, ledger, events, packet)
+    if operation == "ingest-research":
+        return whole_market.ingest_research(ledger, events, args.research, now)
     if operation == "ingest":
         batch = IngestBatch.model_validate_json(args.batch.read_bytes())
         return dict(_object(manager.ingest(batch)))
@@ -217,13 +284,32 @@ def run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, ob
             "report": manager.report(now),
         }
     _require_review_session(packet, now)
+    if live and not _whole_coverage_available(packet, events, now):
+        raise ValueError(
+            "collect current-session corporate-action coverage before review"
+        )
     if operation == "context":
         pending, _used = _pending_executions(events, now)
         barriers = sealed_actions(events, now)
         if any(leg.proposal_id in barriers for leg in pending):
             raise ValueError("settle the previous plan before exporting another review")
-        if review is None or review != events[-1] or review.timestamp != now:
+        same_session = review is not None and session_for(
+            packet, review.timestamp
+        ) == session_for(packet, now)
+        if (
+            stage is not None
+            and same_session
+            and aborted is None
+            and seal is None
+            and events[-1] in (stage, approval)
+        ):
+            raise ValueError(
+                "inspect, resume or abort the existing stage before replacing it"
+            )
+        if review is None or review != events[-1] or not same_session:
             context = _context(manager, events, now)
+            if live:
+                context.update(whole_market.input_receipts(events, now))
             review = _append(
                 ledger,
                 events,
@@ -235,7 +321,7 @@ def run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, ob
                     "model_identity": MODELS["sol"],
                 },
             )
-        return _review_output(review, packet)
+        return _review_output(review, packet, live=live)
     if review is None or aborted is not None or seal is not None:
         raise ValueError("export an active whole-portfolio review first")
     _require_review_session(packet, now, review.timestamp)
@@ -243,6 +329,16 @@ def run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, ob
         plan = PortfolioPlan.model_validate_json(args.plan.read_bytes())
         _check_plan(plan, review, mandate.allowed_symbols)
         payload = {"review_hash": review.event_hash, "plan": model_json(plan)}
+        if live:
+            if args.runtime is None:
+                raise ValueError("stage requires the native runtime receipt")
+            runtime = whole_market.PlanRuntime.model_validate_json(
+                args.runtime.read_bytes()
+            )
+            _check_runtime(runtime, plan, review, now)
+            payload["native_runtime"] = model_json(runtime)
+        elif args.runtime is not None:
+            raise ValueError("native runtime receipts are supported by live books")
         if stage is None:
             if events[-1] != review:
                 raise ValueError("review is stale; export a fresh context")
@@ -332,7 +428,9 @@ def _leg_id(review: AuditEvent, symbol: str) -> str:
     return str(deterministic_memory_uuid7(f"whole:{review.event_hash}:{symbol}"))
 
 
-def _review_output(review: AuditEvent, packet: ResearchPacket) -> dict[str, object]:
+def _review_output(
+    review: AuditEvent, packet: ResearchPacket, *, live: bool
+) -> dict[str, object]:
     body = thaw(review.payload)
     return {
         "receipt": {
@@ -354,6 +452,11 @@ def _review_output(review: AuditEvent, packet: ResearchPacket) -> dict[str, obje
             "inference. Return one PortfolioPlan."
         ),
         "plan_schema": PortfolioPlan.model_json_schema(),
+        **(
+            {"runtime_schema": whole_market.PlanRuntime.model_json_schema()}
+            if live
+            else {}
+        ),
     }
 
 
@@ -409,6 +512,22 @@ def _check_plan(
         raise ValueError("plan must cover every held position")
 
 
+def _check_runtime(
+    runtime: whole_market.PlanRuntime,
+    plan: PortfolioPlan,
+    review: AuditEvent,
+    at: datetime,
+) -> None:
+    if (
+        runtime.receipt_hash != review.event_hash
+        or runtime.plan_sha256 != identity_hash(plan)
+        or not review.timestamp <= runtime.completed_at <= at
+    ):
+        raise ValueError(
+            "native runtime does not bind this exact plan, review and completion time"
+        )
+
+
 def _ordered(plan: PortfolioPlan) -> list[PlanAction]:
     rank = {"sell": 0, "buy": 1, "hold": 2}
     return sorted(
@@ -453,16 +572,25 @@ def _resume(
         result = (
             thaw(recorded[index].payload)
             if index < len(recorded)
-            else _object(manager.propose(action, enforce_event_time=True))
+            else _object(
+                manager.propose(
+                    action, enforce_event_time=True, whole_intent_hash=intent.event_hash
+                )
+            )
         )
         if result["status"] != "accepted":
             events = ledger.verified_events()
             aborted = _append(
                 ledger,
                 events,
-                PROSPECTIVE_EXPIRED,
+                WHOLE_ABORT,
                 clock(),
-                {"review_hash": review.event_hash, "rejection": result},
+                _abort_payload(
+                    review,
+                    intent,
+                    rejection=result,
+                    rejected_decision_hash=events[-1].event_hash,
+                ),
             )
             return {
                 "status": "rejected",
@@ -541,15 +669,95 @@ def _approved_plan(events: tuple[AuditEvent, ...], intent: AuditEvent) -> Portfo
     plan = _read_plan(stage)
     if plan.receipt_hash != review.event_hash:
         raise LedgerIntegrityError("whole-portfolio plan does not bind the receipt")
+    if whole_market.is_live_open(events):
+        stage_body = thaw(stage.payload)
+        if "native_runtime" not in stage_body:
+            raise LedgerIntegrityError(
+                "live plan is missing the native runtime receipt"
+            )
+        runtime = whole_market.PlanRuntime.model_validate_json(
+            json.dumps(stage_body["native_runtime"])
+        )
+        _check_runtime(runtime, plan, review, stage.timestamp)
     return plan
 
 
-def require_plan_leg(
-    events: tuple[AuditEvent, ...], proposal: InvestmentProposal
-) -> None:
+def _abort_payload(
+    review: AuditEvent, intent: AuditEvent | None, **outcome: Json
+) -> dict[str, Json]:
+    return {
+        "version": "1",
+        "review_hash": review.event_hash,
+        "intent_hash": intent.event_hash if intent else None,
+        **outcome,
+    }
+
+
+def _abort_for_review(
+    events: tuple[AuditEvent, ...], review: AuditEvent | None, intent: AuditEvent | None
+) -> AuditEvent | None:
+    abort = _linked(events, WHOLE_ABORT, "review_hash", review)
+    if abort is None:
+        # The initial whole-book candidate stored aborts under the pilot type.
+        return _linked(events, PROSPECTIVE_EXPIRED, "review_hash", review)
+    body = thaw(abort.payload)
+    reason = body.get("reason")
+    rejection = body.get("rejection")
+    preceding = events[events.index(abort) - 1]
+    if (
+        body.get("version") != "1"
+        or body.get("intent_hash") != (intent.event_hash if intent else None)
+        or review is None
+        or events.index(abort) <= events.index(intent or review)
+        or not (
+            (
+                isinstance(reason, str)
+                and bool(reason.strip())
+                and rejection is None
+                and "rejected_decision_hash" not in body
+            )
+            or (
+                reason is None
+                and intent is not None
+                and isinstance(rejection, dict)
+                and rejection.get("status") == "rejected"
+                and body.get("rejected_decision_hash") == preceding.event_hash
+                and preceding.event_type == DECISION
+                and thaw(preceding.payload).get("status") == "rejected"
+                and thaw(preceding.payload).get("reasons") == rejection.get("reasons")
+            )
+        )
+    ):
+        raise LedgerIntegrityError("invalid whole-portfolio abort record")
+    return abort
+
+
+def _open_intent(events: tuple[AuditEvent, ...]) -> AuditEvent | None:
     intent = _latest(events, PROSPECTIVE_INTENT)
-    if intent is None:
-        raise ValueError("whole-portfolio decisions require an approved plan")
+    if intent is None or _linked(events, PROSPECTIVE_SEAL, "intent_hash", intent):
+        return None
+    plan = _approved_plan(events, intent)
+    review = events[events.index(intent) - 3]
+    assert plan.receipt_hash == review.event_hash
+    return None if _abort_for_review(events, review, intent) else intent
+
+
+def require_uninterrupted(events: tuple[AuditEvent, ...]) -> None:
+    """Reserve the in-flight ledger suffix for an exact plan resume or abort."""
+    if _open_intent(events) is not None:
+        raise ValueError("resume or abort the interrupted plan before other writes")
+
+
+def require_plan_leg(
+    events: tuple[AuditEvent, ...],
+    proposal: InvestmentProposal,
+    intent_hash: str | None,
+) -> None:
+    intent = _open_intent(events)
+    if intent is None or intent_hash != intent.event_hash:
+        raise ValueError(
+            "whole-portfolio decisions require an approved plan and its intent"
+        )
     plan = _approved_plan(events, intent)
     decisions = _decisions_after_intent(events, intent, plan, complete=False)
     if len(decisions) < len(plan.actions):

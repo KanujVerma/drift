@@ -161,6 +161,7 @@ class Collection:
     trades: tuple[Trade, ...] = ()
     trade_invalidations: tuple[TradeInvalidation, ...] = ()
     dispute_facts: tuple[Fact, ...] = ()
+    benchmark_session_date: date | None = None
 
 
 def load_suggestions(path: Path) -> tuple[UserSuggestion, ...]:
@@ -649,6 +650,7 @@ def collect_live(
     trade_requests: tuple[tuple[str, datetime], ...] = (),
     benchmark_after: datetime | None = None,
     excluded_trades: frozenset[str] = frozenset(),
+    session_bound_benchmark: bool = False,
 ) -> Collection:
     """Fetch the current public inputs. Network errors become gaps."""
     from drift.historical.sources import (
@@ -836,7 +838,13 @@ def collect_live(
                 gaps.append(f"{symbol} headlines: {exc}")
     for identity in _conflicting_fact_ids(facts):
         gaps.append(f"companyfacts conflicting rows omitted: {identity}")
-    level, kind, limitation, bench_gap, benchmark_fetched_at = _benchmark(now)
+    benchmark_day = None
+    if session_bound_benchmark:
+        level, kind, limitation, bench_gap, benchmark_fetched_at, benchmark_day = (
+            _benchmark_with_session(now, require_publisher_close=True)
+        )
+    else:
+        level, kind, limitation, bench_gap, benchmark_fetched_at = _benchmark(now)
     collected_at = benchmark_fetched_at
     if bench_gap is not None:
         gaps.append(bench_gap)
@@ -858,6 +866,7 @@ def collect_live(
         benchmark_kind=kind,
         benchmark_limitation=limitation,
         benchmark_fetched_at=benchmark_fetched_at,
+        benchmark_session_date=benchmark_day,
         gaps=tuple(gaps),
         sources=tuple(sources),
         splits=tuple(split_rows.values()),
@@ -1284,6 +1293,7 @@ def benchmark_point(collection: Collection) -> BenchmarkPoint | None:
     kind = _benchmark_kind(collection.benchmark_kind)
     return BenchmarkPoint(
         available_at=collection.benchmark_fetched_at.astimezone(UTC),
+        session_date=collection.benchmark_session_date,
         level=collection.benchmark_level,
         limitations=(collection.benchmark_limitation,),
         series_kind=kind,
@@ -1353,6 +1363,15 @@ def _fact_time(filed: str, when: datetime) -> datetime | None:
 def _benchmark(
     pinned: datetime | None,
 ) -> tuple[str | None, str, str, str | None, datetime]:
+    level, kind, limitation, gap, received, _ = _benchmark_with_session(pinned)
+    return level, kind, limitation, gap, received
+
+
+def _benchmark_with_session(
+    pinned: datetime | None,
+    *,
+    require_publisher_close: bool = False,
+) -> tuple[str | None, str, str, str | None, datetime, date | None]:
     url = (
         "https://query1.finance.yahoo.com/v8/finance/chart/"
         "%5ESP500TR?interval=1d&range=1mo"
@@ -1360,7 +1379,9 @@ def _benchmark(
     payload, error, received = _read_json(url, pinned)
     if error is None:
         bars = yahoo_bars("SP500TR", payload)
-        usable = [bar for bar in bars if _close_is_final(bar, received)]
+        usable = _completed_benchmark_bars(
+            bars, payload, received, require_publisher_close
+        )
         if usable:
             level = usable[-1].close_price
             assert level is not None
@@ -1373,6 +1394,7 @@ def _benchmark(
                 ),
                 None,
                 received,
+                bar_session_day(usable[-1].observed_at),
             )
     spy, spy_error, received = _read_json(
         "https://query1.finance.yahoo.com/v8/finance/chart/SPY?interval=1d&range=5d",
@@ -1380,7 +1402,7 @@ def _benchmark(
     )
     if spy_error is None:
         bars = yahoo_bars("SPY", spy)
-        usable = [bar for bar in bars if _close_is_final(bar, received)]
+        usable = _completed_benchmark_bars(bars, spy, received, require_publisher_close)
         if usable:
             level = usable[-1].close_price
             assert level is not None
@@ -1393,6 +1415,7 @@ def _benchmark(
                 ),
                 "^SP500TR was unavailable; benchmark is a SPY price substitute",
                 received,
+                bar_session_day(usable[-1].observed_at),
             )
     detail = error or spy_error or "no benchmark bar"
     return (
@@ -1401,7 +1424,40 @@ def _benchmark(
         "no benchmark level",
         f"benchmark: {detail}",
         received,
+        None,
     )
+
+
+def _completed_benchmark_bars(
+    bars: tuple[Bar, ...],
+    payload: object,
+    received: datetime,
+    require_publisher_close: bool,
+) -> list[Bar]:
+    publisher_time = None
+    if require_publisher_close and isinstance(payload, dict):
+        chart = payload.get("chart")
+        results = chart.get("result") if isinstance(chart, dict) else None
+        first = results[0] if isinstance(results, list) and results else None
+        meta = first.get("meta") if isinstance(first, dict) else None
+        stamp = meta.get("regularMarketTime") if isinstance(meta, dict) else None
+        if isinstance(stamp, int) and not isinstance(stamp, bool):
+            try:
+                publisher_time = datetime.fromtimestamp(stamp, UTC)
+            except OverflowError, OSError, ValueError:
+                pass
+    return [
+        bar
+        for bar in bars
+        if _close_is_final(bar, received)
+        and (
+            not require_publisher_close
+            or publisher_time is not None
+            and session_close_utc(bar_session_day(bar.observed_at))
+            <= publisher_time
+            <= received
+        )
+    ]
 
 
 def _close_is_final(bar: Bar, when: datetime) -> bool:

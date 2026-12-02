@@ -30,6 +30,7 @@ PROSPECTIVE_SEAL_REQUIRED = (
     "prospective pilot decisions require a durable execution seal"
 )
 WHOLE_PORTFOLIO_V1 = "supervised whole-portfolio simulation v1"
+WHOLE_LIVE = "whole-portfolio-live-v1"
 WHOLE_PORTFOLIO_LEDGER = "whole-portfolio-v1.sqlite"
 PROSPECTIVE_READINESS = "prospective readiness drill; not an observation"
 CENT_BASIS_ALLOCATION = (
@@ -101,6 +102,7 @@ class EvidenceItem(FrozenModel):
     limitations: tuple[NonBlankStr, ...] = Field(min_length=1)
     summary: NonBlankStr
     source_label: NonBlankStr
+    source_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
     price: str | None = None
     price_role: Literal["close", "trade"] | None = None
 
@@ -184,6 +186,9 @@ class BenchmarkPoint(FrozenModel):
 
     available_at: UTCDateTime
     level: str
+    session_date: date | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     limitations: tuple[NonBlankStr, ...] = Field(min_length=1)
     series_kind: Literal[
         "unspecified",

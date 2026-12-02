@@ -17,7 +17,7 @@ from pathlib import Path
 
 from drift.errors import LedgerIntegrityError
 from drift.manager.service import ManagerError
-from drift.prospective import whole
+from drift.prospective import whole, whole_market
 from drift.prospective.collect import Collection, collect_live, load_suggestions
 from drift.prospective.config import (
     active_models,
@@ -155,7 +155,7 @@ def _run(args: argparse.Namespace) -> dict[str, object]:
         with pilot_lock(args.state):
             return whole.run(args, lambda: _moment(getattr(args, "now", None)))
     if any(
-        (candidate / whole.BOOK).exists()
+        (candidate / whole.BOOK).exists() or whole_market.configured(candidate)
         for candidate in (args.state, *args.state.parents)
     ):
         raise ValueError("use the whole command for this simulation state")

@@ -36,6 +36,8 @@ from drift.evaluator.portfolio import PortfolioAccountingKernel, initial_portfol
 from drift.ledger.interface import AuditEventDraft, Ledger
 from drift.manager.models import (
     CENT_BASIS_ALLOCATION,
+    WHOLE_LIVE,
+    WHOLE_PORTFOLIO_V1,
     BenchmarkPoint,
     EvidenceItem,
     ResearchPacket,
@@ -60,6 +62,9 @@ PROSPECTIVE_REVIEW = "manager.prospective_review"
 PROSPECTIVE_INTENT = "manager.prospective_intent"
 PROSPECTIVE_SEAL = "manager.prospective_seal"
 PROSPECTIVE_EXPIRED = "manager.prospective_expired"
+WHOLE_ABORT = "manager.whole_abort_v1"
+WHOLE_MARKET = "manager.whole_market_v1"
+WHOLE_RESEARCH = "manager.whole_research_v1"
 PROSPECTIVE_CA_STATUS = "manager.prospective_corporate_action_status"
 PROSPECTIVE_REQUEST_ATTEMPT = "manager.prospective_request_attempt"
 PROSPECTIVE_REQUEST_COMPLETION = "manager.prospective_request_completion"
@@ -444,7 +449,7 @@ def packet_through(
     evidence: list[EvidenceItem] = []
     benchmark: list[BenchmarkPoint] = []
     for event in events[1:]:
-        if event.event_type != INGEST:
+        if event.event_type not in (INGEST, WHOLE_MARKET, WHOLE_RESEARCH):
             continue
         if until is not None:
             later = event.timestamp > until if inclusive else event.timestamp >= until
@@ -496,6 +501,14 @@ def replay(
             message = "ledger event belongs to a different book"
             raise LedgerIntegrityError(message)
         payload = thaw(event.payload)
+        if event.event_type in {WHOLE_MARKET, WHOLE_RESEARCH, WHOLE_ABORT}:
+            if WHOLE_PORTFOLIO_V1 not in mandate.acknowledgements or (
+                event.event_type != WHOLE_ABORT and WHOLE_LIVE not in packet.limitations
+            ):
+                raise LedgerIntegrityError(
+                    "whole-portfolio event belongs to an incompatible book"
+                )
+            continue
         if event.event_type == INGEST:
             continue
         if event.event_type == DECISION and payload.get("status") != "accepted":
