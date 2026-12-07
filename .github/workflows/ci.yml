@@ -1,9 +1,3 @@
-# Canonical verification gate (issue #48).
-#
-# CI observes repository truth; it never repairs it. This workflow never
-# regenerates fixtures, never updates replay baselines, never commits and never
-# pushes. The interpreter is read only from .python-version, the same pin uv
-# use locally. Historical replays require their original revision and inputs.
 name: ci
 
 on:
@@ -23,11 +17,6 @@ jobs:
     name: canonical verification gate
     runs-on: ubuntu-latest
     timeout-minutes: 240
-    env:
-      # Every uv command must use uv.lock exactly as committed.
-      UV_LOCKED: "1"
-      # Use a uv-managed CPython build, never an ambient system interpreter.
-      UV_PYTHON_PREFERENCE: only-managed
     steps:
       - name: Check out the full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,18 +46,12 @@ jobs:
               default_branch = os.environ.get("DEFAULT_BRANCH", "")
               sha_pattern = r"[0-9a-f]{40}"
 
-              # The checkout is GitHub's synthetic PR merge commit. Its first
-              # parent is the base version ACTUALLY tested by this workflow,
-              # which may be newer than the PR event's recorded base SHA.
-              # Never trust an arbitrary checkout or a caller-chosen diff base.
               if not (
                   re.fullmatch(sha_pattern, event_base)
                   and re.fullmatch(sha_pattern, event_head)
               ):
                   print("Missing/invalid PR identity: full verification required")
               elif base_ref != "main" or default_branch != "main":
-                  # Non-main target branches may be mutable by PR authors.
-                  # Never skip full checks for newly added code in their base.
                   print("Untrusted PR base branch: full verification required")
               else:
                   parents = subprocess.check_output(
@@ -125,56 +108,20 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Provision the interpreter pinned in .python-version
-        run: |
-          echo "interpreter pin: $(cat .python-version)"
-          if ! uv python install; then
-            echo "PINNED_REPLAY_ENVIRONMENT_ARTIFACT_UNAVAILABLE the interpreter pinned in .python-version could not be provisioned"
-            exit 1
-          fi
-
-      - name: Sync the locked environment without upgrades
-        run: uv sync --locked
-
-      - name: Print and verify interpreter identity
-        if: steps.scope.outputs.docs_only != 'true'
-        run: |
-          uv run python -c "import sys; print(sys.version); print(sys.executable)"
-          uv run python -c "import pathlib, sys; assert sys.version.split()[0] == pathlib.Path('.python-version').read_text().strip()"
-
-      - name: Test Drift ChatGPT sign-in
-        if: steps.scope.outputs.docs_only != 'true'
-        working-directory: tools/chatgpt-signin
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm test
-
-      - name: uv run pytest
-        if: steps.scope.outputs.docs_only != 'true'
-        run: uv run pytest
-
-      - name: uv run ruff check .
-        run: uv run ruff check .
-
-      - name: uv run ruff format --check .
-        run: uv run ruff format --check .
-
-      - name: uv run mypy src tests
-        if: steps.scope.outputs.docs_only != 'true'
-        run: uv run mypy src tests
-
-      - name: uv build
-        if: steps.scope.outputs.docs_only != 'true'
-        run: uv build
-
-      - name: git diff --check
-        run: git diff --check
-
-      - name: git diff --check against the pull request base
-        if: github.event_name == 'pull_request'
+      - name: Verify Drift
+        shell: bash
         env:
-          BASE_SHA: ${{ steps.scope.outputs.diff_base || github.event.pull_request.base.sha }}
-        run: git diff --check "$BASE_SHA" HEAD
+          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
+          DIFF_BASE: ${{ steps.scope.outputs.diff_base || github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ! git cat-file -e "${DIFF_BASE}^{commit}" 2>/dev/null; then
+            DIFF_BASE="$(git rev-parse HEAD^1)"
+          fi
+          mode=--full
+          if [[ "$DOCS_ONLY" == true ]]; then
+            mode=--docs-only
+          fi
+          ./scripts/verify "$mode" --base "$DIFF_BASE"
 
       - name: Verify CI changed no tracked file
         run: |

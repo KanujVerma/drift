@@ -52,23 +52,11 @@ economics are related but distinct measures.
   accepts timestamped local inputs and a structured buy, sell, or hold
   proposal, checks it against the current book and an explicit simulation-only
   mandate, and applies eligible fills through the portfolio accounting kernel.
-  A hold with no cited evidence is a recorded abstention and does not weaken
-  buy or sell checks. Cited-price books still fill at the cited observation.
-  `post_decision_execution` books record the decision first and fill only from
-  a trade observation whose observation time and availability time are both
-  later. Return ratios that do not terminate in the portfolio decimal context
-  are reported half-even at 12 decimal places and marked inexact. Benchmark
-  series are labeled; an unlabeled or price-only series is not called S&P 500
-  total return. State is stored in the retained SQLite ledger. Later inputs
-  are appended with `ingest` and stay invisible until their availability time.
-  [V02](V02.md) is the prospective single-Sol workflow on that cycle;
-  historical paired windows retain their existing behavior.
-  [HISTORICAL](HISTORICAL.md) replays the same cycle on past prices in a
-  separate directory and does not write the prospective ledgers.
-  [RESEARCH](RESEARCH.md) is a separate isolated book: a configured research
-  universe, a deterministic screen, and a compact decision prompt. Research
-  membership is not trading authorization, and screening does not submit an
-  order. It does not change the prospective calendar, ledgers, or mandate.
+  [V02](V02.md) describes the prospective single-Sol workflow.
+  [Whole-portfolio simulation](WHOLE_PORTFOLIO.md) uses a separate book.
+  [HISTORICAL](HISTORICAL.md) replays opens and closes in isolated state.
+  [RESEARCH](RESEARCH.md) uses its own screen, book and decision prompt.
+  Research membership grants no trading authority.
   The cycle does
   not call M1d
   observation validation ([#135](https://github.com/KanujVerma/drift/issues/135)),
@@ -96,7 +84,6 @@ economics are related but distinct measures.
   inventories and supporting replay-baseline records. The full historical replay
   code, tests and fixtures remain in Git history; replay requires the original
   revision, environment and inputs and is not demonstrated by this reset.
-  [`.python-version`](../.python-version) and the root lock remain unchanged.
 - The standalone `tools/stage1-statistics` worker and its separate lock remain
   solely to preserve that pin; it is not part of the product package or retained
   validation. Its retirement or reuse needs a separate decision.

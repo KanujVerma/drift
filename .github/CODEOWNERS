@@ -1,0 +1,5 @@
+/.github/CODEOWNERS @KanujVerma
+/.github/workflows/ @KanujVerma
+/.verification/ @KanujVerma
+/scripts/verify* @KanujVerma
+/scripts/verify_offline/ @KanujVerma

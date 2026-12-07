@@ -30,21 +30,10 @@ tests, fixtures and technical documents remain in Git history.
 
 ## Development
 
-The package requires Python 3.14 or newer. Development uses the exact version
-in [`.python-version`](.python-version) and the committed `uv.lock`. Historical
-replay requires its original revision, environment and inputs; it is not part
-of the retained test suite. With [uv](https://docs.astral.sh/uv/) installed:
+Install [uv](https://docs.astral.sh/uv/) and run `./scripts/verify` from
+the checkout. It uses the pinned interpreter and lockfile and writes JSON
+proof for offline CLI journeys. The [feature map](.verification/feature-map.json)
+lists the commands and expected outcomes. Use `./scripts/verify --full`
+with Node.js and npm for the complete local CI gate.
 
-```bash
-uv sync --locked --dev
-uv run pytest
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy src tests
-uv build
-uv run python -m drift.manager --help
-```
-
-Choose verification proportionate to the change and report what actually ran.
-The existing GitHub Actions workflow runs the applicable hosted checks; a
-passing check is not source qualification or operational authorization.
+Archived replay baselines require their original revision, environment and inputs.
