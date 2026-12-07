@@ -1,0 +1,213 @@
+import ast
+import io
+import re
+import subprocess
+import tokenize
+from collections import Counter
+from collections.abc import Iterator
+from importlib.util import resolve_name
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+CORE = frozenset({"domain", "evaluator", "ledger", "risk", "serialization"})
+APPLICATIONS = (
+    "drift.manager",
+    "drift.prospective",
+    "drift.historical",
+    "drift.research",
+)
+RETIRED = (
+    "drift.adapters",
+    "drift.agent.gemini_agent",
+    "drift.canary",
+    "drift.execution",
+    "drift.shadow",
+)
+PROVIDER_IO = ("httpx", "openai", "requests", "socket", "urllib.request")
+TEXT_COMMENTS = {
+    ".sh": re.compile(r"^\s*(#.*)$"),
+    ".ts": re.compile(r"^\s*(//.*|/\*.*|\*.*)$"),
+    ".yaml": re.compile(r"^\s*(#.*)$"),
+    ".yml": re.compile(r"^\s*(#.*)$"),
+}
+INVARIANT = re.compile(
+    r"INVARIANT: (tests/[\w/.-]+\.py::test_\w+|https://[^\s]+) - \S.*"
+)
+LINK = re.compile(r"\]\(\s*(?:<([^>\n]+)>|([^\s()]+))(?:\s+\"[^\"]*\")?\s*\)")
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.check_output(("git", *args), cwd=root, text=True)
+
+
+def paths(root: Path, *args: str) -> list[Path]:
+    return [Path(name) for name in git(root, *args, "-z").split("\0") if name]
+
+
+def source_comments(path: Path, source: str) -> Iterator[tuple[int, str]]:
+    if path.suffix == ".py":
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.COMMENT:
+                yield token.start[0], token.string
+    elif pattern := TEXT_COMMENTS.get(path.suffix) or (
+        TEXT_COMMENTS[".sh"] if path == Path("scripts/verify") else None
+    ):
+        for line, text in enumerate(source.splitlines(), start=1):
+            if match := pattern.fullmatch(text):
+                yield line, match[1]
+
+
+def valid_invariant(root: Path, comment: str) -> bool:
+    body = comment.lstrip("#/* ").removesuffix("*/").rstrip()
+    match = INVARIANT.fullmatch(body)
+    if match is None or len(body) > 120:
+        return False
+    anchor = match[1]
+    if anchor.startswith("https://"):
+        url = urlsplit(anchor)
+        return bool(url.hostname and url.path not in ("", "/"))
+    filename, _, name = anchor.partition("::")
+    target = (root / filename).resolve()
+    return (
+        target.is_relative_to(root / "tests")
+        and target.is_file()
+        and any(
+            isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            and node.name == name
+            for node in ast.walk(ast.parse(target.read_bytes()))
+        )
+    )
+
+
+def comment_violations(
+    root: Path, base: str, tracked: list[Path], changed: set[Path]
+) -> Iterator[str]:
+    for path in sorted(set(tracked) | changed):
+        if not (root / path).is_file() or (
+            path.suffix not in {".py", *TEXT_COMMENTS}
+            and path != Path("scripts/verify")
+        ):
+            continue
+        source = (root / path).read_text(encoding="utf-8")
+        if path not in changed:
+            if "INVARIANT:" in source:
+                for line, comment in source_comments(path, source):
+                    if "INVARIANT:" in comment and not valid_invariant(root, comment):
+                        yield (
+                            f"{path}:{line}: INVARIANT must reference a current test "
+                            "or external rule"
+                        )
+            continue
+        previous = subprocess.run(
+            ["git", "show", f"{base}:{path.as_posix()}"],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        existing = Counter(
+            comment for _, comment in source_comments(path, previous.stdout)
+        )
+        for line, comment in source_comments(path, source):
+            if line == 1 and comment.startswith("#!"):
+                continue
+            if existing[comment] and "INVARIANT:" not in comment:
+                existing[comment] -= 1
+                continue
+            if not valid_invariant(root, comment):
+                yield (
+                    f"{path}:{line}: remove the comment or use a short "
+                    "INVARIANT: tests/path.py::test_name - reason "
+                    "(or link to the external protocol rule)"
+                )
+
+
+def import_targets(node: ast.Import | ast.ImportFrom, package: str) -> Iterator[str]:
+    if isinstance(node, ast.Import):
+        yield from (alias.name for alias in node.names)
+    if isinstance(node, ast.ImportFrom):
+        module = node.module or ""
+        if node.level:
+            module = resolve_name("." * node.level + module, package)
+        for alias in node.names:
+            yield f"{module}.{alias.name}"
+
+
+def import_violations(root: Path) -> Iterator[str]:
+    for path in sorted((root / "src/drift").rglob("*.py")):
+        relative = path.relative_to(root / "src")
+        package = ".".join(relative.parent.parts)
+        banned: tuple[str, ...] = RETIRED
+        if len(relative.parts) > 2 and relative.parts[1] in CORE:
+            banned += APPLICATIONS + PROVIDER_IO
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            if not isinstance(node, ast.Import | ast.ImportFrom):
+                continue
+            for target in import_targets(node, package):
+                if any(
+                    target == name or target.startswith(f"{name}.") for name in banned
+                ):
+                    yield (
+                        f"src/{relative}:{node.lineno}: {target} crosses the offline "
+                        "dependency boundary. Use a core model or pass supplied data."
+                    )
+
+
+def documentation_violations(
+    root: Path, tracked: list[Path], changed: list[Path]
+) -> Iterator[str]:
+    modified = set(changed)
+    for path in sorted(set(tracked) | modified):
+        if (
+            path.suffix not in {".md", ".mdc"}
+            or path.parts[0]
+            not in {
+                "AGENTS.md",
+                "README.md",
+                "docs",
+                ".agents",
+                ".claude",
+                ".cursor",
+            }
+            or not (root / path).is_file()
+        ):
+            continue
+        fence = ""
+        for number, line in enumerate((root / path).read_text().splitlines(), start=1):
+            if path in modified and "\N{EM DASH}" in line:
+                yield f"{path}:{number}: replace the em dash with ordinary punctuation"
+            marker = line.lstrip()[:3]
+            if marker in ("```", "~~~"):
+                fence = "" if fence == marker else fence or marker
+                continue
+            if fence:
+                continue
+            for match in LINK.finditer(line):
+                link = urlsplit(match[1] or match[2])
+                if (
+                    link.scheme
+                    or link.netloc
+                    or not link.path
+                    or link.path.startswith("/")
+                ):
+                    continue
+                destination = (root / path.parent / unquote(link.path)).resolve()
+                if not destination.is_relative_to(root) or not destination.exists():
+                    yield f"{path}:{number}: missing repository link target {link.path}"
+
+
+def check_repository(root: Path, base: str) -> dict[str, list[str]]:
+    changed = paths(root, "diff", "--name-only", "--no-renames", base)
+    changed += paths(root, "ls-files", "--others", "--exclude-standard")
+    tracked = paths(root, "ls-files")
+    router = (root / "AGENTS.md").read_text(encoding="utf-8").splitlines()
+    return {
+        "root-router-budget": (
+            [f"AGENTS.md has {len(router)} lines. Keep the router under 80 lines."]
+            if len(router) >= 80
+            else []
+        ),
+        "comment-ratchet": list(comment_violations(root, base, tracked, set(changed))),
+        "offline-import-boundary": list(import_violations(root)),
+        "documentation-targets": list(documentation_violations(root, tracked, changed)),
+    }

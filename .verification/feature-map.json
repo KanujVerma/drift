@@ -1,0 +1,194 @@
+{
+  "schema_version": 1,
+  "fixture_kind": "synthetic-offline",
+  "flows": {
+    "manager-causal-settlement": {
+      "created": ["book.sqlite"],
+      "unchanged": ["packet.json", "mandate.json", "proposal.json"],
+      "commands": [
+        {
+          "id": "open",
+          "module": "manager",
+          "args": ["open", "--ledger", "book.sqlite", "--packet", "packet.json", "--mandate", "mandate.json"],
+          "invariant": "Open a fresh simulation book from explicit local inputs.",
+          "exit_code": 0,
+          "stdout": {"status": "opened"}
+        },
+        {
+          "id": "point-in-time-context",
+          "module": "manager",
+          "args": ["context", "--ledger", "book.sqlite", "--as-of", "2026-01-05T16:00:00Z"],
+          "invariant": "The decision sees the earlier inputs and no next-day price evidence.",
+          "exit_code": 0,
+          "stdout": {
+            "evidence": [
+              {"evidence_id": "ev-fund"},
+              {"evidence_id": "ev-close"},
+              {"evidence_id": "ev-news"},
+              {"evidence_id": "ev-early-trade"}
+            ],
+            "book": {"cash": "10000", "holdings": []}
+          }
+        },
+        {
+          "id": "propose",
+          "module": "manager",
+          "args": ["propose", "--ledger", "book.sqlite", "--proposal", "proposal.json"],
+          "invariant": "Accept a cited buy proposal without spending cash or filling on the cited close.",
+          "exit_code": 0,
+          "stdout": {"status": "accepted", "fill": null, "snapshot": {"cash": "10000", "holdings": []}}
+        },
+        {
+          "id": "wait-for-post-decision-trade",
+          "module": "manager",
+          "args": ["execute", "--ledger", "book.sqlite", "--as-of", "2026-01-05T17:00:00Z"],
+          "invariant": "A trade before the decision and a trade unavailable at the cutoff cannot fill.",
+          "exit_code": 0,
+          "stdout": {"status": "pending", "snapshot": {"cash": "10000", "holdings": []}}
+        },
+        {
+          "id": "settle",
+          "module": "manager",
+          "args": ["execute", "--ledger", "book.sqlite", "--as-of", "2026-01-06T15:00:00Z"],
+          "invariant": "The eligible later trade fills ten simulated shares at 101 with a fee of 1.",
+          "exit_code": 0,
+          "stdout": {
+            "status": "filled",
+            "results": [
+              {"status": "filled", "fill": {"price_evidence_id": "ev-tue-open", "fill_price": "101", "quantity": 10, "transaction_costs": "1"}}
+            ],
+            "snapshot": {"cash": "8989", "cumulative_transaction_costs": "1"}
+          }
+        },
+        {
+          "id": "retry-settlement",
+          "module": "manager",
+          "args": ["execute", "--ledger", "book.sqlite", "--as-of", "2026-01-06T15:30:00Z"],
+          "invariant": "Retrying a settled proposal records no second fill.",
+          "exit_code": 0,
+          "stdout": {"status": "idle", "results": []}
+        },
+        {
+          "id": "recover-report",
+          "module": "manager",
+          "args": ["report", "--ledger", "book.sqlite", "--as-of", "2026-01-06T15:30:00Z"],
+          "invariant": "A new process recovers one position and fee-inclusive basis from SQLite.",
+          "exit_code": 0,
+          "stdout": {"cash": "8989", "positions": [{"symbol": "ACME", "quantity": 10, "cost_basis": "1011"}]}
+        }
+      ]
+    },
+    "pilot-status": {
+      "absent": ["state/observation/sol.sqlite", "state/observation/terra.sqlite", "state/readiness/sol.sqlite", "state/readiness/terra.sqlite", "state/window.json"],
+      "commands": [
+        {
+          "id": "status-before-configuration",
+          "module": "prospective",
+          "args": ["--state", "state", "status", "--role", "observation", "--now", "2026-12-01T14:31:00Z"],
+          "invariant": "A fresh prospective book reports zero completed sessions and an unconfigured window.",
+          "exit_code": 0,
+          "stdout": {"status": {"window_configuration": "not_configured", "completed_session_count": 0, "reports": {"sol": "missing"}}}
+        },
+        {
+          "id": "daily-without-window",
+          "module": "prospective",
+          "args": ["--state", "state", "daily", "--role", "observation", "--now", "2026-12-01T14:31:00Z"],
+          "invariant": "Daily observation without a source-checked window opens no book and attempts no collection.",
+          "exit_code": 0,
+          "stdout": {"status": "window_not_configured"}
+        }
+      ]
+    },
+    "whole-portfolio": {
+      "created": ["state/whole-portfolio-v1.sqlite"],
+      "absent": ["state/observation", "state/readiness"],
+      "unchanged": ["packet.json"],
+      "commands": [
+        {
+          "id": "open",
+          "module": "prospective",
+          "args": ["--state", "state", "whole", "open", "packet.json"],
+          "invariant": "The whole-portfolio command opens a separate simulation book from a local packet.",
+          "exit_code": 0,
+          "stdout": {"status": "opened"}
+        },
+        {
+          "id": "read-context",
+          "module": "prospective",
+          "args": ["--state", "state", "whole", "context", "--now", "2026-12-01T14:31:00Z"],
+          "invariant": "A fresh review reads the persisted cash-only book.",
+          "exit_code": 0,
+          "stdout": {"context": {"book": {"cash": "10000", "holdings": []}}}
+        },
+        {
+          "id": "settle-without-a-plan",
+          "module": "prospective",
+          "args": ["--state", "state", "whole", "settle", "--now", "2026-12-01T14:31:00Z"],
+          "invariant": "Without a sealed plan, settlement produces no fills.",
+          "exit_code": 0,
+          "stdout": {"execution": {"status": "idle", "results": []}}
+        },
+        {
+          "id": "reject-pilot-command-on-whole-book",
+          "module": "prospective",
+          "args": ["--state", "state", "status", "--role", "observation", "--now", "2026-12-01T14:31:00Z"],
+          "invariant": "The single-symbol pilot refuses the whole-portfolio state directory.",
+          "exit_code": 2,
+          "stderr_contains": "use the whole command for this simulation state"
+        }
+      ]
+    },
+    "historical-replay": {
+      "absent": ["pilot/child", "history/bullish"],
+      "unchanged": ["history/criteria.json", "pilot/window.json"],
+      "commands": [
+        {
+          "id": "report-frozen-window",
+          "module": "historical",
+          "args": ["--state", "history", "report"],
+          "invariant": "The report reads frozen criteria and labels a book with no prior review as not started.",
+          "exit_code": 0,
+          "stdout": {"books": {"bullish/memory/sol": "not_started"}, "criteria": {"windows": {"bullish": {"days": ["2024-06-03", "2024-06-04"]}}}}
+        },
+        {
+          "id": "refuse-pilot-state",
+          "module": "historical",
+          "args": ["--state", "pilot/child", "report"],
+          "invariant": "Historical replay refuses a descendant of a prospective state directory before opening books.",
+          "exit_code": 2,
+          "stderr_contains": "historical state cannot be placed inside a prospective directory"
+        }
+      ]
+    },
+    "research-evidence": {
+      "absent": ["pilot/child", "discovery/book.sqlite"],
+      "unchanged": ["discovery/receipt.json", "discovery/cache.json", "pilot/window.json"],
+      "commands": [
+        {
+          "id": "visible-at-decision",
+          "module": "research",
+          "args": ["--state", "discovery", "detail", "--symbol", "ACME", "--kind", "fundamental"],
+          "invariant": "Detail displays the row received by the decision cutoff and filters the later receipt.",
+          "exit_code": 0,
+          "stdout": {"rows": [{"evidence_id": "received-filing"}]}
+        },
+        {
+          "id": "late-receipt-refused-by-id",
+          "module": "research",
+          "args": ["--state", "discovery", "detail", "--evidence-id", "later-filing"],
+          "invariant": "An explicit ID cannot bypass the point-in-time evidence filter.",
+          "exit_code": 2,
+          "stderr_contains": "evidence later-filing is not in the discovery cache"
+        },
+        {
+          "id": "refuse-pilot-state",
+          "module": "research",
+          "args": ["--state", "pilot/child", "detail", "--symbol", "ACME"],
+          "invariant": "Discovery cannot reuse a prospective state directory.",
+          "exit_code": 2,
+          "stderr_contains": "historical state cannot be placed inside a prospective directory"
+        }
+      ]
+    }
+  }
+}

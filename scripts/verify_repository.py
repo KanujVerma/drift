@@ -1,0 +1,296 @@
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from verify_policy import check_repository, git
+
+ROOT = Path(__file__).resolve().parents[1]
+VERIFICATION = ROOT / ".verification"
+Slug = Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]*$")]
+Text = Annotated[str, Field(min_length=1)]
+Module = Literal["manager", "prospective", "historical", "research"]
+
+
+class Contract(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+
+class Command(Contract):
+    id: Slug
+    module: Module
+    args: Annotated[list[Text], Field(min_length=1)]
+    invariant: Text
+
+
+class Success(Command):
+    exit_code: Literal[0]
+    stdout: Annotated[dict[str, JsonValue], Field(min_length=1)]
+
+
+class Refusal(Command):
+    exit_code: Literal[2, 3]
+    stderr_contains: Text
+
+
+class Flow(Contract):
+    commands: Annotated[list[Success | Refusal], Field(min_length=1)]
+    created: list[Text] = Field(default_factory=list)
+    absent: list[Text] = Field(default_factory=list)
+    unchanged: list[Text] = Field(default_factory=list)
+
+
+class FeatureMap(Contract):
+    schema_version: Literal[1]
+    fixture_kind: Literal["synthetic-offline"]
+    flows: Annotated[dict[Slug, Flow], Field(min_length=1)]
+
+
+def compare(expected: JsonValue, actual: JsonValue, key: str = "stdout") -> None:
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for name, value in expected.items():
+            if name not in actual:
+                raise ValueError(f"{key}.{name} is missing")
+            compare(value, actual[name], f"{key}.{name}")
+    elif isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
+            raise ValueError(f"{key}: expected {len(expected)} rows, got {len(actual)}")
+        for index, (value, observed) in enumerate(zip(expected, actual, strict=True)):
+            compare(value, observed, f"{key}[{index}]")
+    elif type(expected) is not type(actual) or expected != actual:
+        raise ValueError(f"{key}: expected {expected!r}, got {actual!r}")
+
+
+def state_path(workspace: Path, name: str) -> Path:
+    path = PurePosixPath(name)
+    target = (workspace / path).resolve()
+    if path.is_absolute() or ".." in path.parts or target == workspace:
+        raise ValueError(f"invalid fixture state path {name!r}")
+    if not target.is_relative_to(workspace):
+        raise ValueError(f"fixture state path escapes the workspace: {name!r}")
+    return target
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def run_flow(flow_id: str, flow: Flow, scratch: Path) -> dict[str, object]:
+    room = scratch / flow_id
+    room.mkdir()
+    workspace = room / "state"
+    fixtures = VERIFICATION / "fixtures" / flow_id
+    if fixtures.is_dir():
+        shutil.copytree(fixtures, workspace)
+    else:
+        workspace.mkdir()
+    home = room / "home"
+    home.mkdir()
+    network_log = room / "network.log"
+    env = {
+        "HOME": str(home),
+        "TMPDIR": str(room),
+        "XDG_CONFIG_HOME": str(home),
+        "XDG_DATA_HOME": str(home),
+        "PYTHONPATH": str(ROOT / "scripts" / "verify_offline"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "DRIFT_VERIFY_NETWORK_LOG": str(network_log),
+    }
+    initial = {name: digest(state_path(workspace, name)) for name in flow.unchanged}
+    if any(state_path(workspace, name).exists() for name in flow.created):
+        raise ValueError(f"{flow_id}: a declared output is already present in the seed")
+    results: list[dict[str, object]] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    for step in flow.commands:
+        if step.id in seen:
+            raise ValueError(f"{flow_id}: duplicate command id {step.id}")
+        seen.add(step.id)
+        command = ["-m", f"drift.{step.module}", *step.args]
+        record: dict[str, object] = {
+            "id": step.id,
+            "invariant": step.invariant,
+            "argv": ["python", *command],
+        }
+        results.append(record)
+        try:
+            result = subprocess.run(
+                [sys.executable, *command],
+                cwd=workspace,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            record.update(
+                exit_code=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+            )
+            if result.returncode != step.exit_code:
+                raise ValueError(
+                    f"expected exit {step.exit_code}, got {result.returncode}"
+                )
+            if isinstance(step, Success):
+                compare(step.stdout, json.loads(result.stdout))
+            elif step.stderr_contains not in result.stderr or result.stdout:
+                raise ValueError(
+                    f"expected refusal containing {step.stderr_contains!r}"
+                )
+        except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+            record["error"] = str(error)
+            errors.append(f"{step.id}: {error}")
+            break
+    files: dict[str, object] = {}
+    for name in flow.created:
+        path = state_path(workspace, name)
+        if path.is_file():
+            files[name] = {"created_sha256": digest(path)}
+        else:
+            errors.append(f"expected created file {name}")
+    for name in flow.absent:
+        if state_path(workspace, name).exists():
+            errors.append(f"unexpected file or directory {name}")
+        else:
+            files[name] = {"absent": True}
+    for name, before in initial.items():
+        path = state_path(workspace, name)
+        if path.is_file() and digest(path) == before:
+            files[name] = {"unchanged_sha256": before}
+        else:
+            errors.append(f"fixture state changed: {name}")
+    events = network_log.read_text().splitlines() if network_log.exists() else []
+    attempts = [event for event in events if event != "ready"]
+    guard_ready = events.count("ready") == len(results)
+    if not guard_ready:
+        errors.append("offline I/O guard was missing from a subprocess")
+    if attempts:
+        errors.append(f"external I/O attempted: {', '.join(attempts)}")
+    return {
+        "status": "failed" if errors else "passed",
+        "commands": results,
+        "files": files,
+        "offline_guard_ready": guard_ready,
+        "external_io_attempts": attempts,
+        "errors": errors,
+    }
+
+
+def local_check(name: str, argv: list[str], *, cwd: Path = ROOT) -> int:
+    print(f"Checking {name}", file=sys.stderr, flush=True)
+    return subprocess.run(argv, cwd=cwd, stdout=sys.stderr, check=False).returncode
+
+
+def full_checks(scratch: Path) -> dict[str, int]:
+    signin = scratch / "chatgpt-signin"
+    shutil.copytree(
+        ROOT / "tools" / "chatgpt-signin",
+        signin,
+        ignore=shutil.ignore_patterns("node_modules", "dist"),
+    )
+    checks = {
+        "signin-dependencies": local_check(
+            "sign-in dependencies",
+            ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+            cwd=signin,
+        ),
+    }
+    if checks["signin-dependencies"] == 0:
+        checks["signin-tests"] = local_check(
+            "sign-in tests", ["npm", "test"], cwd=signin
+        )
+    checks["pytest"] = local_check("pytest", [sys.executable, "-m", "pytest"])
+    checks["mypy"] = local_check(
+        "mypy",
+        [sys.executable, "-m", "mypy", "src", "tests", "scripts"],
+    )
+    checks["build"] = local_check(
+        "distribution build",
+        ["uv", "build", "--out-dir", str(scratch / "dist")],
+    )
+    return checks
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify Drift from its public CLI.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--full", action="store_true", help="include the full local CI gate"
+    )
+    modes.add_argument("--docs-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--base", help="trusted base revision for change-scoped checks")
+    args = parser.parse_args()
+    proof: dict[str, object] = {"schema_version": 1, "status": "failed"}
+    try:
+        pin = (ROOT / ".python-version").read_text().strip()
+        interpreter = sys.version.split()[0]
+        if pin != interpreter:
+            raise ValueError(f"expected Python {pin}, found {interpreter}")
+        base = (
+            args.base
+            or git(ROOT, "merge-base", "HEAD", "refs/remotes/origin/main").strip()
+        )
+        base = git(ROOT, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+        tracked_diff = ("diff", "--no-ext-diff", "--binary", "HEAD")
+        before = git(ROOT, *tracked_diff)
+        feature_map = FeatureMap.model_validate_json(
+            (VERIFICATION / "feature-map.json").read_bytes()
+        )
+        violations = check_repository(ROOT, base)
+        proof.update(
+            revision=git(ROOT, "rev-parse", "HEAD").strip(),
+            base=base,
+            python=interpreter,
+            tracked_tree_dirty=bool(before),
+            fixture_kind=feature_map.fixture_kind,
+            repository_rules=violations,
+        )
+        with tempfile.TemporaryDirectory(prefix="drift-verify-") as temporary:
+            scratch = Path(temporary).resolve()
+            flows = {
+                name: run_flow(name, flow, scratch)
+                for name, flow in feature_map.flows.items()
+            }
+            proof["flows"] = flows
+            checks = {
+                "whitespace": local_check(
+                    "Git whitespace", ["git", "diff", "--check", base]
+                ),
+            }
+            if args.full or args.docs_only:
+                checks["ruff"] = local_check(
+                    "Ruff lint", [sys.executable, "-m", "ruff", "check", "."]
+                )
+                checks["format"] = local_check(
+                    "Ruff format",
+                    [sys.executable, "-m", "ruff", "format", "--check", "."],
+                )
+            if args.full:
+                checks.update(full_checks(scratch))
+            checks["tracked_tree_unchanged"] = int(git(ROOT, *tracked_diff) != before)
+            proof["checks"] = checks
+        proof["scratch_removed"] = not scratch.exists()
+        if (
+            not any(violations.values())
+            and all(flow["status"] == "passed" for flow in flows.values())
+            and not any(checks.values())
+            and proof["scratch_removed"]
+        ):
+            proof["status"] = "passed"
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        proof["error"] = str(error)
+    print(json.dumps(proof, indent=2, sort_keys=True))
+    return int(proof["status"] != "passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
