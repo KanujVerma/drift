@@ -3,6 +3,7 @@ import io
 import json
 import re
 import subprocess
+import sys
 import tokenize
 from collections import Counter
 from collections.abc import Iterator
@@ -26,11 +27,7 @@ RETIRED = (
 )
 PROVIDER_IO = ("httpx", "openai", "requests", "socket", "urllib.request")
 JAVASCRIPT_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
-TEXT_COMMENTS = {
-    ".sh": re.compile(r"^\s*(#.*)$"),
-    ".yaml": re.compile(r"^\s*(#.*)$"),
-    ".yml": re.compile(r"^\s*(#.*)$"),
-}
+TEXT_LEXERS = {".sh": "bash", ".yaml": "yaml", ".yml": "yaml"}
 INVARIANT = re.compile(
     r"INVARIANT: (tests/[\w/.-]+\.py::test_\w+|https://[^\s]+) - \S.*"
 )
@@ -45,8 +42,46 @@ def paths(root: Path, *args: str) -> list[Path]:
     return [Path(name) for name in git(root, *args, "-z").split("\0") if name]
 
 
+def text_comments(lexer: str, source: str) -> Iterator[tuple[int, str]]:
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "pygments",
+            "-l",
+            lexer,
+            "-f",
+            "raw",
+            "-O",
+            "stripnl=False,ensurenl=False",
+        ],
+        input=source,
+        text=True,
+    )
+    line = 1
+    offset = 0
+    for token in output.splitlines():
+        kind, _, encoded = token.partition("\t")
+        content = str(ast.literal_eval(encoded))
+        if kind.startswith("Token.Comment"):
+            escaped_space = False
+            if lexer == "bash" and offset and source[offset - 1] in " \t":
+                before_space = source[: offset - 1]
+                escaped_space = (
+                    len(before_space) - len(before_space.rstrip("\\"))
+                ) % 2 == 1
+            if not escaped_space:
+                yield line, content.rstrip("\r\n")
+        offset += len(content)
+        line += content.count("\n")
+
+
 def source_comments(
-    path: Path, source: str, javascript_environment: Path | None
+    path: Path,
+    source: str,
+    javascript_environment: Path | None,
+    *,
+    validate_syntax: bool = True,
 ) -> Iterator[tuple[int, str]]:
     if path.suffix == ".py":
         try:
@@ -70,14 +105,15 @@ def source_comments(
                 cwd=javascript_environment,
                 text=True,
             )
-            for line, comment in json.loads(output):
+            parsed = json.loads(output)
+            if parsed["diagnostics"] and validate_syntax:
+                raise ValueError(f"{path}:{parsed['diagnostics'][0]}")
+            for line, comment in parsed["comments"]:
                 yield int(line), str(comment)
-    elif pattern := TEXT_COMMENTS.get(path.suffix) or (
-        TEXT_COMMENTS[".sh"] if path == Path("scripts/verify") else None
+    elif lexer := TEXT_LEXERS.get(path.suffix) or (
+        "bash" if path == Path("scripts/verify") else None
     ):
-        for line, text in enumerate(source.splitlines(), start=1):
-            if match := pattern.fullmatch(text):
-                yield line, match[1]
+        yield from text_comments(lexer, source)
 
 
 def valid_invariant(root: Path, comment: str) -> bool:
@@ -111,7 +147,7 @@ def comment_violations(
 ) -> Iterator[str]:
     for path in sorted(set(tracked) | changed):
         if not (root / path).is_file() or (
-            path.suffix not in {".py", *TEXT_COMMENTS, *JAVASCRIPT_SUFFIXES}
+            path.suffix not in {".py", *TEXT_LEXERS, *JAVASCRIPT_SUFFIXES}
             and path != Path("scripts/verify")
         ):
             continue
@@ -137,7 +173,7 @@ def comment_violations(
         existing = Counter(
             comment
             for _, comment in source_comments(
-                path, previous.stdout, javascript_environment
+                path, previous.stdout, javascript_environment, validate_syntax=False
             )
         )
         for line, comment in source_comments(path, source, javascript_environment):

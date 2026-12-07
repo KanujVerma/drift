@@ -25,4 +25,12 @@ function visit(node) {
 
 visit(file);
 const ordered = [...comments.entries()].sort(([a], [b]) => a - b);
-process.stdout.write(JSON.stringify(ordered.map(([, comment]) => comment)));
+const diagnostics = file.parseDiagnostics.map((entry) => {
+  const { line, character } = file.getLineAndCharacterOfPosition(entry.start ?? 0);
+  const message = ts.flattenDiagnosticMessageText(entry.messageText, "\n");
+  return `${line + 1}:${character + 1}: ${message}`;
+});
+process.stdout.write(JSON.stringify({
+  comments: ordered.map(([, comment]) => comment),
+  diagnostics,
+}));

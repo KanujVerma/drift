@@ -3,3 +3,6 @@
 /.verification/ @KanujVerma
 /scripts/verify* @KanujVerma
 /scripts/verify_offline/ @KanujVerma
+/.python-version @KanujVerma
+/pyproject.toml @KanujVerma
+/uv.lock @KanujVerma
