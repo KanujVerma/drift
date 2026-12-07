@@ -27,7 +27,7 @@ RETIRED = (
 )
 PROVIDER_IO = ("httpx", "openai", "requests", "socket", "urllib.request")
 JAVASCRIPT_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
-TEXT_LEXERS = {".sh": "bash", ".yaml": "yaml", ".yml": "yaml"}
+YAML_SUFFIXES = {".yaml", ".yml"}
 INVARIANT = re.compile(
     r"INVARIANT: (tests/[\w/.-]+\.py::test_\w+|https://[^\s]+) - \S.*"
 )
@@ -42,14 +42,14 @@ def paths(root: Path, *args: str) -> list[Path]:
     return [Path(name) for name in git(root, *args, "-z").split("\0") if name]
 
 
-def text_comments(lexer: str, source: str) -> Iterator[tuple[int, str]]:
+def yaml_comments(source: str) -> Iterator[tuple[int, str]]:
     output = subprocess.check_output(
         [
             sys.executable,
             "-m",
             "pygments",
             "-l",
-            lexer,
+            "yaml",
             "-f",
             "raw",
             "-O",
@@ -59,21 +59,46 @@ def text_comments(lexer: str, source: str) -> Iterator[tuple[int, str]]:
         text=True,
     )
     line = 1
-    offset = 0
     for token in output.splitlines():
         kind, _, encoded = token.partition("\t")
         content = str(ast.literal_eval(encoded))
         if kind.startswith("Token.Comment"):
-            escaped_space = False
-            if lexer == "bash" and offset and source[offset - 1] in " \t":
-                before_space = source[: offset - 1]
-                escaped_space = (
-                    len(before_space) - len(before_space.rstrip("\\"))
-                ) % 2 == 1
-            if not escaped_space:
-                yield line, content.rstrip("\r\n")
-        offset += len(content)
+            yield line, content.rstrip("\r\n")
         line += content.count("\n")
+
+
+def shell_comments(
+    path: Path, source: str, *, validate_syntax: bool
+) -> Iterator[tuple[int, str]]:
+    language = "posix" if path == Path("scripts/verify") else "bash"
+    result = subprocess.run(
+        [
+            str(Path(sys.executable).with_name("shfmt")),
+            "-ln",
+            language,
+            "--filename",
+            path.as_posix(),
+            "--to-json",
+        ],
+        input=source,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        if validate_syntax:
+            raise ValueError(result.stderr.strip())
+        return
+    nodes: list[object] = [json.loads(result.stdout)]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, dict):
+            position, text = node.get("Hash"), node.get("Text")
+            if isinstance(position, dict) and isinstance(text, str):
+                yield int(position["Line"]), f"#{text}"
+            nodes.extend(reversed(node.values()))
+        elif isinstance(node, list):
+            nodes.extend(reversed(node))
 
 
 def source_comments(
@@ -110,10 +135,10 @@ def source_comments(
                 raise ValueError(f"{path}:{parsed['diagnostics'][0]}")
             for line, comment in parsed["comments"]:
                 yield int(line), str(comment)
-    elif lexer := TEXT_LEXERS.get(path.suffix) or (
-        "bash" if path == Path("scripts/verify") else None
-    ):
-        yield from text_comments(lexer, source)
+    elif path.suffix in YAML_SUFFIXES:
+        yield from yaml_comments(source)
+    elif path.suffix == ".sh" or path == Path("scripts/verify"):
+        yield from shell_comments(path, source, validate_syntax=validate_syntax)
 
 
 def valid_invariant(root: Path, comment: str) -> bool:
@@ -147,7 +172,7 @@ def comment_violations(
 ) -> Iterator[str]:
     for path in sorted(set(tracked) | changed):
         if not (root / path).is_file() or (
-            path.suffix not in {".py", *TEXT_LEXERS, *JAVASCRIPT_SUFFIXES}
+            path.suffix not in {".py", ".sh", *YAML_SUFFIXES, *JAVASCRIPT_SUFFIXES}
             and path != Path("scripts/verify")
         ):
             continue
