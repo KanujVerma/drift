@@ -6,16 +6,41 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Never
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
-from verify_policy import check_repository, git
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue
+from verify_policy import (
+    changed_paths,
+    check_repository,
+    git,
+    needs_javascript_parser,
+    paths,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 VERIFICATION = ROOT / ".verification"
 Slug = Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]*$")]
 Text = Annotated[str, Field(min_length=1)]
 Module = Literal["manager", "prospective", "historical", "research"]
+
+
+def exact_integer(value: object) -> int:
+    if type(value) is not int:
+        raise ValueError("expected a JSON integer")
+    return value
+
+
+def unique_keys(entries: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    result: dict[str, JsonValue] = {}
+    for key, value in entries:
+        if key in result:
+            raise ValueError(f"duplicate feature map key: {key!r}")
+        result[key] = value
+    return result
+
+
+def invalid_constant(value: str) -> Never:
+    raise ValueError(f"invalid feature map number: {value}")
 
 
 class Contract(BaseModel):
@@ -30,12 +55,12 @@ class Command(Contract):
 
 
 class Success(Command):
-    exit_code: Literal[0]
+    exit_code: Annotated[Literal[0], BeforeValidator(exact_integer)]
     stdout: Annotated[dict[str, JsonValue], Field(min_length=1)]
 
 
 class Refusal(Command):
-    exit_code: Literal[2, 3]
+    exit_code: Annotated[Literal[2, 3], BeforeValidator(exact_integer)]
     stderr_contains: Text
 
 
@@ -47,7 +72,7 @@ class Flow(Contract):
 
 
 class FeatureMap(Contract):
-    schema_version: Literal[1]
+    schema_version: Annotated[Literal[1], BeforeValidator(exact_integer)]
     fixture_kind: Literal["synthetic-offline"]
     flows: Annotated[dict[Slug, Flow], Field(min_length=1)]
 
@@ -190,21 +215,22 @@ def local_check(name: str, argv: list[str], *, cwd: Path = ROOT) -> int:
     return subprocess.run(argv, cwd=cwd, stdout=sys.stderr, check=False).returncode
 
 
-def full_checks(scratch: Path) -> dict[str, int]:
-    signin = scratch / "chatgpt-signin"
+def install_signin(signin: Path) -> int:
     shutil.copytree(
         ROOT / "tools" / "chatgpt-signin",
         signin,
         ignore=shutil.ignore_patterns("node_modules", "dist"),
     )
-    checks = {
-        "signin-dependencies": local_check(
-            "sign-in dependencies",
-            ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-            cwd=signin,
-        ),
-    }
-    if checks["signin-dependencies"] == 0:
+    return local_check(
+        "sign-in dependencies",
+        ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+        cwd=signin,
+    )
+
+
+def full_checks(scratch: Path, signin: Path | None) -> dict[str, int]:
+    checks: dict[str, int] = {}
+    if signin is not None:
         checks["signin-tests"] = local_check(
             "sign-in tests", ["npm", "test"], cwd=signin
         )
@@ -242,8 +268,12 @@ def main() -> int:
         base = git(ROOT, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
         tracked_diff = ("diff", "--no-ext-diff", "--binary", "HEAD")
         before = git(ROOT, *tracked_diff)
-        feature_map = FeatureMap.model_validate_json(
-            (VERIFICATION / "feature-map.json").read_bytes()
+        feature_map = FeatureMap.model_validate(
+            json.loads(
+                (VERIFICATION / "feature-map.json").read_bytes(),
+                object_pairs_hook=unique_keys,
+                parse_constant=invalid_constant,
+            )
         )
         proof.update(
             revision=git(ROOT, "rev-parse", "HEAD").strip(),
@@ -252,20 +282,27 @@ def main() -> int:
             tracked_tree_dirty=bool(before),
             fixture_kind=feature_map.fixture_kind,
         )
-        violations = check_repository(ROOT, base)
-        proof["repository_rules"] = violations
+        tracked = paths(ROOT, "ls-files")
+        changed = changed_paths(ROOT, base)
         with tempfile.TemporaryDirectory(prefix="drift-verify-") as temporary:
             scratch = Path(temporary).resolve()
+            signin = None
+            checks: dict[str, int] = {}
+            if args.full or needs_javascript_parser(ROOT, tracked, changed):
+                package = scratch / "chatgpt-signin"
+                checks["signin-dependencies"] = install_signin(package)
+                if checks["signin-dependencies"] == 0:
+                    signin = package
+            violations = check_repository(ROOT, base, tracked, changed, signin)
+            proof["repository_rules"] = violations
             flows = {
                 name: run_flow(name, flow, scratch)
                 for name, flow in feature_map.flows.items()
             }
             proof["flows"] = flows
-            checks = {
-                "whitespace": local_check(
-                    "Git whitespace", ["git", "diff", "--check", base]
-                ),
-            }
+            checks["whitespace"] = local_check(
+                "Git whitespace", ["git", "diff", "--check", base]
+            )
             if args.full or args.docs_only:
                 checks["ruff"] = local_check(
                     "Ruff lint", [sys.executable, "-m", "ruff", "check", "."]
@@ -275,7 +312,7 @@ def main() -> int:
                     [sys.executable, "-m", "ruff", "format", "--check", "."],
                 )
             if args.full:
-                checks.update(full_checks(scratch))
+                checks.update(full_checks(scratch, signin))
             checks["tracked_tree_unchanged"] = int(git(ROOT, *tracked_diff) != before)
             proof["checks"] = checks
         proof["scratch_removed"] = not scratch.exists()

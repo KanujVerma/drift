@@ -1,5 +1,6 @@
 import ast
 import io
+import json
 import re
 import subprocess
 import tokenize
@@ -44,7 +45,9 @@ def paths(root: Path, *args: str) -> list[Path]:
     return [Path(name) for name in git(root, *args, "-z").split("\0") if name]
 
 
-def source_comments(path: Path, source: str) -> Iterator[tuple[int, str]]:
+def source_comments(
+    path: Path, source: str, javascript_environment: Path | None
+) -> Iterator[tuple[int, str]]:
     if path.suffix == ".py":
         try:
             for token in tokenize.generate_tokens(io.StringIO(source).readline):
@@ -56,15 +59,19 @@ def source_comments(path: Path, source: str) -> Iterator[tuple[int, str]]:
         except IndentationError as error:
             raise ValueError(f"{path}:{error.lineno}: {error.msg}") from error
     elif path.suffix in JAVASCRIPT_SUFFIXES:
-        in_block = False
-        for line, text in enumerate(source.splitlines(), start=1):
-            content = text.lstrip()
-            if in_block or content.startswith("/*"):
-                comment, end, _ = content.partition("*/")
-                yield line, comment
-                in_block = not end
-            elif content.startswith("//"):
-                yield line, content
+        if javascript_environment is not None:
+            output = subprocess.check_output(
+                [
+                    "node",
+                    str(Path(__file__).with_name("verify_javascript.mjs")),
+                    str(path),
+                ],
+                input=source,
+                cwd=javascript_environment,
+                text=True,
+            )
+            for line, comment in json.loads(output):
+                yield int(line), str(comment)
     elif pattern := TEXT_COMMENTS.get(path.suffix) or (
         TEXT_COMMENTS[".sh"] if path == Path("scripts/verify") else None
     ):
@@ -96,7 +103,11 @@ def valid_invariant(root: Path, comment: str) -> bool:
 
 
 def comment_violations(
-    root: Path, base: str, tracked: list[Path], changed: set[Path]
+    root: Path,
+    base: str,
+    tracked: list[Path],
+    changed: set[Path],
+    javascript_environment: Path | None,
 ) -> Iterator[str]:
     for path in sorted(set(tracked) | changed):
         if not (root / path).is_file() or (
@@ -107,7 +118,9 @@ def comment_violations(
         source = (root / path).read_text(encoding="utf-8")
         if path not in changed:
             if "INVARIANT:" in source:
-                for line, comment in source_comments(path, source):
+                for line, comment in source_comments(
+                    path, source, javascript_environment
+                ):
                     if "INVARIANT:" in comment and not valid_invariant(root, comment):
                         yield (
                             f"{path}:{line}: INVARIANT must reference a current test "
@@ -122,9 +135,12 @@ def comment_violations(
             text=True,
         )
         existing = Counter(
-            comment for _, comment in source_comments(path, previous.stdout)
+            comment
+            for _, comment in source_comments(
+                path, previous.stdout, javascript_environment
+            )
         )
-        for line, comment in source_comments(path, source):
+        for line, comment in source_comments(path, source, javascript_environment):
             if line == 1 and comment.startswith("#!"):
                 continue
             if existing[comment] and "INVARIANT:" not in comment:
@@ -175,10 +191,9 @@ def import_violations(root: Path) -> Iterator[str]:
 
 
 def documentation_violations(
-    root: Path, tracked: list[Path], changed: list[Path]
+    root: Path, tracked: list[Path], changed: set[Path]
 ) -> Iterator[str]:
-    modified = set(changed)
-    for path in sorted(set(tracked) | modified):
+    for path in sorted(set(tracked) | changed):
         if (
             path.suffix not in {".md", ".mdc"}
             or path.parts[0]
@@ -195,7 +210,7 @@ def documentation_violations(
             continue
         fence = ""
         for number, line in enumerate((root / path).read_text().splitlines(), start=1):
-            if path in modified and "\N{EM DASH}" in line:
+            if path in changed and "\N{EM DASH}" in line:
                 yield f"{path}:{number}: replace the em dash with ordinary punctuation"
             marker = line.lstrip()[:3]
             if marker in ("```", "~~~"):
@@ -217,10 +232,32 @@ def documentation_violations(
                     yield f"{path}:{number}: missing repository link target {link.path}"
 
 
-def check_repository(root: Path, base: str) -> dict[str, list[str]]:
-    changed = paths(root, "diff", "--name-only", "--no-renames", base)
-    changed += paths(root, "ls-files", "--others", "--exclude-standard")
-    tracked = paths(root, "ls-files")
+def changed_paths(root: Path, base: str) -> set[Path]:
+    return set(paths(root, "diff", "--name-only", "--no-renames", base)) | set(
+        paths(root, "ls-files", "--others", "--exclude-standard")
+    )
+
+
+def needs_javascript_parser(
+    root: Path, tracked: list[Path], changed: set[Path]
+) -> bool:
+    return any(
+        path.suffix in JAVASCRIPT_SUFFIXES
+        and (root / path).is_file()
+        and (
+            path in changed or "INVARIANT:" in (root / path).read_text(encoding="utf-8")
+        )
+        for path in set(tracked) | changed
+    )
+
+
+def check_repository(
+    root: Path,
+    base: str,
+    tracked: list[Path],
+    changed: set[Path],
+    javascript_environment: Path | None,
+) -> dict[str, list[str]]:
     router = (root / "AGENTS.md").read_text(encoding="utf-8").splitlines()
     return {
         "root-router-budget": (
@@ -228,7 +265,9 @@ def check_repository(root: Path, base: str) -> dict[str, list[str]]:
             if len(router) >= 80
             else []
         ),
-        "comment-ratchet": list(comment_violations(root, base, tracked, set(changed))),
+        "comment-ratchet": list(
+            comment_violations(root, base, tracked, changed, javascript_environment)
+        ),
         "offline-import-boundary": list(import_violations(root)),
         "documentation-targets": list(documentation_violations(root, tracked, changed)),
     }
