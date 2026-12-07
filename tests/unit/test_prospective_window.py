@@ -112,7 +112,19 @@ def _nyse_html() -> bytes:
         "on Thursday, December 24, 2026.</p>"
     )
     table += "<p>Each market will close early at 1:00 p.m. on Monday, July 3, 2028.</p>"
-    return table.encode()
+    trading_hours = (
+        '<div data-partial="/partial/trade/trading-hours">'
+        "<button><span>NYSE</span></button><div>"
+        "<h6><span>Tape A</span></h6>"
+        "<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong>"
+        "<br/><span>4:00 p.m. ET - Closing Auction</span></p>"
+        "<h6><span>Tapes B &amp; C</span></h6>"
+        "<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong></p>"
+        "</div><button><span>NYSE American Equities</span></button><div>"
+        "<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong></p>"
+        "</div></div>"
+    )
+    return (table + trading_hours).encode()
 
 
 def _redesigned_nyse_html() -> bytes:
@@ -147,8 +159,9 @@ def _redesigned_nyse_html() -> bytes:
     return source + b"<p><sup>8</sup> Late trading sessions will close at 5:00 p.m.</p>"
 
 
+@pytest.mark.parametrize("change_other_hours", [False, True])
 def test_redesigned_nyse_markup_rechecks_without_rebinding_window(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change_other_hours: bool
 ) -> None:
     from drift.prospective import window
 
@@ -160,6 +173,15 @@ def test_redesigned_nyse_markup_rechecks_without_rebinding_window(
 
     received = datetime(2026, 12, 7, 15, tzinfo=UTC)
     redesigned = _redesigned_nyse_html()
+    if change_other_hours:
+        redesigned = redesigned.replace(
+            b"4:00 p.m. ET - Closing Auction", b"3:00 p.m. ET - Closing Auction"
+        ).replace(
+            b"<span>NYSE American Equities</span></button><div>"
+            b"<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET",
+            b"<span>NYSE American Equities</span></button><div>"
+            b"<p><strong>Core Trading Session: 9:30 a.m. to 3:00 p.m. ET",
+        )
     monkeypatch.setattr(window, "_fetch_nyse", lambda: (redesigned, received))
     window.verify_current_window(tmp_path)
 
@@ -173,6 +195,80 @@ def test_redesigned_nyse_markup_rechecks_without_rebinding_window(
     assert receipt["status"] == "compatible"
     assert receipt["window_binding"] == saved.binding
     assert receipt["source_sha256"] == digest
+
+
+@pytest.mark.parametrize(
+    ("original", "changed", "error"),
+    [
+        (
+            b"<p>******* Each market",
+            b"<p>NYSE will be closed December 24, 2026.</p><p>******* Each market",
+            "closure notice",
+        ),
+        (
+            b"Core Trading Session: 9:30 a.m. to 4:00 p.m. ET",
+            b"Core Trading Session: 9:30 a.m. to 3:00 p.m. ET",
+            "core trading hours",
+        ),
+        (
+            b"Core Trading Session: 9:30 a.m. to 4:00 p.m. ET",
+            b"Regular hours unavailable",
+            "core trading hours",
+        ),
+        (
+            b'<div data-partial="/partial/trade/trading-hours">',
+            b"<div>",
+            "core trading hours",
+        ),
+        (
+            b"4:00 p.m. ET</strong><br/>",
+            b"4:00 p.m. ET</strong></p>"
+            b"<p>Core Trading Session: 9:30 a.m. to 3:00 p.m. ET<br/>",
+            "core trading hours",
+        ),
+    ],
+    ids=[
+        "weekday-free-closure",
+        "changed-hours",
+        "missing-hours",
+        "missing-hours-section",
+        "ambiguous-hours",
+    ],
+)
+def test_current_nyse_calendar_records_refusal_without_rebinding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    original: bytes,
+    changed: bytes,
+    error: str,
+) -> None:
+    from drift.prospective import window
+
+    received = datetime(2026, 12, 2, 22, tzinfo=UTC)
+    pinned = _nyse_html().partition(b"<div data-partial=")[0]
+    monkeypatch.setattr(window, "_clock", lambda: received)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (pinned, received))
+    bound = window.configure_window(tmp_path, requested_start=date(2026, 12, 3))
+    record = (tmp_path / "window.json").read_bytes()
+    source = _redesigned_nyse_html()
+    changed_source = source.replace(original, changed, 1)
+    assert changed_source != source
+    received = datetime(2026, 12, 7, 15, tzinfo=UTC)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (changed_source, received))
+
+    with pytest.raises(ValueError, match=error):
+        window.verify_current_window(tmp_path)
+
+    digest = sha256(changed_source).hexdigest()
+    assert (tmp_path / f"nyse-calendar-{digest}.html").read_bytes() == changed_source
+    check = next((tmp_path / "calendar-checks").glob("*.json"))
+    receipt = json.loads(check.read_bytes())
+    assert receipt["status"] == "refused"
+    assert error in receipt["reason"]
+    assert receipt["window_binding"] == bound.binding
+    assert receipt["source_sha256"] == digest
+    assert (tmp_path / "window.json").read_bytes() == record
+    assert window.load_window(tmp_path) == bound
 
 
 @pytest.mark.parametrize(
