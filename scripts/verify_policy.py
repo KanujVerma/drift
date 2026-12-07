@@ -24,9 +24,9 @@ RETIRED = (
     "drift.shadow",
 )
 PROVIDER_IO = ("httpx", "openai", "requests", "socket", "urllib.request")
+JAVASCRIPT_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 TEXT_COMMENTS = {
     ".sh": re.compile(r"^\s*(#.*)$"),
-    ".ts": re.compile(r"^\s*(//.*|/\*.*|\*.*)$"),
     ".yaml": re.compile(r"^\s*(#.*)$"),
     ".yml": re.compile(r"^\s*(#.*)$"),
 }
@@ -46,9 +46,25 @@ def paths(root: Path, *args: str) -> list[Path]:
 
 def source_comments(path: Path, source: str) -> Iterator[tuple[int, str]]:
     if path.suffix == ".py":
-        for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.type == tokenize.COMMENT:
-                yield token.start[0], token.string
+        try:
+            for token in tokenize.generate_tokens(io.StringIO(source).readline):
+                if token.type == tokenize.COMMENT:
+                    yield token.start[0], token.string
+        except tokenize.TokenError as error:
+            message, (line, _) = error.args
+            raise ValueError(f"{path}:{line}: {message}") from error
+        except IndentationError as error:
+            raise ValueError(f"{path}:{error.lineno}: {error.msg}") from error
+    elif path.suffix in JAVASCRIPT_SUFFIXES:
+        in_block = False
+        for line, text in enumerate(source.splitlines(), start=1):
+            content = text.lstrip()
+            if in_block or content.startswith("/*"):
+                comment, end, _ = content.partition("*/")
+                yield line, comment
+                in_block = not end
+            elif content.startswith("//"):
+                yield line, content
     elif pattern := TEXT_COMMENTS.get(path.suffix) or (
         TEXT_COMMENTS[".sh"] if path == Path("scripts/verify") else None
     ):
@@ -74,7 +90,7 @@ def valid_invariant(root: Path, comment: str) -> bool:
         and any(
             isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
             and node.name == name
-            for node in ast.walk(ast.parse(target.read_bytes()))
+            for node in ast.walk(ast.parse(target.read_bytes(), filename=filename))
         )
     )
 
@@ -84,7 +100,7 @@ def comment_violations(
 ) -> Iterator[str]:
     for path in sorted(set(tracked) | changed):
         if not (root / path).is_file() or (
-            path.suffix not in {".py", *TEXT_COMMENTS}
+            path.suffix not in {".py", *TEXT_COMMENTS, *JAVASCRIPT_SUFFIXES}
             and path != Path("scripts/verify")
         ):
             continue
@@ -140,10 +156,15 @@ def import_violations(root: Path) -> Iterator[str]:
         banned: tuple[str, ...] = RETIRED
         if len(relative.parts) > 2 and relative.parts[1] in CORE:
             banned += APPLICATIONS + PROVIDER_IO
-        for node in ast.walk(ast.parse(path.read_bytes())):
+        for node in ast.walk(ast.parse(path.read_bytes(), filename=f"src/{relative}")):
             if not isinstance(node, ast.Import | ast.ImportFrom):
                 continue
-            for target in import_targets(node, package):
+            try:
+                targets = tuple(import_targets(node, package))
+            except ImportError as error:
+                yield f"src/{relative}:{node.lineno}: {error}"
+                continue
+            for target in targets:
                 if any(
                     target == name or target.startswith(f"{name}.") for name in banned
                 ):

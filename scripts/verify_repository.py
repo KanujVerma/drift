@@ -245,15 +245,15 @@ def main() -> int:
         feature_map = FeatureMap.model_validate_json(
             (VERIFICATION / "feature-map.json").read_bytes()
         )
-        violations = check_repository(ROOT, base)
         proof.update(
             revision=git(ROOT, "rev-parse", "HEAD").strip(),
             base=base,
             python=interpreter,
             tracked_tree_dirty=bool(before),
             fixture_kind=feature_map.fixture_kind,
-            repository_rules=violations,
         )
+        violations = check_repository(ROOT, base)
+        proof["repository_rules"] = violations
         with tempfile.TemporaryDirectory(prefix="drift-verify-") as temporary:
             scratch = Path(temporary).resolve()
             flows = {
@@ -286,6 +286,8 @@ def main() -> int:
             and proof["scratch_removed"]
         ):
             proof["status"] = "passed"
+    except SyntaxError as error:
+        proof["error"] = f"{error.filename}:{error.lineno}: {error.msg}"
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         proof["error"] = str(error)
     print(json.dumps(proof, indent=2, sort_keys=True))
