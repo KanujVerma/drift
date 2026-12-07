@@ -44,7 +44,23 @@ _MONTHS = {
 _DATE = re.compile(
     r"(Monday|Tuesday|Wednesday|Thursday|Friday),\s+([A-Za-z]+)\s+(\d{1,2})(?:,\s*(20\d{2}))?"
 )
-_NOTICE_DATE = re.compile(rf"\b(?:{'|'.join(_MONTHS)})\s+\d{{1,2}}\b", re.IGNORECASE)
+_NOTICE_DATE_TEXT = (
+    rf"\b(?:{'|'.join(_MONTHS)}"
+    r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\.?\s+\d{1,2}\b"
+)
+_NOTICE_DATE = re.compile(_NOTICE_DATE_TEXT, re.IGNORECASE)
+_NOTICE_HOURS = (
+    r"\b(?:will (?:open|close)|opens|closes) at \d{1,2}(?::\d{2})? ?[ap]\.?m\.?"
+    r"(?: (?:E[DS]?T|Eastern Time))?"
+)
+# Keep the date and hours in the same clause. Published notices can put a
+# dated overnight session in the sentence after an undated late close.
+_DATED_HOURS_NOTICE = re.compile(
+    rf"{_NOTICE_HOURS} (?:on )?(?:[A-Za-z]+, )?{_NOTICE_DATE_TEXT}"
+    rf"|{_NOTICE_DATE_TEXT}, (?:20\d{{2}}, )?[A-Za-z][A-Za-z &-]*? "
+    rf"{_NOTICE_HOURS}(?!\w)",
+    re.IGNORECASE,
+)
 _EARLY_CLOSE_NOTICE = re.compile(
     r"Each market will close early at 1:00 p\.m\. "
     r"(?:\(1:15 p\.m\. for eligible options\) )?on ([A-Za-z0-9, ]+)"
@@ -73,6 +89,7 @@ _HOLIDAYS = frozenset(
         "Christmas Day",
     }
 )
+_HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 
 
 class _CalendarHTML(HTMLParser):
@@ -86,9 +103,12 @@ class _CalendarHTML(HTMLParser):
         self.rows: list[list[str]] = []
         self.paragraphs: list[str] = []
         self.hours_depth = 0
+        self.nyse_buttons = 0
+        self.after_nyse_button = False
+        self.nyse_panel_depth = 0
         self.hours_tag: str | None = None
         self.hours_text: list[str] = []
-        self.hours_elements: list[tuple[str, str]] = []
+        self.nyse_hours_elements: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "div" and (
@@ -96,7 +116,16 @@ class _CalendarHTML(HTMLParser):
             or ("data-partial", "/partial/trade/trading-hours") in attrs
         ):
             self.hours_depth += 1
-        if self.hours_depth and tag in {"button", "h6", "p"}:
+            # Each venue button is immediately followed by its own panel wrapper.
+            if (
+                self.after_nyse_button
+                and "overflow-y-auto" in (dict(attrs).get("class") or "").split()
+            ):
+                self.nyse_panel_depth = self.hours_depth
+        self.after_nyse_button = False
+        if (self.hours_depth and tag == "button") or (
+            self.nyse_panel_depth and (tag == "p" or tag in _HEADINGS)
+        ):
             self.hours_tag = tag
             self.hours_text.clear()
         elif tag == "br" and self.hours_tag == "p":
@@ -115,6 +144,8 @@ class _CalendarHTML(HTMLParser):
             self.paragraph = []
 
     def handle_data(self, data: str) -> None:
+        if self.after_nyse_button and data.strip():
+            self.after_nyse_button = False
         if self.in_style:
             return
         if self.superscript is not None:
@@ -128,6 +159,7 @@ class _CalendarHTML(HTMLParser):
             self.hours_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
+        self.after_nyse_button = False
         if tag == "style":
             self.in_style = False
         elif tag == "sup" and self.superscript is not None:
@@ -154,39 +186,46 @@ class _CalendarHTML(HTMLParser):
             self._record_hours_text(tag)
             self.hours_tag = None
         if tag == "div" and self.hours_depth:
+            if self.hours_depth == self.nyse_panel_depth:
+                self.nyse_panel_depth = 0
+                self.hours_tag = None
             self.hours_depth -= 1
 
     def _record_hours_text(self, tag: str) -> None:
-        self.hours_elements.append((tag, " ".join("".join(self.hours_text).split())))
+        text = " ".join("".join(self.hours_text).split())
+        if tag == "button":
+            if text == "NYSE":
+                self.nyse_buttons += 1
+                self.after_nyse_button = True
+        else:
+            self.nyse_hours_elements.append((tag, text))
         self.hours_text.clear()
 
 
-def _validate_nyse_core_hours(elements: list[tuple[str, str]]) -> None:
-    nyse_venue = False
-    nyse_sections = 0
+def _validate_nyse_core_hours(parser: _CalendarHTML) -> None:
+    error = "NYSE core trading hours are missing, changed, or ambiguous"
+    if parser.nyse_buttons != 1 or parser.nyse_panel_depth:
+        raise ValueError(error)
     tape = ""
     declarations: dict[str, list[str]] = {}
-    for tag, text in elements:
-        if tag == "button":
-            nyse_venue = text == "NYSE"
-            nyse_sections += int(nyse_venue)
-            tape = ""
-        elif nyse_venue and tag == "h6":
+    for tag, text in parser.nyse_hours_elements:
+        if tag in _HEADINGS:
+            if not text:
+                continue
+            if tag != "h6" or text in declarations:
+                raise ValueError(error)
             tape = text
-        elif (
-            nyse_venue
-            and tag == "p"
-            and text.casefold().startswith("core trading session")
-        ):
+            declarations[tape] = []
+        elif text.casefold().startswith("core trading session"):
             declarations.setdefault(tape, []).append(text)
 
     # The bound calendar uses these fixed hours for both NYSE equities tape groups.
     expected = ["Core Trading Session: 9:30 a.m. to 4:00 p.m. ET"]
-    if nyse_sections != 1 or declarations != {
+    if declarations != {
         "Tape A": expected,
         "Tapes B & C": expected,
     }:
-        raise ValueError("NYSE core trading hours are missing, changed, or ambiguous")
+        raise ValueError(error)
 
 
 def _published_date(match: re.Match[str], year: int) -> date:
@@ -206,10 +245,12 @@ def _early_close_dates(paragraphs: list[str], years: tuple[int, ...]) -> set[dat
     footnotes: dict[str, set[date] | None] = {}
     for paragraph in paragraphs:
         lowered = paragraph.casefold()
-        if ("closed" in lowered or "closure" in lowered) and (
-            _DATE.search(paragraph) or _NOTICE_DATE.search(paragraph)
-        ):
+        if (
+            "closed" in lowered or "closure" in lowered or "will not open" in lowered
+        ) and (_DATE.search(paragraph) or _NOTICE_DATE.search(paragraph)):
             raise ValueError("unrecognized NYSE closure notice")
+        if _DATED_HOURS_NOTICE.search(paragraph):
+            raise ValueError("unrecognized NYSE hours notice")
         prefix, _, text = paragraph.partition(" ")
         marker = prefix if prefix and not prefix.strip("*") else ""
         text = text if marker else paragraph
@@ -308,7 +349,7 @@ def parse_nyse_calendar(
     if early & holidays or any(day.weekday() >= 5 for day in early):
         raise ValueError("NYSE early-close dates conflict with holidays")
     if require_core_hours:
-        _validate_nyse_core_hours(parser.hours_elements)
+        _validate_nyse_core_hours(parser)
     return NYSECalendar(
         years=years, holidays=tuple(sorted(holidays)), early_closes=tuple(sorted(early))
     )

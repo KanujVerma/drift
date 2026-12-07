@@ -114,13 +114,13 @@ def _nyse_html() -> bytes:
     table += "<p>Each market will close early at 1:00 p.m. on Monday, July 3, 2028.</p>"
     trading_hours = (
         '<div data-partial="/partial/trade/trading-hours">'
-        "<button><span>NYSE</span></button><div>"
+        '<button><span>NYSE</span></button><div class="overflow-y-auto">'
         "<h6><span>Tape A</span></h6>"
         "<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong>"
         "<br/><span>4:00 p.m. ET - Closing Auction</span></p>"
         "<h6><span>Tapes B &amp; C</span></h6>"
         "<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong></p>"
-        "</div><button><span>NYSE American Equities</span></button><div>"
+        '</div><button><span>NYSE American</span></button><div class="overflow-y-auto">'
         "<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong></p>"
         "</div></div>"
     )
@@ -177,9 +177,9 @@ def test_redesigned_nyse_markup_rechecks_without_rebinding_window(
         redesigned = redesigned.replace(
             b"4:00 p.m. ET - Closing Auction", b"3:00 p.m. ET - Closing Auction"
         ).replace(
-            b"<span>NYSE American Equities</span></button><div>"
+            b'<button><span>NYSE American</span></button><div class="overflow-y-auto">'
             b"<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET",
-            b"<span>NYSE American Equities</span></button><div>"
+            b'<h5>NYSE American</h5><div class="overflow-y-auto">'
             b"<p><strong>Core Trading Session: 9:30 a.m. to 3:00 p.m. ET",
         )
     monkeypatch.setattr(window, "_fetch_nyse", lambda: (redesigned, received))
@@ -206,6 +206,35 @@ def test_redesigned_nyse_markup_rechecks_without_rebinding_window(
             "closure notice",
         ),
         (
+            b"<p>******* Each market",
+            b"<p>NYSE equities will close at 3:00 p.m. ET on Monday, December 7, 2026."
+            b"</p>"
+            b"<p>******* Each market",
+            "hours notice",
+        ),
+        (
+            b"<p>******* Each market",
+            b"<p>On Monday, December 7, 2026, NYSE equities will close at 3:00 p.m. ET."
+            b"</p><p>******* Each market",
+            "hours notice",
+        ),
+        (
+            b"<p>******* Each market",
+            b"<p>NYSE equities will close at 3:00 pm EST on Monday, December 7, 2026."
+            b"</p><p>******* Each market",
+            "hours notice",
+        ),
+        (
+            b"<p>******* Each market",
+            b"<p>NYSE will be closed on Dec. 24, 2026.</p><p>******* Each market",
+            "closure notice",
+        ),
+        (
+            b"<p>******* Each market",
+            b"<p>NYSE will not open on December 24, 2026.</p><p>******* Each market",
+            "closure notice",
+        ),
+        (
             b"Core Trading Session: 9:30 a.m. to 4:00 p.m. ET",
             b"Core Trading Session: 9:30 a.m. to 3:00 p.m. ET",
             "core trading hours",
@@ -226,13 +255,44 @@ def test_redesigned_nyse_markup_rechecks_without_rebinding_window(
             b"<p>Core Trading Session: 9:30 a.m. to 3:00 p.m. ET<br/>",
             "core trading hours",
         ),
+        (
+            b"<h6><span>Tapes B &amp; C</span></h6>"
+            b"<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong></p>"
+            b"</div><button><span>NYSE American</span></button>",
+            b"<h6><span>Tapes B &amp; C</span></h6>"
+            b"<p><strong>Regular hours unavailable</strong></p>"
+            b"</div><h5>NYSE American</h5>",
+            "core trading hours",
+        ),
+        (
+            b"<h6><span>Tapes B &amp; C</span></h6>"
+            b"<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong></p>",
+            b"<h6><span>Tapes B &amp; C</span></h6>"
+            b"<p><strong>Regular hours unavailable</strong></p>"
+            b"<h5>NYSE American</h5>"
+            b"<p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</strong></p>",
+            "core trading hours",
+        ),
+        (
+            b"<h6><span>Tape A</span></h6>",
+            b"<h6><span>Tape A</span></h6><h6><span>Tape A</span></h6>",
+            "core trading hours",
+        ),
     ],
     ids=[
         "weekday-free-closure",
+        "dated-close-time",
+        "date-first-close-time",
+        "dated-close-time-with-est",
+        "abbreviated-date-closure",
+        "dated-no-open",
         "changed-hours",
         "missing-hours",
         "missing-hours-section",
         "ambiguous-hours",
+        "missing-tape-hours-with-adjacent-venue-heading",
+        "unsupported-heading-in-nyse-panel",
+        "ambiguous-tape-heading",
     ],
 )
 def test_current_nyse_calendar_records_refusal_without_rebinding(
