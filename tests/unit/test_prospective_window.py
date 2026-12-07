@@ -1,6 +1,11 @@
 """NYSE-backed prospective windows and their immutable state binding."""
 
+import json
 from datetime import UTC, date, datetime
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
 
 from drift.prospective import config
 
@@ -108,6 +113,114 @@ def _nyse_html() -> bytes:
     )
     table += "<p>Each market will close early at 1:00 p.m. on Monday, July 3, 2028.</p>"
     return table.encode()
+
+
+def _redesigned_nyse_html() -> bytes:
+    source = _nyse_html().replace(
+        b"<th>Holiday</th>",
+        b"<th><div><style>.container {margin: 0}</style>"
+        b"<p><span>Holiday</span><sup><span>1</span></sup></p></div></th>",
+    )
+    source = source.replace("—*".encode(), "—<sup>2</sup>".encode())
+    source = source.replace(
+        b"Tuesday, July 4</td>", b"Tuesday, July 4<sup>5</sup></td>"
+    )
+    source = source.replace(
+        b"Friday, December 25</td>",
+        b"<div><style>.date {margin: 0}</style>"
+        b"<p><span>Friday, December 25</span><sup><span>7</span></sup></p></div></td>",
+    )
+    source = source.replace(
+        b"Friday, December 24</td>",
+        b"Friday, December 24<sup>8</sup> (Christmas Day observed)</td>",
+    )
+    source = source.replace(b"Friday, November 26, 2027", b"November 26, 2027")
+    source = source.replace(b"Friday, November 24, 2028.", b"November 24, 2028.")
+    source = source.replace(
+        b"<p>Each market will close early at 1:00 p.m. "
+        b"on Thursday, December 24, 2026.</p>",
+        b"<p>******* Each market will close early at 1:00 p.m. "
+        b"on Thursday, December 24, 2026.</p>"
+        b"<p><sup><span>7 </span></sup><span> Each market will close early at "
+        b"1:00 p.m. on Thursday, December 24, 2026.</span></p>",
+    )
+    return source + b"<p><sup>8</sup> Late trading sessions will close at 5:00 p.m.</p>"
+
+
+def test_redesigned_nyse_markup_rechecks_without_rebinding_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective import window
+
+    received = datetime(2026, 12, 2, 22, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: received)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), received))
+    saved = window.configure_window(tmp_path, requested_start=date(2026, 12, 3))
+    record = (tmp_path / "window.json").read_bytes()
+
+    received = datetime(2026, 12, 7, 15, tzinfo=UTC)
+    redesigned = _redesigned_nyse_html()
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (redesigned, received))
+    window.verify_current_window(tmp_path)
+
+    assert window.parse_nyse_calendar(redesigned) == saved.calendar
+    assert window.load_window(tmp_path) == saved
+    assert (tmp_path / "window.json").read_bytes() == record
+    digest = sha256(redesigned).hexdigest()
+    assert (tmp_path / f"nyse-calendar-{digest}.html").read_bytes() == redesigned
+    check = next((tmp_path / "calendar-checks").glob("*.json"))
+    receipt = json.loads(check.read_bytes())
+    assert receipt["status"] == "compatible"
+    assert receipt["window_binding"] == saved.binding
+    assert receipt["source_sha256"] == digest
+
+
+@pytest.mark.parametrize(
+    ("original", "changed", "error"),
+    [
+        (
+            b"on Thursday, December 24, 2026.</span>",
+            b"on Wednesday, December 23, 2026.</span>",
+            "ambiguous",
+        ),
+        (b"1:00 p.m.", b"2:00 p.m.", "early-close notice"),
+        (b"November 26, 2027", b"November 25, 2027", "weekday"),
+        (b"Friday, December 25</span>", b"Friday, December 257</span>", "holiday date"),
+        (b"<tr><td>Christmas Day</td>", b"<tr><td>Extra closure</td>", "unrecognized"),
+        (b"<sup><span>1</span></sup>", b"<sup><span>1</span>", "unclosed footnote"),
+        (
+            b"<tr><td>Labor Day</td><td>Monday, September 7</td>"
+            b"<td>Monday, September 6</td><td>Monday, September 4</td></tr>",
+            b"",
+            "holiday table is incomplete",
+        ),
+        (
+            b"</table>",
+            b"</table><table><tr><th>Holiday</th><th>2026</th><th>2027</th></tr></table>",
+            "missing or ambiguous",
+        ),
+    ],
+)
+def test_redesigned_nyse_markup_refuses_ambiguous_or_invalid_data(
+    original: bytes, changed: bytes, error: str
+) -> None:
+    from drift.prospective.window import parse_nyse_calendar
+
+    source = _redesigned_nyse_html()
+    mutated = source.replace(original, changed, 1)
+    assert mutated != source
+    with pytest.raises(ValueError, match=error):
+        parse_nyse_calendar(mutated)
+
+
+def test_redesigned_nyse_markup_requires_marked_christmas_early_close() -> None:
+    from drift.prospective.window import parse_nyse_calendar
+
+    source = _redesigned_nyse_html().replace(
+        b"on Thursday, December 24, 2026.", b"on Wednesday, December 23, 2026."
+    )
+    with pytest.raises(ValueError, match="early-close dates are incomplete"):
+        parse_nyse_calendar(source)
 
 
 def test_nyse_calendar_extracts_holidays_and_early_closes() -> None:
