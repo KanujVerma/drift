@@ -158,7 +158,7 @@ def ready(
     fake: FakePaper,
     tmp_path: Path,
     sealed: tuple[Path, UUID],
-) -> tuple[httpx.Client, SQLiteLedger, str]:
+) -> tuple[httpx.Client, SQLiteLedger, paper.PaperApproval]:
     http = httpx.Client(
         transport=httpx.MockTransport(fake.request), follow_redirects=False
     )
@@ -189,7 +189,14 @@ def ready(
     assert all(method == "GET" for method, _ in fake.requests)
     digest = receipt["approval_digest"]
     assert isinstance(digest, str)
-    return http, ledger, digest
+    approval = paper.PaperApproval(
+        decision="approve_one_order",
+        intent_sha256=digest,
+        approved_by="fixture owner",
+        approved_at=NOW,
+        owner_reply_sha256="b" * 64,
+    )
+    return http, ledger, approval
 
 
 def test_paper_fill_reopens_and_reconciles_once(
@@ -250,7 +257,12 @@ def test_order_approval_account_and_regular_session_are_required(
     http, ledger, approval = ready(broker, tmp_path, sealed)
     with closing(http):
         with pytest.raises(ValueError, match="does not match"):
-            paper.dispatch(http, ledger, "different", lambda: NOW)
+            paper.dispatch(
+                http,
+                ledger,
+                approval.model_copy(update={"intent_sha256": "c" * 64}),
+                lambda: NOW,
+            )
         broker.account = ORDER
         with pytest.raises(ValueError, match="different account"):
             paper.dispatch(http, ledger, approval, lambda: NOW)
@@ -274,6 +286,27 @@ def test_redirect_is_not_followed_and_attempt_cannot_retry(
         with pytest.raises(ValueError, match="already attempted"):
             paper.dispatch(http, ledger, approval, lambda: NOW)
     assert broker.posts == 1
+
+
+def test_session_can_close_between_attempt_and_post(
+    tmp_path: Path, sealed: tuple[Path, UUID]
+) -> None:
+    broker = FakePaper()
+    http, ledger, approval = ready(broker, tmp_path, sealed)
+    moments = iter((NOW, NOW, SESSION.replace(hour=21, minute=1)))
+    with closing(http):
+        with pytest.raises(ValueError, match="recorded attempt"):
+            paper.dispatch(http, ledger, approval, lambda: next(moments))
+        with pytest.raises(ValueError, match="already attempted"):
+            paper.dispatch(http, ledger, approval, lambda: NOW)
+        restarted = SQLiteLedger(ledger.path, create_schema=False)
+        assert paper.status(http, restarted, NOW)["status"] == "expired_before_post"
+    assert broker.posts == 0
+    assert [event.event_type for event in ledger.verified_events()] == [
+        paper.PREPARED,
+        paper.ATTEMPTED,
+        paper.EXPIRED_BEFORE_POST,
+    ]
 
 
 def test_unsealed_buy_cannot_prepare_even_after_supervisor_review(
@@ -306,6 +339,12 @@ def test_cli_refuses_an_alternative_state_path(
     assert paper.main(["--state", str(alternate), "status"]) == 2
     assert "fixed private journal" in capsys.readouterr().err
     assert not alternate.exists()
+
+
+def test_preparation_digest_alone_cannot_authorize_dispatch() -> None:
+    with pytest.raises(SystemExit) as error:
+        paper.main(["dispatch", "--approve", "c" * 64])
+    assert error.value.code == 2
 
 
 def test_day_order_can_expire_flat_after_restart(

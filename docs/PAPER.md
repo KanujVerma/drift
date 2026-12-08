@@ -20,18 +20,21 @@ uv run --locked python -m drift.paper prepare \
   --session "$session_date" --limit-price "$limit_price"
 ```
 
-Present the resulting order, account suffix and fingerprint, session, and purpose
-for decision-specific owner approval. Retain the approval alongside the exact
-intent digest. Run the following command in a supervised terminal during the
-approved regular session only after the owner approves those terms.
+Present the order, account suffix and fingerprint, session, and purpose to the
+owner. After explicit approval, the supervisor creates an approval JSON file
+with `decision` set to `approve_one_order`, the prepared `intent_sha256`,
+the owner's name as `approved_by`, the UTC `approved_at` time, and
+`owner_reply_sha256` from the exact approval message. Keep the original
+approval privately. The supervisor attests to the owner's approval.
 
 ```sh
 uv run --locked python -m drift.paper dispatch \
-  --approve "$approval_digest"
+  --approval-file "$approval_file"
 ```
 
 Dispatch rechecks the account, asset, open orders, positions, risk limits, and
-market session. It records the attempt before issuing the single POST to
+market session. It records the approval and attempt, then checks the clock
+again immediately before issuing the single POST to
 `paper-api.alpaca.markets`. A timeout, interruption, or rejection consumes the
 attempt. The broker lookup uses a stable client order ID derived from the
 account and proposal, including if the same candidate is inspected again.

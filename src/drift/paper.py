@@ -16,7 +16,7 @@ from uuid import UUID
 import httpx
 from pydantic import Field, model_validator
 
-from drift.domain.common import UUID7, FrozenModel, SHA256Hash
+from drift.domain.common import UUID7, FrozenModel, NonBlankStr, SHA256Hash, UTCDateTime
 from drift.domain.evaluator_portfolio import PortfolioFillV1
 from drift.domain.events import AuditEvent
 from drift.errors import LedgerIntegrityError
@@ -54,12 +54,21 @@ BOOK = "paper-order.sqlite"
 DEFAULT_STATE = Path(getpwuid(os.getuid()).pw_dir) / ".local/share/drift/paper-trial"
 PREPARED = "paper.prepared"
 ATTEMPTED = "paper.attempted"
+EXPIRED_BEFORE_POST = "paper.expired_before_post"
 SUBMISSION = "paper.submission_readback"
 RECONCILIATION = "paper.reconciliation"
 TERMINAL = frozenset(("filled", "expired", "canceled", "rejected"))
 OPEN = frozenset(
     ("new", "accepted", "pending_new", "accepted_for_bidding", "pending_cancel")
 )
+
+
+class PaperApproval(FrozenModel):
+    decision: Literal["approve_one_order"]
+    intent_sha256: SHA256Hash
+    approved_by: NonBlankStr
+    approved_at: UTCDateTime
+    owner_reply_sha256: SHA256Hash
 
 
 class PaperIntent(FrozenModel):
@@ -425,12 +434,12 @@ def _order_readback(intent: PaperIntent, data: Json) -> dict[str, Json]:
 def dispatch(
     http: httpx.Client,
     ledger: SQLiteLedger,
-    approval: str,
+    approval: PaperApproval,
     clock: Callable[[], datetime],
 ) -> dict[str, Json]:
     events = ledger.verified_events()
     intent = _intent(events)
-    if approval != identity_hash(intent):
+    if approval.intent_sha256 != identity_hash(intent):
         raise ValueError("approval digest does not match the exact paper intent")
     if len(events) != 1:
         raise ValueError("paper dispatch was already attempted; use GET-only status")
@@ -456,14 +465,33 @@ def dispatch(
         or not session.opened_at <= now < session.closed_at - timedelta(seconds=30)
     ):
         raise ValueError("paper dispatch requires the approved regular market session")
+    if approval.approved_at > now:
+        raise ValueError("owner approval cannot be dated in the future")
     attempt = _record(
         ledger,
         events,
         intent,
         ATTEMPTED,
         now,
-        {"approval_digest": approval, "cash": cash},
+        {"approval": model_json(approval), "cash": cash},
     )
+    before_post = clock()
+    if not now <= before_post < session.closed_at - timedelta(seconds=30):
+        _record(
+            ledger,
+            (*events, attempt),
+            intent,
+            EXPIRED_BEFORE_POST,
+            max(now, before_post),
+            {
+                "status": "expired_before_post",
+                "client_order_id": intent.client_order_id,
+                "clock_at_refusal": before_post.isoformat(),
+            },
+        )
+        raise ValueError(
+            "paper clock left the dispatch window after the recorded attempt"
+        )
     try:
         data = _request(http, "POST", "/v2/orders", body=intent.order())
         receipt = _order_readback(intent, data)
@@ -574,8 +602,11 @@ def status(http: httpx.Client, ledger: SQLiteLedger, now: datetime) -> dict[str,
     if events[1].event_type != ATTEMPTED:
         raise LedgerIntegrityError("paper submission attempt is missing")
     attempt = thaw(events[1].payload)
-    if attempt.get("approval_digest") != identity_hash(intent):
+    approval = PaperApproval.model_validate_json(json.dumps(attempt.get("approval")))
+    if approval.intent_sha256 != identity_hash(intent):
         raise LedgerIntegrityError("paper submission is missing its exact approval")
+    if len(events) == 3 and events[2].event_type == EXPIRED_BEFORE_POST:
+        return thaw(events[2].payload)
     account = _object(_request(http, "GET", "/v2/account"))
     if (
         _fingerprint(account) != intent.account_fingerprint
@@ -641,7 +672,7 @@ def main(argv: list[str] | None = None) -> int:
     send = actions.add_parser(
         "dispatch", help="make one operator-approved paper submission"
     )
-    send.add_argument("--approve", required=True)
+    send.add_argument("--approval-file", required=True, type=Path)
     actions.add_parser("status", help="read back and reconcile the paper account")
     args = parser.parse_args(argv)
     state = args.state.resolve()
@@ -696,7 +727,10 @@ def main(argv: list[str] | None = None) -> int:
                     now=datetime.now(UTC),
                 )
             elif args.operation == "dispatch":
-                result = dispatch(http, ledger, args.approve, lambda: datetime.now(UTC))
+                approval = PaperApproval.model_validate_json(
+                    args.approval_file.read_bytes()
+                )
+                result = dispatch(http, ledger, approval, lambda: datetime.now(UTC))
             else:
                 result = status(http, ledger, datetime.now(UTC))
     except (OSError, ValueError, LedgerIntegrityError) as error:
