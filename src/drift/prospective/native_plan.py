@@ -75,8 +75,6 @@ def load_claim(state: Path, day: date) -> TurnClaim | None:
 
 def recover_reply(state: Path, day: date, claim: TurnClaim) -> TurnReply:
     path = state / f"plan-reply-{day.isoformat()}.json"
-    # The retained copy is useful for audit, but only native history establishes
-    # the origin of a reply that has not yet been staged in the ledger.
     thread = _thread_read(claim.session_id)
     turns = thread["turns"]
     if (
