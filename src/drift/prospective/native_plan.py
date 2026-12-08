@@ -75,12 +75,8 @@ def load_claim(state: Path, day: date) -> TurnClaim | None:
 
 def recover_reply(state: Path, day: date, claim: TurnClaim) -> TurnReply:
     path = state / f"plan-reply-{day.isoformat()}.json"
-    if path.exists():
-        reply = TurnReply.model_validate_json(path.read_bytes())
-        if reply.claim != claim:
-            raise ValueError("the retained reply does not match the native claim")
-        return reply
-
+    # The retained copy is useful for audit, but only native history establishes
+    # the origin of a reply that has not yet been staged in the ledger.
     thread = _thread_read(claim.session_id)
     turns = thread["turns"]
     if (
@@ -128,7 +124,10 @@ def recover_reply(state: Path, day: date, claim: TurnClaim) -> TurnReply:
         completed_at=completed,
         answer=finals[0],
     )
-    _immutable_write(path, reply.model_dump_json().encode())
+    if path.exists() and TurnReply.model_validate_json(path.read_bytes()) != reply:
+        raise ValueError("the retained reply differs from the original native reply")
+    if not path.exists():
+        _immutable_write(path, reply.model_dump_json().encode())
     return reply
 
 

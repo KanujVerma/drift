@@ -537,10 +537,17 @@ def _qualified_sessions(
     closes = {session.local_date: session.closed_at for session in packet.sessions}
     marks: dict[str, AuditEvent] = {}
     for event in events:
-        if event.event_type == MARK and event.timestamp <= now:
-            snapshot = thaw(event.payload).get("snapshot")
-            if isinstance(snapshot, dict) and snapshot.get("marked") is True:
-                marks[str(snapshot["session"])] = event
+        if event.event_type not in (FILL, MARK) or event.timestamp > now:
+            continue
+        payload = thaw(event.payload)
+        snapshot = payload.get("snapshot")
+        if not isinstance(snapshot, dict):
+            continue
+        session = str(snapshot["session"])
+        if event.event_type == FILL and payload.get("status") == "filled":
+            marks.pop(session, None)
+        elif event.event_type == MARK and snapshot.get("marked") is True:
+            marks[session] = event
     for row in attestations:
         plan = seals.get(row.seal_hash)
         mark = marks.get(row.session.isoformat())

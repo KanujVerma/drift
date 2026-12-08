@@ -45,10 +45,10 @@ fixed. Keep study changes in isolated runs with separate evidence.
 
 | Work | Next evidence |
 | --- | --- |
-| Supervised prospective simulation | Verify one approved plan per date, exact response recovery, and T3 Code delivery to the owner conversation. Track the original missed dates, then reconcile the original settlement tail before adding the verified future shortfall to the same book. |
-| Whole-portfolio historical backtesting | Use the existing whole-book CLI for isolated portfolio replays. Keep the reproduced scripted reference and older momentum controls. Qualify historical availability and corporate actions before a matched frozen model run. |
-| Learning and improvement | Compare full and compacted context on the same frozen cases. Track citation validity, decision quality, abstentions and usage before considering a change to the prospective configuration. |
-| Supervised Alpaca paper | Reconcile the existing paper account readback. Verify exact supervised order approval, paper-only routing and broker-side readback before any paper submit. |
+| Supervised prospective simulation | The December 8 readback recorded two completed decisions and two missed dates. Keep recurrence paused until T3 can verify subscription-only access before dispatch and deliver a scheduler-originated alert to the owner conversation. Reconcile the original settlement tail before extending the same book. |
+| Whole-portfolio historical backtesting | Preserve the 36 scripted portfolio plans and 12 simulated fills as reference results. A separate small replay sealed six native Sol portfolio plans, all in cash. Continue to use isolated books and disclose the limits of reconstructed availability and bar-open fills. |
+| Learning and improvement | A development-derived lesson added cited alternatives and explicit reassessment triggers on two held-out dates. Both arms held cash, and the lesson used more tokens. Preserve the result and keep the prospective investor fixed. Treat citation-retention and context-size checks separately. |
+| Supervised Alpaca paper | A read-only preflight confirmed an active account with no positions or open orders. Verify exact owner approval, account and route binding, and the one-order limit before dispatch. Verify terminal broker state, ledger reconciliation and duplicate prevention before claiming execution readiness. |
 | Research and opportunity discovery | Continue screening and source verification. Keep the funnel grounded in dated primary evidence and record material counter-theses, missing coverage and mandate escalations. |
 | Repository and documentation | Keep the existing CLI and ledger as the operating path. Maintain the [whole-portfolio guide](WHOLE_PORTFOLIO.md) and record study evidence in its own run artifacts. |
 
@@ -57,10 +57,9 @@ fixed. Keep study changes in isolated runs with separate evidence.
 - **Offline development and simulation:** Use authorized local and synthetic
   evidence with its limitations. Offline results are not connected paper
   evidence, live readiness or permission to use a provider.
-- **Paper validation:** A future goal, subject to explicit authorization for
-  any broker connection or external provider access, an approved mandate,
-  appropriate controls and prospective evidence. Simulation alone does not
-  complete it.
+- **Paper validation:** Verify one explicitly approved order through its broker
+  lifecycle under a separate paper-only boundary. Account access and offline
+  simulations are preliminary evidence.
 - **$100 pilot:** Future intent only, after paper validation and a separate
   explicit real-money authorization. The figure is not permission to fund an
   account, connect, place orders or spend money.

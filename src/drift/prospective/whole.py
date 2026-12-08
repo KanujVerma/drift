@@ -439,6 +439,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
                 _require_review_session(packet, now, review.timestamp)
                 payload["native_turn_id"] = str(reply.turn_id)
                 payload["native_started_at"] = reply.started_at.isoformat()
+                payload["native_reply_sha256"] = identity_hash(reply)
             payload["native_runtime"] = model_json(runtime)
         elif args.runtime is not None:
             raise ValueError("native runtime receipts are supported by live books")
@@ -549,7 +550,7 @@ def _open_live_decision_window(
 
 
 def _require_native_stage_claim(stage: AuditEvent) -> None:
-    if "native_turn_id" not in thaw(stage.payload):
+    if "native_reply_sha256" not in thaw(stage.payload):
         raise ValueError("an unsealed live stage requires its native turn claim")
 
 

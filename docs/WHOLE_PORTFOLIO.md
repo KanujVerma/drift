@@ -107,7 +107,7 @@ whole collect-live                          # after the seal, requests eligible 
 whole settle
 whole collect-live                          # after publication of the session close
 whole settle                                # process retained trades received by cutoff
-whole mark                                  # when holding any positions
+whole mark                                  # at each eligible close, including all cash
 whole status
 ```
 
@@ -117,6 +117,7 @@ or stale review leaves that attempt closed for the day. Collection, screening,
 settlement, closing valuation and escalation can continue after the cutoff.
 A later collection, settlement or mark records an expired unsealed intent
 before it proceeds, so a partial decision cannot authorize a fill.
+Repeat the close mark when a delayed fill changes that session's valuation.
 
 For each live planning attempt, start an empty dedicated Codex session and
 save the exact prompt ending in the raw `whole context` JSON output. Verify the
@@ -132,7 +133,8 @@ Only a new claim authorizes the runner to send once. If the response or turn ID
 is lost, recover it from that session. An existing claim, unresolved turn or
 mismatched prompt is a stop for a replacement request. Recovery reads native
 history, retains the exact answer and can be used after the cutoff for
-inspection. Thread configuration is not per-turn telemetry. Stage with the
+inspection. The retained reply is checked against native history on recovery
+and staging. Thread configuration is not per-turn telemetry. Stage with the
 exact saved answer and the separately verified runtime receipt while the
 original decision window is open. The native turn itself must start before
 10:10 a.m. Central. A late response
@@ -182,10 +184,12 @@ Keep all reports in the designated owner conversation. The approved
 supervised start is 9:10 a.m. Central. Use the regular close plus 45 minutes for
 the closing report. On early-close days that is 12:45 p.m. Central. Keep later
 event and settlement checks independent of decision eligibility, and include
-the weekly summary in the Friday close report. Before enabling a routine,
-verify the native scheduler delivery, the exact source revision and the
-subscription-only route on its own runs. A successful scheduler status is
-insufficient for declaring a complete decision or valuation.
+the weekly summary in the Friday close report. Keep recurrence paused until
+the scheduler can enforce subscription-only usage before starting a model
+turn and deliver a scheduler-originated alert to the intended conversation.
+The current bound scheduler dispatch follows the thread's active provider
+and reports prompt delivery. Verify the exact source revision and the
+resulting decision and valuation separately.
 
 After the current segment's settlement tail closes, verify outstanding legs
 and assemble the complete supervisor qualification list. Each qualifying

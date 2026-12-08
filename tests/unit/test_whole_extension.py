@@ -93,12 +93,20 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
     call(state, capsys, "collect-live")
     original_seal = seal([("AAPL", "buy", 1)])
     observed = now + timedelta(seconds=2)
-    now += timedelta(seconds=10)
+    now = CLOSE + timedelta(minutes=5)
+    current = market(now, closed=True)
+    call(state, capsys, "collect-live")
+    assert call(state, capsys, "mark")["status"] == "marked"
+    ledger = SQLiteLedger.open_existing(state / BOOK)
+    stale_mark = ledger.verified_events()[-1]
+    assert stale_mark.event_type == MARK
+
+    now += timedelta(minutes=5)
     trade_id = (
         f"{TRADE_SOURCE}:AAPL:{observed.strftime('%Y-%m-%dT%H:%M:%S.000000000Z')}:V:17"
     )
     current = replace(
-        market(now),
+        market(now, closed=True),
         trades=(
             Trade(
                 "AAPL",
@@ -113,15 +121,8 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
     call(state, capsys, "collect-live")
     assert call(state, capsys, "settle")["report"]["cash"] == "9899"
 
-    now = CLOSE + timedelta(minutes=5)
-    current = market(now, closed=True)
-    call(state, capsys, "collect-live")
-    assert call(state, capsys, "mark")["status"] == "marked"
     opening_close = now
-    ledger = SQLiteLedger.open_existing(state / BOOK)
     prefix = ledger.verified_events()
-    mark = prefix[-1]
-    assert mark.event_type == MARK
     receipt = {
         "session": START.date().isoformat(),
         "seal_hash": original_seal["seal_hash"],
@@ -140,7 +141,7 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
     qualified = {
         "session": receipt["session"],
         "seal_hash": receipt["seal_hash"],
-        "mark_hash": mark.event_hash,
+        "mark_hash": stale_mark.event_hash,
         "subscription_receipt_sha256": receipt_sha,
     }
     original_packet, *_ = load_inputs(prefix)
@@ -148,6 +149,19 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
     original_capture = (state / whole_market.CAPTURE).read_bytes()
     original_report = call(state, capsys, "status")["report"]
     tail = original_packet.sessions[-1].closed_at
+    now = tail + timedelta(minutes=45)
+
+    qualification.write_text(json.dumps([qualified]))
+    refuse(state, capsys, "lacks an eligible seal and mark", *args)
+    assert ledger.verified_events() == prefix
+
+    now = opening_close
+    assert call(state, capsys, "mark")["status"] == "marked"
+    prefix = ledger.verified_events()
+    mark = prefix[-1]
+    assert mark.event_type == MARK
+    qualified["mark_hash"] = mark.event_hash
+    original_report = call(state, capsys, "status")["report"]
     now = tail + timedelta(minutes=45)
 
     qualification.write_text(json.dumps([{**qualified, "mark_hash": "b" * 64}]))

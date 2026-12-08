@@ -231,7 +231,20 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
 
     monkeypatch.setattr(native_plan, "_thread_read", read_native)
     day = now.date().isoformat()
+    claim = native_plan.load_claim(state, now.date())
+    assert claim is not None
+    retained_reply = state / f"plan-reply-{day}.json"
+    retained_reply.write_text(
+        native_plan.TurnReply(
+            claim=claim,
+            turn_id=uuid7(),
+            started_at=now - timedelta(days=1),
+            completed_at=now,
+            answer=plan_file.read_text(),
+        ).model_dump_json()
+    )
     refuse(state, capsys, "sole turn", "recover-turn", day)
+    retained_reply.unlink()
     turn_id = str(uuid7())
     answer = plan_file.read_text()
     thread["turns"] = [
@@ -253,7 +266,7 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
     recovered = call(state, capsys, "recover-turn", day)
     assert (recovered["turn_id"], recovered["answer"]) == (turn_id, answer)
     assert call(state, capsys, "recover-turn", day) == recovered
-    assert reads == [session_id, session_id]
+    assert reads == [session_id, session_id, session_id]
     recovery = native_plan.recover_reply
     with monkeypatch.context() as late:
         late.setattr(
@@ -289,6 +302,9 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
     inspected = call(state, capsys, "inspect-stage")["stage"]
     assert inspected["native_runtime"]["trace_sha256"] == "a" * 64
     assert inspected["native_turn_id"] == turn_id
+    assert inspected["native_reply_sha256"] == identity_hash(
+        native_plan.TurnReply.model_validate_json(json.dumps(recovered))
+    )
     now += timedelta(seconds=1)
     call(
         state,
