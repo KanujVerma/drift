@@ -447,12 +447,22 @@ class WholeWindowExtension(FrozenModel):
     split_invalidated_sessions: tuple[WholeQualifiedSession, ...] = ()
 
 
-def split_dates(packet: ResearchPacket, as_of: datetime) -> dict[str, tuple[date, ...]]:
+def split_dates(
+    packet: ResearchPacket,
+    as_of: datetime,
+    *,
+    eligible_ids: set[str] | None = None,
+) -> dict[str, tuple[date, ...]]:
     from drift.prospective.config import NY
 
     found: dict[str, list[date]] = {}
     for item in packet.evidence:
-        if item.available_at > as_of or item.observed_at > as_of:
+        if (
+            item.available_at > as_of
+            or item.observed_at > as_of
+            or eligible_ids is not None
+            and item.evidence_id not in eligible_ids
+        ):
             continue
         day = split_date(item.source_label, item.evidence_id, item.symbol)
         if day is not None and day <= as_of.astimezone(NY).date():
@@ -467,10 +477,11 @@ def unadjusted_split_positions(
     as_of: datetime,
     *,
     effective_through: date | None = None,
+    eligible_split_ids: set[str] | None = None,
 ) -> set[str]:
     from drift.prospective.config import NY
 
-    splits = split_dates(packet, as_of)
+    splits = split_dates(packet, as_of, eligible_ids=eligible_split_ids)
     prices = {item.evidence_id: item for item in packet.evidence}
     affected: set[str] = set()
     for security_id, symbol in held.items():
@@ -532,8 +543,29 @@ def split_affected_at_mark(
         ):
             raise LedgerIntegrityError("the certified close has an invalid holding")
         held[security_id] = symbol
+    market_ids: set[str] = set()
+    inputs = {item.evidence_id: item for item in packet.evidence}
+    for event in events:
+        if event.event_type != WHOLE_MARKET or event.timestamp > as_of:
+            continue
+        rows = thaw(event.payload).get("evidence")
+        if not isinstance(rows, list):
+            raise LedgerIntegrityError("market receipt is missing its evidence")
+        for row in rows:
+            if (
+                isinstance(row, dict)
+                and isinstance(identifier := row.get("evidence_id"), str)
+                and (item := inputs.get(identifier)) is not None
+                and item.observed_at == item.available_at <= event.timestamp
+            ):
+                market_ids.add(identifier)
     return unadjusted_split_positions(
-        packet, events[: events.index(mark)], held, as_of, effective_through=session
+        packet,
+        events[: events.index(mark)],
+        held,
+        as_of,
+        effective_through=session,
+        eligible_split_ids=market_ids,
     )
 
 
@@ -582,9 +614,10 @@ def _extend_whole_calendar(
                 or not set(qualified) <= dates.difference(packet.settlement_only_dates)
             ):
                 raise ValueError("extension does not bind to the prior calendar")
-            if invalidated:
+            if invalidated or extension.qualified_sessions:
                 prefix = events[:index]
                 visible_packet = _apply_recorded_inputs(packet, prefix, event.timestamp)
+            if invalidated:
                 prior_events = {entry.event_hash: entry for entry in prefix}
                 for row in invalidated:
                     mark = prior_events.get(row.mark_hash)
@@ -592,6 +625,15 @@ def _extend_whole_calendar(
                         visible_packet, prefix, event.timestamp, row.session, mark
                     ):
                         raise ValueError("split disqualification lacks evidence")
+            if extension.qualified_sessions:
+                from drift.prospective.whole_market import _qualified_sessions
+
+                _qualified_sessions(
+                    visible_packet,
+                    prefix,
+                    event.timestamp,
+                    extension.qualified_sessions,
+                )
             packet = packet.model_copy(
                 update={
                     "sessions": packet.sessions + extension.sessions,

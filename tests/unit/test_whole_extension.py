@@ -22,6 +22,7 @@ from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     MARK,
+    WHOLE_RESEARCH,
     WHOLE_WINDOW_EXTENSION,
     load_inputs,
     model_json,
@@ -35,7 +36,7 @@ from drift.prospective.whole import BOOK
 
 
 @pytest.mark.parametrize(
-    "split_timing", ["none", "before_extension", "after_extension"]
+    "split_timing", ["none", "before_extension", "after_extension", "research"]
 )
 def test_live_extension_preserves_original_history_and_retries_without_appending(
     tmp_path: Path,
@@ -212,7 +213,7 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
             "subscription_receipt_sha256": later_digest,
         }
         now += timedelta(minutes=1)
-        if split_timing == "after_extension":
+        if split_timing in {"after_extension", "research"}:
             receipt_path.write_bytes(receipt_body)
             now = tail + timedelta(minutes=45)
             qualification.write_text(json.dumps([qualified, later_qualified]))
@@ -225,6 +226,55 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
             current = market(now)
             tail = effective.sessions[-1].closed_at
             args = (args[0], args[1], first["extension_hash"], *args[3:])
+        if split_timing == "research":
+            writer = SQLiteLedger(state / BOOK, create_schema=False)
+            whole._append(
+                writer,
+                ledger.verified_events(),
+                WHOLE_RESEARCH,
+                now,
+                {
+                    "evidence": [
+                        {
+                            "evidence_id": f"alpaca:split:AAPL:{session.local_date}",
+                            "kind": "news",
+                            "symbol": "AAPL",
+                            "observed_at": now.isoformat(),
+                            "available_at": now.isoformat(),
+                            "summary": "Split claim stored in a research receipt.",
+                            "source_label": "alpaca-corporate-action",
+                            "limitations": ["Synthetic research fixture"],
+                        }
+                    ],
+                    "benchmark": [],
+                },
+            )
+            prefix = ledger.verified_events()
+            now = tail + timedelta(minutes=45)
+            prior = whole_market._extension_event(prefix[-2])
+            unsupported = prior.model_copy(
+                update={
+                    "previous_extension_hash": prefix[-2].event_hash,
+                    "source_received_at": now,
+                    "qualified_sessions": prior.qualified_sessions[:1],
+                    "split_invalidated_sessions": prior.qualified_sessions[1:],
+                    "sessions": whole_market._future_sessions(
+                        window.parse_nyse_calendar(source),
+                        after=effective.sessions[-1].local_date,
+                        since=now,
+                        count=24,
+                    ),
+                }
+            )
+            payload = model_json(unsupported)
+            assert isinstance(payload, dict)
+            whole._append(writer, prefix, WHOLE_WINDOW_EXTENSION, now, payload)
+            with pytest.raises(
+                LedgerIntegrityError, match="invalid whole-portfolio"
+            ) as error:
+                replay(ledger.verified_events())
+            assert str(error.value.__cause__) == "split disqualification lacks evidence"
+            return
         current = replace(
             current,
             collected_at=now,
