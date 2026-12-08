@@ -214,4 +214,7 @@ The command captures the source calendar and appends only future decision and
 settlement sessions for the verified shortfall. The opening packet, original
 calendar and earlier decision and settlement history remain the replay basis
 for their original dates. The cutoff applies to future decision writes.
-Historical qualification still uses each original session's rules.
+Historical qualification still uses each original session's rules. If a later
+split disqualifies a previously certified close, omit that row from the next
+list. The next extension records the loss of credit and preserves the earlier
+extension and its archived receipt.

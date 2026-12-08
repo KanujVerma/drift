@@ -26,12 +26,14 @@ from drift.prospective.collect import SplitObservation, Trade
 from drift.prospective.whole import BOOK
 
 
-@pytest.mark.parametrize("late_split", [False, True])
+@pytest.mark.parametrize(
+    "split_timing", ["none", "before_extension", "after_extension"]
+)
 def test_live_extension_preserves_original_history_and_retries_without_appending(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
-    late_split: bool,
+    split_timing: str,
 ) -> None:
     now = PRIOR.replace(hour=22)
     current = market(now)
@@ -166,7 +168,7 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
     assert mark.event_type == MARK
     qualified["mark_hash"] = mark.event_hash
     original_report = call(state, capsys, "status")["report"]
-    if late_split:
+    if split_timing != "none":
         session = original_packet.sessions[1]
         now = session.opened_at + timedelta(minutes=3)
         current = market(now)
@@ -195,7 +197,26 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
         later_body = json.dumps(later_receipt).encode()
         later_digest = hashlib.sha256(later_body).hexdigest()
         (tmp_path / f"subscription-{later_digest}.json").write_bytes(later_body)
+        later_qualified = {
+            "session": later_receipt["session"],
+            "seal_hash": later_seal["seal_hash"],
+            "mark_hash": later_mark.event_hash,
+            "subscription_receipt_sha256": later_digest,
+        }
         now += timedelta(minutes=1)
+        if split_timing == "after_extension":
+            receipt_path.write_bytes(receipt_body)
+            now = tail + timedelta(minutes=45)
+            qualification.write_text(json.dumps([qualified, later_qualified]))
+            first = call(state, capsys, *args)
+            assert first["qualified_count"] == 2
+            effective = packet_through(ledger.verified_events())
+            now = effective.sessions[
+                len(original_packet.sessions)
+            ].opened_at + timedelta(minutes=2)
+            current = market(now)
+            tail = effective.sessions[-1].closed_at
+            args = (args[0], args[1], first["extension_hash"], *args[3:])
         current = replace(
             current,
             collected_at=now,
@@ -210,23 +231,26 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
         assert call(state, capsys, "status")["report"]["net_asset_value"] is None
         prefix = ledger.verified_events()
         now = tail + timedelta(minutes=45)
-        qualification.write_text(
-            json.dumps(
-                [
-                    {
-                        "session": later_receipt["session"],
-                        "seal_hash": later_seal["seal_hash"],
-                        "mark_hash": later_mark.event_hash,
-                        "subscription_receipt_sha256": later_digest,
-                    }
-                ]
-            )
-        )
+        qualification.write_text(json.dumps([qualified, later_qualified]))
         refuse(state, capsys, "unadjusted split affects", *args)
+        if split_timing == "after_extension":
+            qualification.write_text("[]")
+            refuse(
+                state, capsys, "retain the original certified session evidence", *args
+            )
         assert ledger.verified_events() == prefix
         receipt_path.write_bytes(receipt_body)
         qualification.write_text(json.dumps([qualified]))
         assert call(state, capsys, *args)["qualified_count"] == 1
+        updated = ledger.verified_events()
+        assert updated[:-1] == prefix
+        event = whole_market._extension_event(updated[-1])
+        assert [row.mark_hash for row in event.split_invalidated_sessions] == (
+            [later_mark.event_hash] if split_timing == "after_extension" else []
+        )
+        assert len(packet_through(updated).sessions) > len(
+            packet_through(prefix).sessions
+        )
         return
 
     now = tail + timedelta(minutes=45)

@@ -511,6 +511,20 @@ def require_live_book(state: Path, packet: ResearchPacket) -> bool:
     return True
 
 
+def _split_affected_at_mark(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    now: datetime,
+    session: date,
+    mark: AuditEvent,
+) -> set[str]:
+    marked_prefix = events[: events.index(mark) + 1]
+    *_, marked_kernel = replay(marked_prefix)
+    return _unadjusted_split_holdings(
+        packet, marked_prefix, marked_kernel, now, effective_through=session
+    )
+
+
 def _qualified_sessions(
     packet: ResearchPacket,
     events: tuple[AuditEvent, ...],
@@ -576,11 +590,7 @@ def _qualified_sessions(
             raise ValueError(
                 f"{row.session}: no same-date closing valuation and benchmark"
             )
-        marked_prefix = events[: events.index(mark) + 1]
-        *_, marked_kernel = replay(marked_prefix)
-        affected = _unadjusted_split_holdings(
-            packet, marked_prefix, marked_kernel, now, effective_through=row.session
-        )
+        affected = _split_affected_at_mark(packet, events, now, row.session, mark)
         if affected:
             raise ValueError(
                 f"{row.session}: unadjusted split affects {', '.join(sorted(affected))}"
@@ -649,14 +659,18 @@ def extend_live(
     authorized = sealed_actions(events, now)
     if any(leg.proposal_id in authorized for leg in pending):
         raise ValueError("settle outstanding approved legs before extending")
-    if existing is not None and not set(existing.qualified_sessions) <= set(
-        attestations
-    ):
-        raise ValueError(
-            "extension must retain the original certified session evidence"
-        )
-    counted = _qualified_sessions(packet, events, now, attestations)
     by_hash = {event.event_hash: event for event in events}
+    prior = set(existing.qualified_sessions) if existing is not None else set()
+    omitted = tuple(sorted(prior.difference(attestations), key=lambda row: row.session))
+    for row in omitted:
+        mark = by_hash.get(row.mark_hash)
+        if mark is None or not _split_affected_at_mark(
+            packet, events, now, row.session, mark
+        ):
+            raise ValueError(
+                "extension must retain the original certified session evidence"
+            )
+    counted = _qualified_sessions(packet, events, now, attestations)
     subscription_receipts = [
         _subscription_receipt(qualification_path.parent, row, by_hash)
         for row in counted
@@ -688,6 +702,7 @@ def extend_live(
         source_received_at=received,
         qualified_sessions=counted,
         sessions=sessions,
+        split_invalidated_sessions=omitted,
     )
     payload = model_json(extension)
     assert isinstance(payload, dict)
