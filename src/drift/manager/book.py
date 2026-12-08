@@ -441,6 +441,7 @@ class WholeWindowExtension(FrozenModel):
     source_received_at: UTCDateTime
     qualified_sessions: tuple[WholeQualifiedSession, ...]
     sessions: tuple[SimulationSession, ...]
+    split_invalidated_sessions: tuple[WholeQualifiedSession, ...] = ()
 
 
 def _extend_whole_calendar(
@@ -469,6 +470,7 @@ def _extend_whole_calendar(
             qualified = tuple(row.session for row in extension.qualified_sessions)
             dates = {session.local_date for session in packet.sessions}
             current_certified = set(extension.qualified_sessions)
+            invalidated = set(extension.split_invalidated_sessions)
             if (
                 WHOLE_LIVE not in packet.limitations
                 or WHOLE_PORTFOLIO_V1 not in mandate.acknowledgements
@@ -481,7 +483,8 @@ def _extend_whole_calendar(
                 or not 0 < decision_count <= WHOLE_SESSION_TARGET
                 or len(extension.sessions) != decision_count + WHOLE_EXTENSION_TAIL
                 or extension.sessions[0].opened_at <= event.timestamp
-                or not certified <= current_certified
+                or certified - current_certified != invalidated
+                or len(invalidated) != len(extension.split_invalidated_sessions)
                 or qualified != tuple(sorted(set(qualified)))
                 or not set(qualified) <= dates.difference(packet.settlement_only_dates)
             ):
