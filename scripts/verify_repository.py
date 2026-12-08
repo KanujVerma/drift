@@ -94,10 +94,10 @@ def compare(expected: JsonValue, actual: JsonValue, key: str = "stdout") -> None
 
 def state_path(workspace: Path, name: str) -> Path:
     path = PurePosixPath(name)
-    target = (workspace / path).resolve()
-    if path.is_absolute() or ".." in path.parts or target == workspace:
+    if path.is_absolute() or ".." in path.parts or not path.parts:
         raise ValueError(f"invalid fixture state path {name!r}")
-    if not target.is_relative_to(workspace):
+    target = (workspace / path).resolve()
+    if target == workspace or not target.is_relative_to(workspace):
         raise ValueError(f"fixture state path escapes the workspace: {name!r}")
     return target
 
@@ -146,6 +146,13 @@ def run_flow(flow_id: str, flow: Flow, scratch: Path) -> dict[str, object]:
         }
         results.append(record)
         try:
+            for argument in step.args:
+                value = (
+                    argument.split("=", 1)[-1]
+                    if argument.startswith("--")
+                    else argument
+                )
+                state_path(workspace, value)
             result = subprocess.run(
                 [sys.executable, *command],
                 cwd=workspace,

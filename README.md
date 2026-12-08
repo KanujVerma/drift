@@ -33,7 +33,10 @@ tests, fixtures and technical documents remain in Git history.
 Install [uv](https://docs.astral.sh/uv/) and run `./scripts/verify` from
 the checkout. It uses the pinned interpreter and lockfile and writes JSON
 proof for offline CLI journeys. The [feature map](.verification/feature-map.json)
-lists the commands and expected outcomes. Install Node.js and npm for
-JavaScript or TypeScript changes and for the full gate, `./scripts/verify --full`.
+lists the commands and expected outcomes. Fixture arguments that name files
+or directories must stay relative to the fixture workspace. If the checkout
+lacks `origin/main`, pass `--base <trusted-local-commit>`. Install Node.js
+and npm for JavaScript or TypeScript changes and for the full gate,
+`./scripts/verify --full`.
 
 Archived replay baselines require their original revision, environment and inputs.

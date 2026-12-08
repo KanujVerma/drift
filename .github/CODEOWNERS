@@ -6,3 +6,5 @@
 /.python-version @KanujVerma
 /pyproject.toml @KanujVerma
 /uv.lock @KanujVerma
+/tools/chatgpt-signin/package.json @KanujVerma
+/tools/chatgpt-signin/package-lock.json @KanujVerma
