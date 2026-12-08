@@ -12,10 +12,10 @@ simulation-only supervised portfolio cycle (`python -m drift.manager`).
 `python -m drift.prospective` provides the supervised prospective workflow described
 in [docs/V02.md](docs/V02.md). `python -m drift.historical` replays the same
 cycle on past prices without writing those books; see
-[docs/HISTORICAL.md](docs/HISTORICAL.md). It does not include a broker adapter or order
-dispatcher, and it does not establish an investing edge or connected-trading
-readiness. Paper validation and a $100 live pilot require separate
-authorization and controls.
+[docs/HISTORICAL.md](docs/HISTORICAL.md). The separate
+[supervised paper trial](docs/PAPER.md) prepares and reconciles one explicitly
+approved Alpaca paper order. Broker validation requires a completed trial.
+Real-money operation requires separate authorization and controls.
 
 ## Find the right context
 

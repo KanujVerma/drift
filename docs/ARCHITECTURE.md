@@ -68,9 +68,15 @@ economics are related but distinct measures.
   ([#360](https://github.com/KanujVerma/drift/issues/360)). Those remain
   unresolved for any path that would depend on them. A passing simulation is
   not an investing edge or a broker connection.
-- The legacy evaluator engine, broker adapters, router, live dispatch, shadow,
-  canary, promotion and study runtimes are retired from the active tree. This
-  does not fix their defects. Any future connected implementation needs
+- The [Alpaca paper trial](PAPER.md) consumes one accepted, sealed simulated buy.
+  It binds the limit order to a single paper account, session, and exact owner
+  approval. It uses the same deterministic position and cash checks and
+  accounting kernel. Its one-attempt journal keeps broker observations separate
+  from the prospective portfolio. The trial needs broker lifecycle evidence
+  before it qualifies as an operational capability.
+- The legacy evaluator engine, broader broker adapters, router, live dispatch,
+  shadow, canary, promotion and study runtimes are retired. A broader connected
+  implementation needs
   universal intent- and state-bound risk enforcement, durable account-wide
   unknown-outcome reconciliation, and a usable stop mechanism. The retained risk
   gatekeeper alone is not sufficient dispatch authority: for example, it can
