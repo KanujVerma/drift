@@ -2,5 +2,5 @@
 description: Drift contributor instructions
 alwaysApply: true
 ---
-Follow the root AGENTS.md. Read the canonical product, architecture, and roadmap
-documents when relevant to the task.
+
+Read the root [AGENTS.md](../../AGENTS.md).

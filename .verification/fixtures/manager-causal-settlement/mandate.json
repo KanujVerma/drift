@@ -1,0 +1,20 @@
+{
+  "schema_version": "1",
+  "mode": "simulation_only",
+  "allowed_symbols": [
+    "ACME"
+  ],
+  "max_position_notional_fraction": "0.25",
+  "min_cash_after": "0",
+  "max_evidence_age_hours": 72,
+  "citation_policy": "uniform_age",
+  "fill_fee": "1",
+  "fill_price_source": "post_decision_execution",
+  "position_check": "cost_basis_denominator",
+  "whole_shares_only": true,
+  "acknowledgements": [
+    "content hashes do not authenticate origin",
+    "simulation-only; not a broker order or a market fill",
+    "thresholds are test or local configuration, not an approved product mandate"
+  ]
+}

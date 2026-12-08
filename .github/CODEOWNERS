@@ -1,0 +1,10 @@
+/.github/CODEOWNERS @KanujVerma
+/.github/workflows/ @KanujVerma
+/.verification/ @KanujVerma
+/scripts/verify* @KanujVerma
+/scripts/verify_offline/ @KanujVerma
+/.python-version @KanujVerma
+/pyproject.toml @KanujVerma
+/uv.lock @KanujVerma
+/tools/chatgpt-signin/package.json @KanujVerma
+/tools/chatgpt-signin/package-lock.json @KanujVerma

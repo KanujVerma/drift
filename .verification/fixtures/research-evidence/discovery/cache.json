@@ -1,0 +1,20 @@
+[
+  {
+    "evidence_id": "received-filing",
+    "symbol": "ACME",
+    "kind": "fundamental",
+    "observed_at": "2026-01-05T20:00:00+00:00",
+    "available_at": "2026-01-05T21:00:00+00:00",
+    "summary": "Synthetic filing already received.",
+    "source_label": "synthetic-fixture"
+  },
+  {
+    "evidence_id": "later-filing",
+    "symbol": "ACME",
+    "kind": "fundamental",
+    "observed_at": "2026-01-05T20:00:00+00:00",
+    "available_at": "2026-01-06T14:00:00+00:00",
+    "summary": "Synthetic filing received after the review.",
+    "source_label": "synthetic-fixture"
+  }
+]

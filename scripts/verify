@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export UV_LOCKED=1 UV_PYTHON_PREFERENCE=only-managed
+exec uv run --no-env-file python scripts/verify_repository.py "$@"

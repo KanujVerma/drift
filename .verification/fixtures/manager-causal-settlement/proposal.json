@@ -1,0 +1,31 @@
+{
+  "schema_version": "1",
+  "proposal_id": "ae8a203d-bfe5-76a8-a121-517693ffd421",
+  "as_of": "2026-01-05T16:00:00Z",
+  "action": "buy",
+  "symbol": "ACME",
+  "quantity": 10,
+  "thesis": "The filing and the cited close support a small simulated buy.",
+  "evidence_ids": [
+    "ev-fund",
+    "ev-close"
+  ],
+  "uncertainty": "The close is supplied data, not a forecast.",
+  "allocation_reasoning": "Ten shares stay inside the configured fraction.",
+  "exit_conditions": [
+    {
+      "kind": "price_below",
+      "threshold": "90"
+    },
+    {
+      "kind": "price_above",
+      "threshold": "105"
+    },
+    {
+      "kind": "narrative",
+      "text": "Review if the filing is restated."
+    }
+  ],
+  "execution": "simulation",
+  "inference": "scripted"
+}

@@ -1,0 +1,276 @@
+{
+  "schema_version": "1",
+  "instruments": [
+    {
+      "symbol": "AAPL",
+      "security_id": "80ec622d-ea9f-727c-8a86-cd9656af8743",
+      "name": "AAPL"
+    },
+    {
+      "symbol": "MSFT",
+      "security_id": "3860d2ff-8630-7dd7-8885-cab42dfd2c84",
+      "name": "MSFT"
+    },
+    {
+      "symbol": "AMZN",
+      "security_id": "1e6021ee-dc6a-7c19-9cd4-e48604c797dd",
+      "name": "AMZN"
+    },
+    {
+      "symbol": "JPM",
+      "security_id": "230dbd6d-7feb-72de-be33-c0f8e06ad1af",
+      "name": "JPM"
+    },
+    {
+      "symbol": "JNJ",
+      "security_id": "ff59b3b7-b7a2-7eeb-90fc-cb9018a7385d",
+      "name": "JNJ"
+    },
+    {
+      "symbol": "XOM",
+      "security_id": "55c3e244-6e65-79e8-a043-73904c568a05",
+      "name": "XOM"
+    },
+    {
+      "symbol": "CAT",
+      "security_id": "15b369dc-e9e4-7956-9694-dc6f424ad853",
+      "name": "CAT"
+    },
+    {
+      "symbol": "PG",
+      "security_id": "f71acf83-d115-7723-a8b8-8525e2cac3e4",
+      "name": "PG"
+    },
+    {
+      "symbol": "NEE",
+      "security_id": "a22af307-0d54-756e-9958-e8d7ceb29340",
+      "name": "NEE"
+    },
+    {
+      "symbol": "LIN",
+      "security_id": "1e5890fe-0e86-787f-b3ad-ae3a0ad3f333",
+      "name": "LIN"
+    },
+    {
+      "symbol": "SPY",
+      "security_id": "140f83d4-5474-7945-8d0f-8bd70d5fc3b9",
+      "name": "SPY"
+    },
+    {
+      "symbol": "QQQ",
+      "security_id": "1754f69c-588b-7802-98bc-efbc454ced09",
+      "name": "QQQ"
+    },
+    {
+      "symbol": "MDY",
+      "security_id": "e7b2a298-d657-7835-9250-5db1f0ce6548",
+      "name": "MDY"
+    }
+  ],
+  "sessions": [
+    {
+      "local_date": "2026-12-01",
+      "opened_at": "2026-12-01T14:30:00Z",
+      "closed_at": "2026-12-01T21:00:00Z"
+    },
+    {
+      "local_date": "2026-12-02",
+      "opened_at": "2026-12-02T14:30:00Z",
+      "closed_at": "2026-12-02T21:00:00Z"
+    },
+    {
+      "local_date": "2026-12-03",
+      "opened_at": "2026-12-03T14:30:00Z",
+      "closed_at": "2026-12-03T21:00:00Z"
+    },
+    {
+      "local_date": "2026-12-04",
+      "opened_at": "2026-12-04T14:30:00Z",
+      "closed_at": "2026-12-04T21:00:00Z"
+    }
+  ],
+  "evidence": [
+    {
+      "evidence_id": "fixture:AAPL:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "AAPL",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for AAPL.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:MSFT:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "MSFT",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for MSFT.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:AMZN:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "AMZN",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for AMZN.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:JPM:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "JPM",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for JPM.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:JNJ:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "JNJ",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for JNJ.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:XOM:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "XOM",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for XOM.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:CAT:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "CAT",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for CAT.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:PG:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "PG",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for PG.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:NEE:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "NEE",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for NEE.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:LIN:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "LIN",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for LIN.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:SPY:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "SPY",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for SPY.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:QQQ:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "QQQ",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for QQQ.",
+      "source_label": "synthetic fixture"
+    },
+    {
+      "evidence_id": "fixture:MDY:research:2026-12-01T14:30:00+00:00",
+      "kind": "fundamental",
+      "symbol": "MDY",
+      "observed_at": "2026-12-01T14:30:00Z",
+      "available_at": "2026-12-01T14:30:00Z",
+      "limitations": [
+        "synthetic local input"
+      ],
+      "summary": "Synthetic research record for MDY.",
+      "source_label": "synthetic fixture"
+    }
+  ],
+  "portfolio_context": {
+    "as_of": "2026-12-01T14:30:00Z",
+    "cash": "10000",
+    "positions": [],
+    "limitations": [
+      "opening book accepts declared cash only; existing positions are not imported"
+    ]
+  },
+  "limitations": [
+    "declared sessions are a simulation calendar, not exchange session authority",
+    "local supplied inputs are untrusted and are not source authentication",
+    "partial-sale basis allocated to cents half-even; residual stays in the holding"
+  ],
+  "benchmark": [
+    {
+      "available_at": "2026-12-01T13:30:00Z",
+      "level": "100",
+      "limitations": [
+        "synthetic index level"
+      ],
+      "series_kind": "sp500_total_return"
+    }
+  ],
+  "settlement_only_dates": [
+    "2026-12-04"
+  ]
+}
