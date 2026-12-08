@@ -36,8 +36,8 @@ from drift.manager.book import (
     identity_hash,
     model_json,
     packet_through,
-    replay,
     session_for,
+    split_affected_at_mark,
     thaw,
 )
 from drift.manager.models import (
@@ -55,7 +55,6 @@ from drift.manager.service import (
     _next_trade_observation,
     _pending_executions,
     _settlements,
-    _unadjusted_split_holdings,
     _whole_fill_deadline,
     _whole_trade_watermark,
 )
@@ -511,20 +510,6 @@ def require_live_book(state: Path, packet: ResearchPacket) -> bool:
     return True
 
 
-def _split_affected_at_mark(
-    packet: ResearchPacket,
-    events: tuple[AuditEvent, ...],
-    now: datetime,
-    session: date,
-    mark: AuditEvent,
-) -> set[str]:
-    marked_prefix = events[: events.index(mark) + 1]
-    *_, marked_kernel = replay(marked_prefix)
-    return _unadjusted_split_holdings(
-        packet, marked_prefix, marked_kernel, now, effective_through=session
-    )
-
-
 def _qualified_sessions(
     packet: ResearchPacket,
     events: tuple[AuditEvent, ...],
@@ -590,7 +575,7 @@ def _qualified_sessions(
             raise ValueError(
                 f"{row.session}: no same-date closing valuation and benchmark"
             )
-        affected = _split_affected_at_mark(packet, events, now, row.session, mark)
+        affected = split_affected_at_mark(packet, events, now, row.session, mark)
         if affected:
             raise ValueError(
                 f"{row.session}: unadjusted split affects {', '.join(sorted(affected))}"
@@ -664,7 +649,7 @@ def extend_live(
     omitted = tuple(sorted(prior.difference(attestations), key=lambda row: row.session))
     for row in omitted:
         mark = by_hash.get(row.mark_hash)
-        if mark is None or not _split_affected_at_mark(
+        if mark is None or not split_affected_at_mark(
             packet, events, now, row.session, mark
         ):
             raise ValueError(
