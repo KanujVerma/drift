@@ -26,7 +26,8 @@ See [architecture](ARCHITECTURE.md) for current capabilities and boundaries and
   resources and allocate research resources adaptively within authorized limits.
 - Robinhood is the only intended broker. Paper validation comes before a future,
   separately authorized $100 pilot. Neither intention permits a broker
-  connection, an order or use of capital today.
+  connection, an order or use of capital today. The supervised Alpaca paper
+  validation work uses a separate paper account and simulation evidence.
 - The supervised prospective simulation uses GPT-6.2 Sol Extra High with one
   $10,000 simulated portfolio. Continuous Terra/Sol comparisons are deferred;
   prior evaluation results remain historical evidence. Provider calls and

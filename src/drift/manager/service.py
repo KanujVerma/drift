@@ -309,7 +309,8 @@ class PortfolioManager:
         if not events:
             message = "ledger has no portfolio book"
             raise ManagerError(message)
-        stored_packet, stored_mandate, *_rest = replay(events)
+        replay(events)
+        stored_packet, stored_mandate, *_rest = load_inputs(events)
         if identity_hash(stored_packet) != identity_hash(packet):
             message = "ledger packet does not match the supplied packet"
             raise ManagerError(message)
@@ -1166,7 +1167,7 @@ class PortfolioManager:
                 inference=None,
                 model_identity=None,
             )
-        if not prices:
+        if not prices and not live:
             return _result(
                 status="rejected",
                 reasons=("unsupported_evidence: there is no holding to mark",),
@@ -1178,7 +1179,7 @@ class PortfolioManager:
             )
         for day in advances:
             kernel.advance_session(simulation_session_key(date.fromisoformat(day)))
-        apply_mark_json(kernel, cast(Json, prices))
+        apply_mark_json(kernel, cast(Json, prices), allow_empty=live)
         payload: dict[str, Json] = {
             "advances": cast(list[Json], advances),
             "fill": None,

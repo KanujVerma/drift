@@ -386,14 +386,22 @@ class ProspectiveWindow:
     source_received_at: datetime | None = None
     requested_start: date | None = None
     mode: str = "paired"
+    added_decision_dates: tuple[date, ...] = ()
+    added_settlement_dates: tuple[date, ...] = ()
 
     @property
     def observation_dates(self) -> tuple[date, ...]:
-        return self.dates[:20]
+        return self.dates[:20] + self.added_decision_dates
 
     @property
     def settlement_dates(self) -> tuple[date, ...]:
-        return self.dates[20:]
+        return self.dates[20:] + self.added_settlement_dates
+
+    @property
+    def all_dates(self) -> tuple[date, ...]:
+        return tuple(
+            sorted(self.dates + self.added_decision_dates + self.added_settlement_dates)
+        )
 
     @property
     def binding(self) -> str:
@@ -427,8 +435,10 @@ def active_window() -> ProspectiveWindow | None:
 
 
 @contextmanager
-def window_scope(state: Path) -> Iterator[None]:
-    token = _ACTIVE_WINDOW.set(load_window(state))
+def window_scope(
+    state: Path, *, effective: ProspectiveWindow | None = None
+) -> Iterator[None]:
+    token = _ACTIVE_WINDOW.set(effective or load_window(state))
     try:
         yield
     finally:
@@ -596,7 +606,7 @@ def configure_window(
         return recovered
 
 
-def verify_current_window(state: Path) -> None:
+def verify_current_window(state: Path) -> tuple[NYSECalendar, str, datetime]:
     """Recheck remaining sessions and retain the source response before use."""
     configured = active_window() or load_window(state)
     if configured is None:
@@ -631,7 +641,7 @@ def verify_current_window(state: Path) -> None:
         current = parse_nyse_calendar(source, require_core_hours=True)
         today = received.astimezone(NY).date()
         day = configured.dates[0]
-        while day <= configured.dates[-1]:
+        while day <= configured.all_dates[-1]:
             if day.year not in current.years and day < today:
                 day += timedelta(days=1)
                 continue
@@ -667,3 +677,4 @@ def verify_current_window(state: Path) -> None:
     )
     if reason is not None:
         raise ValueError(reason)
+    return current, digest, received

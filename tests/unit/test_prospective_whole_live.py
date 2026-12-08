@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid7
 
 import pytest
 from test_prospective_whole import START, call, plan_document, refuse
@@ -14,9 +15,22 @@ from test_prospective_window import _nyse_html
 from drift.historical import sources
 from drift.historical.sources import TimedPriceBar
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import WHOLE_MARKET, identity_hash, packet_through, thaw
+from drift.manager.book import (
+    PROSPECTIVE_SEAL,
+    WHOLE_MARKET,
+    identity_hash,
+    packet_through,
+    thaw,
+)
 from drift.manager.service import PortfolioManager
-from drift.prospective import __main__, collect, whole_market, window
+from drift.prospective import (
+    __main__,
+    collect,
+    native_plan,
+    whole,
+    whole_market,
+    window,
+)
 from drift.prospective.collect import Bar, Collection, Trade, TradeInvalidation
 from drift.prospective.config import TRADING_SYMBOLS
 from drift.prospective.trade_identity import canonical_trade_id
@@ -181,14 +195,100 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
     runtime["plan_sha256"] = identity_hash(
         PortfolioPlan.model_validate_json(plan_file.read_bytes())
     )
+    session_id = uuid7()
+    runtime["session_id"] = str(session_id)
     runtime_file.write_text(json.dumps(runtime))
+    refuse(
+        state,
+        capsys,
+        "previously claimed native turn",
+        "stage",
+        str(plan_file),
+        "--runtime",
+        str(runtime_file),
+    )
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text(
+        "Use this review.\n" + json.dumps(review, indent=2, sort_keys=True) + "\n"
+    )
+    claim_args = ("claim-turn", str(session_id), str(prompt))
+    assert call(state, capsys, *claim_args)["status"] == "claimed"
+    assert call(state, capsys, *claim_args)["status"] == "already_claimed"
+    refuse(state, capsys, "already claimed", "claim-turn", str(uuid7()), str(prompt))
+
+    thread: dict[str, Any] = {
+        "id": str(session_id),
+        "model": "gpt-6.2-sol",
+        "modelProvider": "openai",
+        "reasoningEffort": "xhigh",
+        "turns": [],
+    }
+    reads = []
+
+    def read_native(requested: Any) -> dict[str, Any]:
+        reads.append(requested)
+        return thread
+
+    monkeypatch.setattr(native_plan, "_thread_read", read_native)
+    day = now.date().isoformat()
+    refuse(state, capsys, "sole turn", "recover-turn", day)
+    turn_id = str(uuid7())
+    answer = plan_file.read_text()
+    thread["turns"] = [
+        {
+            "id": turn_id,
+            "status": "completed",
+            "startedAt": int(now.timestamp()),
+            "completedAt": int(now.timestamp()),
+            "itemsView": "full",
+            "items": [
+                {
+                    "type": "userMessage",
+                    "content": [{"type": "text", "text": prompt.read_text()}],
+                },
+                {"type": "agentMessage", "phase": "final_answer", "text": answer},
+            ],
+        }
+    ]
+    recovered = call(state, capsys, "recover-turn", day)
+    assert (recovered["turn_id"], recovered["answer"]) == (turn_id, answer)
+    assert call(state, capsys, "recover-turn", day) == recovered
+    assert reads == [session_id, session_id]
+    recovery = native_plan.recover_reply
+    with monkeypatch.context() as late:
+        late.setattr(
+            native_plan,
+            "recover_reply",
+            lambda *args: recovery(*args).model_copy(
+                update={"started_at": now.replace(hour=16, minute=10)}
+            ),
+        )
+        refuse(
+            state,
+            capsys,
+            "started after",
+            "stage",
+            str(plan_file),
+            "--runtime",
+            str(runtime_file),
+        )
+    plan_file.write_text(answer + "\n")
+    refuse(
+        state,
+        capsys,
+        "differs from the original",
+        "stage",
+        str(plan_file),
+        "--runtime",
+        str(runtime_file),
+    )
+    plan_file.write_text(answer)
     stage = call(
         state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file)
     )["stage_hash"]
-    assert (
-        call(state, capsys, "inspect-stage")["stage"]["native_runtime"]["trace_sha256"]
-        == "a" * 64
-    )
+    inspected = call(state, capsys, "inspect-stage")["stage"]
+    assert inspected["native_runtime"]["trace_sha256"] == "a" * 64
+    assert inspected["native_turn_id"] == turn_id
     now += timedelta(seconds=1)
     call(
         state,
@@ -205,6 +305,7 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
     sealed = call(state, capsys, "resume-stage", stage)
     assert sealed["status"] == "sealed"
     assert call(state, capsys, "resume-stage", stage) == sealed
+    refuse(state, capsys, "already sealed on this decision date", "context")
     seal_time = datetime.fromisoformat(sealed["sealed_at"])
 
     now = seal_time + timedelta(seconds=10)
@@ -237,6 +338,11 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
     assert PortfolioManager.recover(state / BOOK)
     with pytest.raises(ValueError, match="live book writes"):
         PortfolioManager.recover(state / BOOK).mark(now)
+
+    now = CLOSE - timedelta(hours=3)
+    refuse(state, capsys, "decision cutoff", "context")
+    assert call(state, capsys, "screen")["status"] == "screening"
+    assert call(state, capsys, "resume-stage", stage) == sealed
 
     now = CLOSE + timedelta(minutes=5)
     current = market(now, closed=True)
@@ -399,8 +505,77 @@ def mock_live_sources(
     monkeypatch.setattr(collect, "sleep", lambda _: None)
 
 
+def stage_live_plan(
+    state: Path,
+    capsys: pytest.CaptureFixture[str],
+    now: datetime,
+    monkeypatch: pytest.MonkeyPatch,
+    review: Any,
+    plan: Any,
+) -> Any:
+    session_id = str(uuid7())
+    turn_id = str(uuid7())
+    prompt = json.dumps(review, indent=2, sort_keys=True) + "\n"
+    prompt_file = state.parent / "fixture-live-prompt.txt"
+    prompt_file.write_text(prompt)
+    assert (
+        call(state, capsys, "claim-turn", session_id, str(prompt_file))["status"]
+        == "claimed"
+    )
+    answer = json.dumps(plan)
+    plan_file = state.parent / "fixture-live-plan.json"
+    plan_file.write_text(answer)
+    runtime_file = state.parent / "fixture-live-runtime.json"
+    runtime_file.write_text(
+        json.dumps(
+            {
+                "engine": "codex",
+                "model": "gpt-6.2-sol",
+                "reasoning_effort": "xhigh",
+                "session_id": session_id,
+                "trace_sha256": "a" * 64,
+                "completed_at": now.isoformat(),
+                "receipt_hash": plan["receipt_hash"],
+                "plan_sha256": identity_hash(PortfolioPlan.model_validate_json(answer)),
+            }
+        )
+    )
+    stamp = int(now.timestamp())
+    transcript = {
+        "id": session_id,
+        "model": "gpt-6.2-sol",
+        "modelProvider": "openai",
+        "reasoningEffort": "xhigh",
+        "turns": [
+            {
+                "id": turn_id,
+                "status": "completed",
+                "itemsView": "full",
+                "startedAt": stamp,
+                "completedAt": stamp,
+                "items": [
+                    {
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": prompt}],
+                    },
+                    {"type": "agentMessage", "phase": "final_answer", "text": answer},
+                ],
+            }
+        ],
+    }
+    with monkeypatch.context() as native:
+        native.setattr(native_plan, "_thread_read", lambda _: transcript)
+        return call(
+            state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file)
+        )
+
+
 def seal_live_buys(
-    state: Path, capsys: pytest.CaptureFixture[str], now: datetime, *symbols: str
+    state: Path,
+    capsys: pytest.CaptureFixture[str],
+    now: datetime,
+    monkeypatch: pytest.MonkeyPatch,
+    *symbols: str,
 ) -> None:
     review = call(state, capsys, "context")
     plan = plan_document(review, [(symbol, "buy", 1) for symbol in symbols])
@@ -409,26 +584,7 @@ def seal_live_buys(
         proposal["evidence_ids"] = [
             f"{SOURCE}:{proposal['symbol']}:close:{PRIOR.date()}"
         ]
-    plan_file = state.parent / "live-plan.json"
-    plan_file.write_text(json.dumps(plan))
-    runtime_file = state.parent / "runtime.json"
-    runtime_file.write_text(
-        json.dumps(
-            {
-                "engine": "codex",
-                "model": "gpt-6.2-sol",
-                "reasoning_effort": "xhigh",
-                "session_id": "fixture-native-session",
-                "trace_sha256": "a" * 64,
-                "completed_at": now.isoformat(),
-                "receipt_hash": plan["receipt_hash"],
-                "plan_sha256": identity_hash(
-                    PortfolioPlan.model_validate_json(plan_file.read_bytes())
-                ),
-            }
-        )
-    )
-    stage = call(state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file))
+    stage = stage_live_plan(state, capsys, now, monkeypatch, review, plan)
     stage_hash = stage["stage_hash"]
     call(
         state,
@@ -460,7 +616,7 @@ def test_live_delayed_leg_can_advance_past_an_older_print_and_keep_a_true_tie(
     call(state, capsys, "open-live")
     now += timedelta(minutes=1)
     call(state, capsys, "collect-live")
-    seal_live_buys(state, capsys, now, "AAPL", "MSFT")
+    seal_live_buys(state, capsys, now, monkeypatch, "AAPL", "MSFT")
 
     def row(nanoseconds: str, identity: int, price: int) -> dict[str, Any]:
         return {
@@ -619,7 +775,7 @@ def test_live_close_crossing_keeps_only_prints_received_by_deadline(
     call(state, capsys, "open-live")
     now += timedelta(minutes=1)
     call(state, capsys, "collect-live")
-    seal_live_buys(state, capsys, now, "AAPL")
+    seal_live_buys(state, capsys, now, monkeypatch, "AAPL")
 
     deadline = CLOSE + timedelta(days=1)
     trades["AAPL"] = [
@@ -683,7 +839,7 @@ def test_live_post_cutoff_requires_complete_check_of_retained_print(
     call(state, capsys, "open-live")
     now += timedelta(minutes=1)
     call(state, capsys, "collect-live")
-    seal_live_buys(state, capsys, now, "AAPL")
+    seal_live_buys(state, capsys, now, monkeypatch, "AAPL")
 
     deadline = CLOSE + timedelta(days=1)
     stamp = (deadline - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
@@ -794,7 +950,7 @@ def test_live_interrupted_correction_refresh_requires_a_complete_retry(
     call(state, capsys, "open-live")
     now += timedelta(minutes=1)
     call(state, capsys, "collect-live")
-    seal_live_buys(state, capsys, now, "AAPL")
+    seal_live_buys(state, capsys, now, monkeypatch, "AAPL")
 
     deadline = CLOSE + timedelta(days=1)
     stamp = (deadline - timedelta(seconds=30)).isoformat()
@@ -858,3 +1014,51 @@ def test_live_interrupted_correction_refresh_requires_a_complete_retry(
         if item.evidence_id == identity
     )
     assert trade.available_at == trade_received_at
+
+
+def test_live_interrupted_seal_expires_and_collection_continues(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = PRIOR.replace(hour=22)
+    mock_live_sources(
+        monkeypatch, lambda: now, trades={}, charts={"SP500TR": (PRIOR, 100)}
+    )
+    state = tmp_path / "live"
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=3)
+    call(state, capsys, "open-live")
+    now += timedelta(minutes=1)
+    call(state, capsys, "collect-live")
+    original_append = whole._append
+
+    def interrupt_seal(*args: Any, **kwargs: Any) -> Any:
+        if args[2] == PROSPECTIVE_SEAL:
+            raise RuntimeError("interrupted before seal")
+        return original_append(*args, **kwargs)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(whole, "_append", interrupt_seal)
+        with pytest.raises(RuntimeError, match="interrupted before seal"):
+            seal_live_buys(state, capsys, now, monkeypatch, "AAPL")
+    stage = call(state, capsys, "inspect-stage")
+    assert stage["applying"]
+    refuse(state, capsys, "resume or abort", "collect-live")
+    now = CLOSE - timedelta(hours=3)
+    refuse(state, capsys, "decision cutoff", "resume-stage", stage["stage_hash"])
+    collect_into = whole_market.collect_into
+
+    def collect_after_abort(*args: Any) -> dict[str, object]:
+        nonlocal now
+        now += timedelta(seconds=10)
+        return collect_into(*args)
+
+    monkeypatch.setattr(whole_market, "collect_into", collect_after_abort)
+    call(state, capsys, "collect-live")
+    expired = call(state, capsys, "inspect-stage")
+    assert expired["abort"]["reason"] == "decision window expired before seal"
+    assert not expired["applying"]
+    assert expired["seal_hash"] is None
+    assert call(state, capsys, "settle")["execution"]["status"] == "idle"

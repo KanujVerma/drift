@@ -43,8 +43,9 @@ evidence, and the JSON schema for a single plan. Copy its receipt hash,
 per-symbol proposal IDs, cutoff and model label. Supply one action per holding.
 A buy on an existing holding increases it. A sell can reduce or fully close a
 holding. A hold keeps the quantity. An empty list means an all-cash hold. Each
-leg carries a thesis, horizon and explicit reassessment conditions. For this
-version, evidence citations must be visible in that receipt and concern the
+leg carries a thesis, horizon and explicit reassessment conditions. Offline scenarios may
+use `scripted` inference with a null model identity for deterministic reference
+strategies. Evidence citations must be visible in that receipt and concern the
 leg's symbol. A local supervisor judges the exact staged plan and records a
 rationale for the whole plan and its citations.
 
@@ -97,7 +98,8 @@ whole collect-live                          # current public inputs and coverage
 whole screen > screen.json                  # optional, no decision receipt yet
 whole ingest-research research.json         # optional, after source vetting
 whole context > review.json                 # freezes the final visible evidence
-whole stage plan.json --runtime runtime.json
+whole claim-turn "$native_session_id" "$prompt_file"
+whole stage plan.json --runtime runtime.json # after the verified native reply
 whole inspect-stage
 whole review-stage "$stage_hash" --actor "$operator" --decision approve --rationale "$judgment"
 whole resume-stage "$stage_hash"
@@ -108,6 +110,33 @@ whole settle                                # process retained trades received b
 whole mark                                  # when holding any positions
 whole status
 ```
+
+The decision cutoff is 10:25 a.m. Central. A source-checked live book accepts
+one frozen review and at most one sealed plan on a decision date. An aborted
+or stale review leaves that attempt closed for the day. Collection, screening,
+settlement, closing valuation and escalation can continue after the cutoff.
+A later collection, settlement or mark records an expired unsealed intent
+before it proceeds, so a partial decision cannot authorize a fill.
+
+For each live planning attempt, start an empty dedicated Codex session and
+save the exact prompt ending in the raw `whole context` JSON output. Verify the
+subscription and requested model before inference. Claim the session before
+sending the prompt.
+
+```sh
+whole claim-turn "$native_session_id" "$prompt_file"
+whole recover-turn "$decision_date"
+```
+
+Only a new claim authorizes the runner to send once. If the response or turn ID
+is lost, recover it from that session. An existing claim, unresolved turn or
+mismatched prompt is a stop for a replacement request. Recovery reads native
+history, retains the exact answer and can be used after the cutoff for
+inspection. Thread configuration is not per-turn telemetry. Stage with the
+exact saved answer and the separately verified runtime receipt while the
+original decision window is open. The native turn itself must start before
+10:10 a.m. Central. A late response
+does not complete the date.
 
 The initial receipt pins the Alpaca feed. Later collections retain inputs,
 coverage, and gaps in an atomic ledger delta. A missing pinned feed or
@@ -146,3 +175,37 @@ Copy its `stage_hash` into the approval and resume commands. If resume is
 interrupted inside the session, use the same hash. To stop the unsealed plan,
 run `whole abort-stage --reason "$judgment"`. Model calls, account verification,
 order placement and scheduling are outside this CLI.
+
+## T3 Code operation and calendar continuation
+
+Keep all reports in the designated owner conversation. The approved
+supervised start is 9:10 a.m. Central. Use the regular close plus 45 minutes for
+the closing report. On early-close days that is 12:45 p.m. Central. Keep later
+event and settlement checks independent of decision eligibility, and include
+the weekly summary in the Friday close report. Before enabling a routine,
+verify the native scheduler delivery, the exact source revision and the
+subscription-only route on its own runs. A successful scheduler status is
+insufficient for declaring a complete decision or valuation.
+
+After the current segment's settlement tail closes, verify outstanding legs
+and assemble the complete supervisor qualification list. Each qualifying
+row supplies `session`, `seal_hash`, `mark_hash` and
+`subscription_receipt_sha256`. Save each corresponding
+`subscription-<sha256>.json` alongside the list. The receipt names the
+`session`, `seal_hash`, `native_session_id`, `native_trace_sha256` and
+`verified_by`, with `included_chatgpt_only` set to true and
+`additional_charge` set to false. The supervisor must verify the original
+runtime and account evidence before recording those attestations. The
+command checks and archives the receipt with the calendar evidence. The
+initial parent is the original window binding. For subsequent segments use
+the last extension hash.
+
+```sh
+whole extend-live --actor "$operator" --parent "$parent" --qualification "$rows"
+```
+
+The command captures the source calendar and appends only future decision and
+settlement sessions for the verified shortfall. The opening packet, original
+calendar and earlier decision and settlement history remain the replay basis
+for their original dates. The cutoff applies to future decision writes.
+Historical qualification still uses each original session's rules.

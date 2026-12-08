@@ -9,9 +9,15 @@ from datetime import date, datetime
 from typing import Literal, cast
 from uuid import UUID
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
-from drift.domain.common import ImmutableJSON
+from drift.domain.common import (
+    FrozenModel,
+    ImmutableJSON,
+    NonBlankStr,
+    SHA256Hash,
+    UTCDateTime,
+)
 from drift.domain.evaluator_clock import (
     EvaluationSessionV1,
     SessionClockV1,
@@ -42,6 +48,7 @@ from drift.manager.models import (
     EvidenceItem,
     ResearchPacket,
     SimulationMandate,
+    SimulationSession,
     money_text,
     parse_money,
 )
@@ -66,6 +73,9 @@ WHOLE_ABORT = "manager.whole_abort_v1"
 WHOLE_MARKET = "manager.whole_market_v1"
 WHOLE_RESEARCH = "manager.whole_research_v1"
 WHOLE_TRADE_REFRESH_STARTED = "manager.whole_trade_refresh_started_v1"
+WHOLE_WINDOW_EXTENSION = "manager.whole_window_extension_v1"
+WHOLE_SESSION_TARGET = 20
+WHOLE_EXTENSION_TAIL = 5
 PROSPECTIVE_CA_STATUS = "manager.prospective_corporate_action_status"
 PROSPECTIVE_REQUEST_ATTEMPT = "manager.prospective_request_attempt"
 PROSPECTIVE_REQUEST_COMPLETION = "manager.prospective_request_completion"
@@ -154,9 +164,11 @@ def apply_fill_json(kernel: PortfolioAccountingKernel, fill: Json) -> None:
     _apply_fill(kernel, fill)
 
 
-def apply_mark_json(kernel: PortfolioAccountingKernel, mark: Json) -> None:
+def apply_mark_json(
+    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool = False
+) -> None:
     """Apply one recorded mark payload to a kernel."""
-    _apply_mark(kernel, mark)
+    _apply_mark(kernel, mark, allow_empty=allow_empty)
 
 
 def _evaluation_session(
@@ -328,7 +340,9 @@ def _apply_fill(kernel: PortfolioAccountingKernel, fill: Json) -> None:
     )
 
 
-def _apply_mark(kernel: PortfolioAccountingKernel, mark: Json) -> None:
+def _apply_mark(
+    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool
+) -> None:
     if not isinstance(mark, list):
         message = "mark must be a list"
         raise LedgerIntegrityError(message)
@@ -357,7 +371,7 @@ def _apply_mark(kernel: PortfolioAccountingKernel, mark: Json) -> None:
                 ),
             )
         )
-    if not prices:
+    if not prices and not allow_empty:
         message = "mark list is empty"
         raise LedgerIntegrityError(message)
     kernel.mark_close(prices)
@@ -373,7 +387,7 @@ def apply_recorded_effect(
         _apply_fill(kernel, fill)
     mark = payload.get("mark")
     if mark is not None:
-        _apply_mark(kernel, mark)
+        _apply_mark(kernel, mark, allow_empty=WHOLE_LIVE in packet.limitations)
     expected = payload.get("snapshot")
     actual = take_snapshot(kernel, packet)
     if expected != actual:
@@ -408,6 +422,87 @@ def load_inputs(
         message = "book id does not match the packet hash"
         raise LedgerIntegrityError(message)
     return packet, mandate, packet_hash, mandate_hash, book_id
+
+
+class WholeQualifiedSession(FrozenModel):
+    session: date
+    seal_hash: SHA256Hash
+    mark_hash: SHA256Hash
+    subscription_receipt_sha256: SHA256Hash
+
+
+class WholeWindowExtension(FrozenModel):
+    approval_actor: NonBlankStr = Field(max_length=200)
+    original_window_hash: SHA256Hash
+    original_window_file_sha256: SHA256Hash
+    opening_capture_file_sha256: SHA256Hash
+    previous_extension_hash: SHA256Hash | None
+    source_sha256: SHA256Hash
+    source_received_at: UTCDateTime
+    qualified_sessions: tuple[WholeQualifiedSession, ...]
+    sessions: tuple[SimulationSession, ...]
+
+
+def _extend_whole_calendar(
+    packet: ResearchPacket,
+    mandate: SimulationMandate,
+    events: tuple[AuditEvent, ...],
+    until: datetime | None,
+    *,
+    inclusive: bool = True,
+) -> ResearchPacket:
+    """Resolve only append-only extensions visible to this ledger replay."""
+    previous: str | None = None
+    certified: set[WholeQualifiedSession] = set()
+    for event in events:
+        if event.event_type != WHOLE_WINDOW_EXTENSION or (
+            until is not None
+            and (event.timestamp > until if inclusive else event.timestamp >= until)
+        ):
+            continue
+        try:
+            extension = WholeWindowExtension.model_validate_json(
+                json.dumps(thaw(event.payload))
+            )
+            tail = packet.sessions[-1]
+            decision_count = WHOLE_SESSION_TARGET - len(extension.qualified_sessions)
+            qualified = tuple(row.session for row in extension.qualified_sessions)
+            dates = {session.local_date for session in packet.sessions}
+            current_certified = set(extension.qualified_sessions)
+            if (
+                WHOLE_LIVE not in packet.limitations
+                or WHOLE_PORTFOLIO_V1 not in mandate.acknowledgements
+                or f"prospective-window-sha256:{extension.original_window_hash}"
+                not in packet.limitations
+                or event.entity_id != events[0].entity_id
+                or extension.previous_extension_hash != previous
+                or tail.local_date not in packet.settlement_only_dates
+                or not tail.closed_at < extension.source_received_at <= event.timestamp
+                or not 0 < decision_count <= WHOLE_SESSION_TARGET
+                or len(extension.sessions) != decision_count + WHOLE_EXTENSION_TAIL
+                or extension.sessions[0].opened_at <= event.timestamp
+                or not certified <= current_certified
+                or qualified != tuple(sorted(set(qualified)))
+                or not set(qualified) <= dates.difference(packet.settlement_only_dates)
+            ):
+                raise ValueError("extension does not bind to the prior calendar")
+            packet = packet.model_copy(
+                update={
+                    "sessions": packet.sessions + extension.sessions,
+                    "settlement_only_dates": packet.settlement_only_dates
+                    + tuple(
+                        session.local_date
+                        for session in extension.sessions[decision_count:]
+                    ),
+                }
+            )
+        except ValueError as error:
+            raise LedgerIntegrityError(
+                "invalid whole-portfolio calendar extension"
+            ) from error
+        previous = event.event_hash
+        certified = current_certified
+    return packet
 
 
 def extend_packet(
@@ -446,7 +541,8 @@ def packet_through(
 
     ``inclusive=False`` keeps an ingest that shares ``until`` out of the packet.
     """
-    packet, *_rest = load_inputs(events)
+    packet, mandate, *_rest = load_inputs(events)
+    packet = _extend_whole_calendar(packet, mandate, events, until, inclusive=inclusive)
     evidence: list[EvidenceItem] = []
     benchmark: list[BenchmarkPoint] = []
     for event in events[1:]:
@@ -490,6 +586,7 @@ def replay(
 ]:
     """Rebuild the book from the ledger, optionally ignoring later events."""
     packet, mandate, packet_hash, mandate_hash, book_id = load_inputs(events)
+    packet = _extend_whole_calendar(packet, mandate, events, until)
     kernel = build_kernel(packet, packet_hash)
     opening = thaw(events[0].payload)
     if opening.get("snapshot") != take_snapshot(kernel, packet):
@@ -507,6 +604,7 @@ def replay(
             WHOLE_MARKET,
             WHOLE_RESEARCH,
             WHOLE_TRADE_REFRESH_STARTED,
+            WHOLE_WINDOW_EXTENSION,
         }:
             if WHOLE_PORTFOLIO_V1 not in mandate.acknowledgements or (
                 event.event_type != WHOLE_ABORT and WHOLE_LIVE not in packet.limitations

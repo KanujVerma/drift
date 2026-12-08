@@ -1,0 +1,297 @@
+"""Exercise calendar extension through a distinct live-style CLI session."""
+
+import hashlib
+import json
+from dataclasses import replace
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_prospective_whole import START, call, plan_document, refuse
+from test_prospective_whole_live import (
+    CLOSE,
+    PRIOR,
+    TRADE_SOURCE,
+    market,
+    stage_live_plan,
+)
+from test_prospective_window import _nyse_html
+
+from drift.ledger.sqlite import SQLiteLedger
+from drift.manager.book import MARK, load_inputs, packet_through, replay
+from drift.manager.service import PortfolioManager, _whole_fill_deadline
+from drift.prospective import __main__, whole, whole_market, window
+from drift.prospective.collect import Trade
+from drift.prospective.whole import BOOK
+
+
+def test_live_extension_preserves_original_history_and_retries_without_appending(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = PRIOR.replace(hour=22)
+    current = market(now)
+    source = _nyse_html()
+    monkeypatch.setattr(window, "_clock", lambda: now)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (source, now))
+    monkeypatch.setattr(whole_market, "_clock", lambda: now)
+    monkeypatch.setattr(whole_market, "collect_live", lambda **_: current)
+    monkeypatch.setattr(__main__, "_moment", lambda _: now)
+
+    state = tmp_path / "live"
+    configured = call(state, capsys, "configure-live")
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=1)
+    call(state, capsys, "open-live")
+    qualification = tmp_path / "qualified.json"
+    qualification.write_text("[]")
+    args = (
+        "extend-live",
+        "--parent",
+        configured["window_binding"],
+        "--actor",
+        "fixture supervisor",
+        "--qualification",
+        str(qualification),
+    )
+    refuse(state, capsys, "existing settlement tail", *args)
+
+    def seal(actions: list[tuple[str, str, int]]) -> dict[str, Any]:
+        review = call(state, capsys, "context")
+        document = plan_document(review, actions)
+        for action in document["actions"]:
+            proposal = action["proposal"]
+            if proposal["action"] != "hold":
+                proposal["evidence_ids"] = [
+                    next(
+                        row["evidence_id"]
+                        for row in review["context"]["evidence"]
+                        if row["symbol"] == proposal["symbol"]
+                        and row["price_role"] == "close"
+                    )
+                ]
+        staged = stage_live_plan(state, capsys, now, monkeypatch, review, document)
+        call(
+            state,
+            capsys,
+            "review-stage",
+            staged["stage_hash"],
+            "--actor",
+            "fixture supervisor",
+            "--decision",
+            "approve",
+            "--rationale",
+            "Validated source and plan.",
+        )
+        result: dict[str, Any] = call(
+            state, capsys, "resume-stage", staged["stage_hash"]
+        )
+        return result
+
+    current = market(now + timedelta(minutes=1))
+    now = current.collected_at
+    call(state, capsys, "collect-live")
+    original_seal = seal([("AAPL", "buy", 1)])
+    observed = now + timedelta(seconds=2)
+    now += timedelta(seconds=10)
+    trade_id = (
+        f"{TRADE_SOURCE}:AAPL:{observed.strftime('%Y-%m-%dT%H:%M:%S.000000000Z')}:V:17"
+    )
+    current = replace(
+        market(now),
+        trades=(
+            Trade(
+                "AAPL",
+                observed,
+                now - timedelta(seconds=2),
+                "100",
+                TRADE_SOURCE,
+                trade_id,
+            ),
+        ),
+    )
+    call(state, capsys, "collect-live")
+    assert call(state, capsys, "settle")["report"]["cash"] == "9899"
+
+    now = CLOSE + timedelta(minutes=5)
+    current = market(now, closed=True)
+    call(state, capsys, "collect-live")
+    assert call(state, capsys, "mark")["status"] == "marked"
+    opening_close = now
+    ledger = SQLiteLedger.open_existing(state / BOOK)
+    prefix = ledger.verified_events()
+    mark = prefix[-1]
+    assert mark.event_type == MARK
+    receipt = {
+        "session": START.date().isoformat(),
+        "seal_hash": original_seal["seal_hash"],
+        "native_session_id": call(state, capsys, "inspect-stage")["stage"][
+            "native_runtime"
+        ]["session_id"],
+        "native_trace_sha256": "a" * 64,
+        "verified_by": "fixture supervisor",
+        "included_chatgpt_only": True,
+        "additional_charge": False,
+    }
+    receipt_body = json.dumps(receipt).encode()
+    receipt_sha = hashlib.sha256(receipt_body).hexdigest()
+    receipt_name = f"subscription-{receipt_sha}.json"
+    receipt_path = tmp_path / receipt_name
+    qualified = {
+        "session": receipt["session"],
+        "seal_hash": receipt["seal_hash"],
+        "mark_hash": mark.event_hash,
+        "subscription_receipt_sha256": receipt_sha,
+    }
+    original_packet, *_ = load_inputs(prefix)
+    original_window = (state / whole_market.CALENDAR / "window.json").read_bytes()
+    original_capture = (state / whole_market.CAPTURE).read_bytes()
+    original_report = call(state, capsys, "status")["report"]
+    tail = original_packet.sessions[-1].closed_at
+    now = tail + timedelta(minutes=45)
+
+    qualification.write_text(json.dumps([{**qualified, "mark_hash": "b" * 64}]))
+    refuse(state, capsys, "lacks an eligible seal and mark", *args)
+    qualification.write_text(json.dumps([qualified, qualified]))
+    refuse(state, capsys, "lacks an eligible seal and mark", *args)
+    qualification.write_text(json.dumps([qualified]))
+    wrong_parent = (args[0], args[1], "f" * 64, *args[3:])
+    refuse(state, capsys, "parent no longer matches", *wrong_parent)
+    refuse(state, capsys, "subscription receipt is missing", *args)
+    receipt_path.write_bytes(receipt_body + b" ")
+    refuse(state, capsys, "subscription receipt hash mismatch", *args)
+    wrong = json.dumps({**receipt, "native_session_id": "different"}).encode()
+    wrong_sha = hashlib.sha256(wrong).hexdigest()
+    (tmp_path / f"subscription-{wrong_sha}.json").write_bytes(wrong)
+    qualification.write_text(
+        json.dumps([{**qualified, "subscription_receipt_sha256": wrong_sha}])
+    )
+    refuse(state, capsys, "does not match the sealed native plan", *args)
+    qualification.write_text(json.dumps([qualified]))
+    receipt_path.write_bytes(receipt_body)
+
+    source = source.replace(
+        b"<p>Each market will close early at 1:00 p.m. "
+        b"on Thursday, December 24, 2026.</p>",
+        b"",
+    )
+    refuse(state, capsys, "NYSE calendar changed", *args)
+    assert ledger.verified_events() == prefix
+    source = _nyse_html().replace(
+        b"</table>", b"</table><!-- revised source capture -->"
+    )
+
+    with monkeypatch.context() as fault:
+
+        def crash_before_append(*_args: object) -> None:
+            raise RuntimeError("fixture interrupted before commit")
+
+        fault.setattr(whole, "_append", crash_before_append)
+        with pytest.raises(RuntimeError, match="interrupted before commit"):
+            call(state, capsys, *args)
+    assert ledger.verified_events() == prefix
+
+    activated = call(state, capsys, *args)
+    assert activated["status"] == "extended"
+    assert activated["qualified_count"] == 1
+    next_decisions = activated["decision_dates"]
+    assert len(next_decisions) == 19
+    assert len(activated["settlement_dates"]) == 5
+    extended = ledger.verified_events()
+    assert extended[:-1] == prefix
+    assert call(state, capsys, *args) == {
+        "status": "already_extended",
+        "extension_hash": activated["extension_hash"],
+    }
+    assert ledger.verified_events() == extended
+    assert (
+        state / whole_market.CALENDAR / "window.json"
+    ).read_bytes() == original_window
+    assert (state / whole_market.CAPTURE).read_bytes() == original_capture
+    assert (
+        PortfolioManager.recover(state / BOOK).report(opening_close) == original_report
+    )
+    assert replay(extended, until=opening_close)[0] == original_packet
+    assert (
+        packet_through(extended, until=now, inclusive=False).sessions
+        == original_packet.sessions
+    )
+    effective, _, original_hash, _, book_id, _ = replay(extended)
+    assert book_id == prefix[0].entity_id
+    assert original_hash == load_inputs(prefix)[2]
+    assert (
+        effective.sessions[: len(original_packet.sessions)] == original_packet.sessions
+    )
+    assert effective.settlement_only_dates[:5] == original_packet.settlement_only_dates
+    assert _whole_fill_deadline(effective, START) == _whole_fill_deadline(
+        original_packet, START
+    )
+
+    archived = state / whole_market.CALENDAR / receipt_name
+    assert archived.read_bytes() == receipt_body
+    archived.write_bytes(receipt_body + b" ")
+    refuse(state, capsys, "subscription receipt hash mismatch", "status")
+    archived.write_bytes(receipt_body)
+
+    extension_source = (
+        state
+        / whole_market.CALENDAR
+        / (
+            "nyse-calendar-"
+            + whole_market._extension_event(extended[-1]).source_sha256
+            + ".html"
+        )
+    )
+    extension_source.write_bytes(b"damaged fixture source")
+    refuse(state, capsys, "source or opening files changed", "status")
+    extension_source.write_bytes(source)
+
+    first_day = date.fromisoformat(next_decisions[0])
+    first_session = next(
+        session for session in effective.sessions if session.local_date == first_day
+    )
+    assert first_session.opened_at > tail
+    now = first_session.opened_at + timedelta(minutes=2)
+    current = market(now)
+    call(state, capsys, "collect-live")
+    assert seal([("AAPL", "hold", 0)])["status"] == "sealed"
+    assert call(state, capsys, "status")["report"]["cash"] == "9899"
+    assert ledger.verified_events()[: len(prefix)] == prefix
+
+    now = effective.sessions[-1].closed_at + timedelta(minutes=45)
+    next_args = (args[0], args[1], activated["extension_hash"], *args[3:])
+    for revised in ([], [{**qualified, "subscription_receipt_sha256": "f" * 64}]):
+        qualification.write_text(json.dumps(revised))
+        refuse(
+            state, capsys, "retain the original certified session evidence", *next_args
+        )
+    qualification.write_text(json.dumps([qualified]))
+    second = call(state, capsys, *next_args)
+    assert second["qualified_count"] == 1
+    assert second["extension_hash"] != activated["extension_hash"]
+    assert call(state, capsys, *next_args)["status"] == "already_extended"
+
+
+def test_live_cash_book_can_retain_canonical_dated_close(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = PRIOR.replace(hour=22)
+    monkeypatch.setattr(window, "_clock", lambda: now)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), now))
+    monkeypatch.setattr(whole_market, "_clock", lambda: now)
+    monkeypatch.setattr(__main__, "_moment", lambda _: now)
+    monkeypatch.setattr(
+        whole_market, "collect_live", lambda **_: market(now, closed=now > CLOSE)
+    )
+    state = tmp_path / "cash"
+    call(state, capsys, "configure-live")
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=1)
+    call(state, capsys, "open-live")
+    now = CLOSE + timedelta(minutes=45)
+    call(state, capsys, "collect-live")
+    assert call(state, capsys, "mark")["status"] == "marked"
+    assert call(state, capsys, "mark")["status"] == "duplicate"
+    result = call(state, capsys, "status")["report"]
+    assert result["net_asset_value"] == "10000"
+    assert result["benchmark_relative"]["end_session"] == START.date().isoformat()

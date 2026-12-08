@@ -36,6 +36,22 @@ work and evidence rather than a duplicated status board.
    results, report usefulness and costs without assuming an edge, and verify
    operational identity and spending boundaries before launch.
 
+## Parallel work
+
+The 20-session study in [#693](https://github.com/KanujVerma/drift/issues/693)
+measures prospective operation. The other work proceeds while those sessions
+accumulate. Keep the book, decision model, mandate and opening benchmark
+fixed. Keep study changes in isolated runs with separate evidence.
+
+| Work | Next evidence |
+| --- | --- |
+| Supervised prospective simulation | Verify one approved plan per date, exact response recovery, and T3 Code delivery to the owner conversation. Track the original missed dates, then reconcile the original settlement tail before adding the verified future shortfall to the same book. |
+| Whole-portfolio historical backtesting | Use the existing whole-book CLI for isolated portfolio replays. Keep the reproduced scripted reference and older momentum controls. Qualify historical availability and corporate actions before a matched frozen model run. |
+| Learning and improvement | Compare full and compacted context on the same frozen cases. Track citation validity, decision quality, abstentions and usage before considering a change to the prospective configuration. |
+| Supervised Alpaca paper | Reconcile the existing paper account readback. Verify exact supervised order approval, paper-only routing and broker-side readback before any paper submit. |
+| Research and opportunity discovery | Continue screening and source verification. Keep the funnel grounded in dated primary evidence and record material counter-theses, missing coverage and mandate escalations. |
+| Repository and documentation | Keep the existing CLI and ledger as the operating path. Maintain the [whole-portfolio guide](WHOLE_PORTFOLIO.md) and record study evidence in its own run artifacts. |
+
 ## Operational phases are separate decisions
 
 - **Offline development and simulation:** Use authorized local and synthetic
