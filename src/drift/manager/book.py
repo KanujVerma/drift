@@ -5,13 +5,20 @@ authority and they do not use realized-session stamp binding.
 """
 
 import json
+from collections.abc import Mapping
 from datetime import date, datetime
 from typing import Literal, cast
 from uuid import UUID
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
-from drift.domain.common import ImmutableJSON
+from drift.domain.common import (
+    FrozenModel,
+    ImmutableJSON,
+    NonBlankStr,
+    SHA256Hash,
+    UTCDateTime,
+)
 from drift.domain.evaluator_clock import (
     EvaluationSessionV1,
     SessionClockV1,
@@ -34,6 +41,7 @@ from drift.domain.sessions import SessionKeyV1
 from drift.errors import LedgerIntegrityError
 from drift.evaluator.portfolio import PortfolioAccountingKernel, initial_portfolio_state
 from drift.ledger.interface import AuditEventDraft, Ledger
+from drift.manager.corporate_actions import split_date
 from drift.manager.models import (
     CENT_BASIS_ALLOCATION,
     WHOLE_LIVE,
@@ -42,6 +50,7 @@ from drift.manager.models import (
     EvidenceItem,
     ResearchPacket,
     SimulationMandate,
+    SimulationSession,
     money_text,
     parse_money,
 )
@@ -66,6 +75,9 @@ WHOLE_ABORT = "manager.whole_abort_v1"
 WHOLE_MARKET = "manager.whole_market_v1"
 WHOLE_RESEARCH = "manager.whole_research_v1"
 WHOLE_TRADE_REFRESH_STARTED = "manager.whole_trade_refresh_started_v1"
+WHOLE_WINDOW_EXTENSION = "manager.whole_window_extension_v1"
+WHOLE_SESSION_TARGET = 20
+WHOLE_EXTENSION_TAIL = 5
 PROSPECTIVE_CA_STATUS = "manager.prospective_corporate_action_status"
 PROSPECTIVE_REQUEST_ATTEMPT = "manager.prospective_request_attempt"
 PROSPECTIVE_REQUEST_COMPLETION = "manager.prospective_request_completion"
@@ -154,9 +166,11 @@ def apply_fill_json(kernel: PortfolioAccountingKernel, fill: Json) -> None:
     _apply_fill(kernel, fill)
 
 
-def apply_mark_json(kernel: PortfolioAccountingKernel, mark: Json) -> None:
+def apply_mark_json(
+    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool = False
+) -> None:
     """Apply one recorded mark payload to a kernel."""
-    _apply_mark(kernel, mark)
+    _apply_mark(kernel, mark, allow_empty=allow_empty)
 
 
 def _evaluation_session(
@@ -328,7 +342,9 @@ def _apply_fill(kernel: PortfolioAccountingKernel, fill: Json) -> None:
     )
 
 
-def _apply_mark(kernel: PortfolioAccountingKernel, mark: Json) -> None:
+def _apply_mark(
+    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool
+) -> None:
     if not isinstance(mark, list):
         message = "mark must be a list"
         raise LedgerIntegrityError(message)
@@ -357,7 +373,7 @@ def _apply_mark(kernel: PortfolioAccountingKernel, mark: Json) -> None:
                 ),
             )
         )
-    if not prices:
+    if not prices and not allow_empty:
         message = "mark list is empty"
         raise LedgerIntegrityError(message)
     kernel.mark_close(prices)
@@ -373,7 +389,7 @@ def apply_recorded_effect(
         _apply_fill(kernel, fill)
     mark = payload.get("mark")
     if mark is not None:
-        _apply_mark(kernel, mark)
+        _apply_mark(kernel, mark, allow_empty=WHOLE_LIVE in packet.limitations)
     expected = payload.get("snapshot")
     actual = take_snapshot(kernel, packet)
     if expected != actual:
@@ -408,6 +424,232 @@ def load_inputs(
         message = "book id does not match the packet hash"
         raise LedgerIntegrityError(message)
     return packet, mandate, packet_hash, mandate_hash, book_id
+
+
+class WholeQualifiedSession(FrozenModel):
+    session: date
+    seal_hash: SHA256Hash
+    mark_hash: SHA256Hash
+    subscription_receipt_sha256: SHA256Hash
+
+
+class WholeWindowExtension(FrozenModel):
+    approval_actor: NonBlankStr = Field(max_length=200)
+    original_window_hash: SHA256Hash
+    original_window_file_sha256: SHA256Hash
+    opening_capture_file_sha256: SHA256Hash
+    previous_extension_hash: SHA256Hash | None
+    source_sha256: SHA256Hash
+    source_received_at: UTCDateTime
+    qualified_sessions: tuple[WholeQualifiedSession, ...]
+    sessions: tuple[SimulationSession, ...]
+    split_invalidated_sessions: tuple[WholeQualifiedSession, ...] = ()
+
+
+def split_dates(
+    packet: ResearchPacket,
+    as_of: datetime,
+    *,
+    eligible_ids: set[str] | None = None,
+) -> dict[str, tuple[date, ...]]:
+    from drift.prospective.config import NY
+
+    found: dict[str, list[date]] = {}
+    for item in packet.evidence:
+        if (
+            item.available_at > as_of
+            or item.observed_at > as_of
+            or eligible_ids is not None
+            and item.evidence_id not in eligible_ids
+        ):
+            continue
+        day = split_date(item.source_label, item.evidence_id, item.symbol)
+        if day is not None and day <= as_of.astimezone(NY).date():
+            found.setdefault(item.symbol, []).append(day)
+    return {symbol: tuple(sorted(days)) for symbol, days in found.items()}
+
+
+def unadjusted_split_positions(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    held: Mapping[str, str],
+    as_of: datetime,
+    *,
+    effective_through: date | None = None,
+    eligible_split_ids: set[str] | None = None,
+) -> set[str]:
+    from drift.prospective.config import NY
+
+    splits = split_dates(packet, as_of, eligible_ids=eligible_split_ids)
+    prices = {item.evidence_id: item for item in packet.evidence}
+    affected: set[str] = set()
+    for security_id, symbol in held.items():
+        for day in splits.get(symbol, ()):
+            if effective_through is not None and day > effective_through:
+                break
+            quantity = 0
+            for event in events:
+                if event.timestamp > as_of or event.event_type not in (DECISION, FILL):
+                    continue
+                fill = thaw(event.payload).get("fill")
+                if not isinstance(fill, dict) or fill.get("security_id") != security_id:
+                    continue
+                evidence_id = fill.get("price_evidence_id")
+                evidence = (
+                    prices.get(evidence_id) if isinstance(evidence_id, str) else None
+                )
+                if evidence is None:
+                    affected.add(symbol)
+                    break
+                if evidence.observed_at.astimezone(NY).date() >= day:
+                    continue
+                amount = fill.get("quantity")
+                if not isinstance(amount, int) or isinstance(amount, bool):
+                    raise LedgerIntegrityError("recorded fill quantity is invalid")
+                if fill.get("side") == "buy":
+                    quantity += amount
+                elif fill.get("side") == "sell":
+                    quantity -= amount
+            if quantity > 0 or symbol in affected:
+                affected.add(symbol)
+                break
+    return affected
+
+
+def split_affected_at_mark(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    as_of: datetime,
+    session: date,
+    mark: AuditEvent,
+) -> set[str]:
+    snapshot = thaw(mark.payload).get("snapshot")
+    if (
+        mark.event_type != MARK
+        or mark.timestamp > as_of
+        or not isinstance(snapshot, dict)
+        or snapshot.get("session") != session.isoformat()
+        or snapshot.get("marked") is not True
+        or not isinstance(holdings := snapshot.get("holdings"), list)
+    ):
+        raise LedgerIntegrityError("split proof requires a dated close mark")
+    held: dict[str, str] = {}
+    for holding in holdings:
+        if (
+            not isinstance(holding, dict)
+            or not isinstance(security_id := holding.get("security_id"), str)
+            or not isinstance(symbol := holding.get("symbol"), str)
+        ):
+            raise LedgerIntegrityError("the certified close has an invalid holding")
+        held[security_id] = symbol
+    market_ids: set[str] = set()
+    inputs = {item.evidence_id: item for item in packet.evidence}
+    for event in events:
+        if event.event_type != WHOLE_MARKET or event.timestamp > as_of:
+            continue
+        rows = thaw(event.payload).get("evidence")
+        if not isinstance(rows, list):
+            raise LedgerIntegrityError("market receipt is missing its evidence")
+        for row in rows:
+            if (
+                isinstance(row, dict)
+                and isinstance(identifier := row.get("evidence_id"), str)
+                and (item := inputs.get(identifier)) is not None
+                and item.observed_at == item.available_at <= event.timestamp
+            ):
+                market_ids.add(identifier)
+    return unadjusted_split_positions(
+        packet,
+        events[: events.index(mark)],
+        held,
+        as_of,
+        effective_through=session,
+        eligible_split_ids=market_ids,
+    )
+
+
+def _extend_whole_calendar(
+    packet: ResearchPacket,
+    mandate: SimulationMandate,
+    events: tuple[AuditEvent, ...],
+    until: datetime | None,
+    *,
+    inclusive: bool = True,
+) -> ResearchPacket:
+    """Resolve only append-only extensions visible to this ledger replay."""
+    previous: str | None = None
+    certified: set[WholeQualifiedSession] = set()
+    for index, event in enumerate(events):
+        if event.event_type != WHOLE_WINDOW_EXTENSION or (
+            until is not None
+            and (event.timestamp > until if inclusive else event.timestamp >= until)
+        ):
+            continue
+        try:
+            extension = WholeWindowExtension.model_validate_json(
+                json.dumps(thaw(event.payload))
+            )
+            tail = packet.sessions[-1]
+            decision_count = WHOLE_SESSION_TARGET - len(extension.qualified_sessions)
+            qualified = tuple(row.session for row in extension.qualified_sessions)
+            dates = {session.local_date for session in packet.sessions}
+            current_certified = set(extension.qualified_sessions)
+            invalidated = set(extension.split_invalidated_sessions)
+            if (
+                WHOLE_LIVE not in packet.limitations
+                or WHOLE_PORTFOLIO_V1 not in mandate.acknowledgements
+                or f"prospective-window-sha256:{extension.original_window_hash}"
+                not in packet.limitations
+                or event.entity_id != events[0].entity_id
+                or extension.previous_extension_hash != previous
+                or tail.local_date not in packet.settlement_only_dates
+                or not tail.closed_at < extension.source_received_at <= event.timestamp
+                or not 0 < decision_count <= WHOLE_SESSION_TARGET
+                or len(extension.sessions) != decision_count + WHOLE_EXTENSION_TAIL
+                or extension.sessions[0].opened_at <= event.timestamp
+                or certified - current_certified != invalidated
+                or len(invalidated) != len(extension.split_invalidated_sessions)
+                or qualified != tuple(sorted(set(qualified)))
+                or not set(qualified) <= dates.difference(packet.settlement_only_dates)
+            ):
+                raise ValueError("extension does not bind to the prior calendar")
+            if invalidated or extension.qualified_sessions:
+                prefix = events[:index]
+                visible_packet = _apply_recorded_inputs(packet, prefix, event.timestamp)
+            if invalidated:
+                prior_events = {entry.event_hash: entry for entry in prefix}
+                for row in invalidated:
+                    mark = prior_events.get(row.mark_hash)
+                    if mark is None or not split_affected_at_mark(
+                        visible_packet, prefix, event.timestamp, row.session, mark
+                    ):
+                        raise ValueError("split disqualification lacks evidence")
+            if extension.qualified_sessions:
+                from drift.prospective.whole_market import _qualified_sessions
+
+                _qualified_sessions(
+                    visible_packet,
+                    prefix,
+                    event.timestamp,
+                    extension.qualified_sessions,
+                )
+            packet = packet.model_copy(
+                update={
+                    "sessions": packet.sessions + extension.sessions,
+                    "settlement_only_dates": packet.settlement_only_dates
+                    + tuple(
+                        session.local_date
+                        for session in extension.sessions[decision_count:]
+                    ),
+                }
+            )
+        except ValueError as error:
+            raise LedgerIntegrityError(
+                "invalid whole-portfolio calendar extension"
+            ) from error
+        previous = event.event_hash
+        certified = current_certified
+    return packet
 
 
 def extend_packet(
@@ -446,7 +688,18 @@ def packet_through(
 
     ``inclusive=False`` keeps an ingest that shares ``until`` out of the packet.
     """
-    packet, *_rest = load_inputs(events)
+    packet, mandate, *_rest = load_inputs(events)
+    packet = _extend_whole_calendar(packet, mandate, events, until, inclusive=inclusive)
+    return _apply_recorded_inputs(packet, events, until, inclusive=inclusive)
+
+
+def _apply_recorded_inputs(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    until: datetime | None,
+    *,
+    inclusive: bool = True,
+) -> ResearchPacket:
     evidence: list[EvidenceItem] = []
     benchmark: list[BenchmarkPoint] = []
     for event in events[1:]:
@@ -490,6 +743,7 @@ def replay(
 ]:
     """Rebuild the book from the ledger, optionally ignoring later events."""
     packet, mandate, packet_hash, mandate_hash, book_id = load_inputs(events)
+    packet = _extend_whole_calendar(packet, mandate, events, until)
     kernel = build_kernel(packet, packet_hash)
     opening = thaw(events[0].payload)
     if opening.get("snapshot") != take_snapshot(kernel, packet):
@@ -507,6 +761,7 @@ def replay(
             WHOLE_MARKET,
             WHOLE_RESEARCH,
             WHOLE_TRADE_REFRESH_STARTED,
+            WHOLE_WINDOW_EXTENSION,
         }:
             if WHOLE_PORTFOLIO_V1 not in mandate.acknowledgements or (
                 event.event_type != WHOLE_ABORT and WHOLE_LIVE not in packet.limitations

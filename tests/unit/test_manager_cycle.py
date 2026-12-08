@@ -1853,7 +1853,7 @@ def test_regression_unrealized_ignores_caller_decimal_context(tmp_path: Path) ->
 
 
 def test_regression_split_not_effective_before_new_york_date() -> None:
-    from drift.manager.service import _split_dates
+    from drift.manager.book import split_dates
 
     when = datetime(2026, 1, 6, 0, 30, tzinfo=UTC)
     item = EvidenceItem(
@@ -1867,8 +1867,8 @@ def test_regression_split_not_effective_before_new_york_date() -> None:
         limitations=("fixture",),
     )
     packet = _packet().model_copy(update={"evidence": (item,)})
-    assert _split_dates(packet, when) == {}
-    assert _split_dates(packet, datetime(2026, 1, 6, 5, 0, tzinfo=UTC)) == {
+    assert split_dates(packet, when) == {}
+    assert split_dates(packet, datetime(2026, 1, 6, 5, 0, tzinfo=UTC)) == {
         "ACME": (date(2026, 1, 6),)
     }
 

@@ -6,9 +6,9 @@ import argparse
 import json
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 from pydantic import Field
 
@@ -36,6 +36,7 @@ from drift.manager.book import (
 from drift.manager.models import (
     CENT_BASIS_ALLOCATION,
     PROSPECTIVE_SEAL_REQUIRED,
+    WHOLE_LIVE,
     WHOLE_PORTFOLIO_LEDGER,
     WHOLE_PORTFOLIO_V1,
     IngestBatch,
@@ -49,10 +50,13 @@ from drift.manager.service import (
     _whole_coverage_available,
 )
 from drift.memory.recorder import deterministic_memory_uuid7
-from drift.prospective import whole_market
+from drift.prospective import native_plan, whole_market
 from drift.prospective.config import CASH, MODELS, TRADING_SYMBOLS, pilot_mandate
+from drift.prospective.window import NY, verify_current_window
 
 BOOK = WHOLE_PORTFOLIO_LEDGER
+DECISION_CUTOFF_NY = time(11, 25)
+NATIVE_START_CUTOFF_NY = time(11, 10)
 
 
 class PlanAction(FrozenModel):
@@ -76,6 +80,15 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     for name in ("prepare-live", "open-live", "collect-live", "screen"):
         commands.add_parser(name)
     commands.add_parser("ingest-research").add_argument("research", type=Path)
+    extension = commands.add_parser("extend-live")
+    extension.add_argument("--actor", required=True)
+    extension.add_argument("--parent", required=True)
+    extension.add_argument("--qualification", type=Path, required=True)
+    claim = commands.add_parser("claim-turn")
+    claim.add_argument("session_id", type=UUID)
+    claim.add_argument("prompt", type=Path)
+    recovery = commands.add_parser("recover-turn")
+    recovery.add_argument("date", type=date.fromisoformat)
     stage = commands.add_parser("stage")
     stage.add_argument("plan", type=Path)
     stage.add_argument("--runtime", type=Path)
@@ -197,10 +210,17 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
     if mandate != rules:
         raise ValueError("ledger does not use the whole-portfolio mandate")
     live = whole_market.require_live_book(args.state, packet)
+    if operation == "extend-live":
+        return whole_market.extend_live(
+            args.state,
+            ledger,
+            events,
+            actor=args.actor,
+            expected_parent=args.parent,
+            qualification_path=args.qualification,
+        )
     manager = PortfolioManager(ledger)
-    if live and operation in {"stage", "review-stage", "resume-stage"}:
-        from drift.prospective.window import verify_current_window
-
+    if live and operation in {"stage", "review-stage"}:
         verify_current_window(args.state / whole_market.CALENDAR)
     now = clock()
     review = _latest(events, PROSPECTIVE_REVIEW)
@@ -211,6 +231,14 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
     aborted = _abort_for_review(events, review, intent)
     applying = intent is not None and seal is None and aborted is None
 
+    if operation in {"claim-turn", "recover-turn"} and not live:
+        raise ValueError("native turn claims require a source-checked live book")
+    if operation == "recover-turn":
+        claim = native_plan.load_claim(args.state, args.date)
+        if claim is None:
+            raise ValueError("no native turn was claimed for this decision date")
+        reply = native_plan.recover_reply(args.state, args.date, claim)
+        return reply.model_dump(mode="json")
     if operation == "status":
         context = _context(manager, events, now)
         if live:
@@ -252,6 +280,9 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
                     "action": rejection,
                 }
             raise ValueError("the plan was aborted")
+        if live and seal is None:
+            _require_native_stage_claim(stage)
+            verify_current_window(args.state / whole_market.CALENDAR)
         return _resume(ledger, manager, events, stage, approval, intent, seal, clock)
     if operation == "screen":
         context = _context(manager, events, now)
@@ -266,7 +297,23 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
             ),
         }
     if applying:
-        raise ValueError("resume or abort the interrupted plan before other writes")
+        assert review is not None and intent is not None
+        if (
+            not live
+            or operation not in {"collect-live", "settle", "mark"}
+            or _open_live_decision_window(packet, now, review.timestamp)
+        ):
+            raise ValueError("resume or abort the interrupted plan before other writes")
+        expiration = _append(
+            ledger,
+            events,
+            WHOLE_ABORT,
+            now,
+            _abort_payload(
+                review, intent, reason="decision window expired before seal"
+            ),
+        )
+        events = (*events, expiration)
     if operation == "collect-live":
         return whole_market.collect_into(args.state, ledger, events, packet, mandate)
     if operation == "ingest-research":
@@ -283,7 +330,9 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
             "execution": manager.execute_pending(now),
             "report": manager.report(now),
         }
-    _require_review_session(packet, now)
+    day = _require_review_session(packet, now)
+    if WHOLE_LIVE in packet.limitations:
+        _require_unsealed_date(packet, events, day)
     if live and not _whole_coverage_available(packet, events, now):
         raise ValueError(
             "collect current-session corporate-action coverage before review"
@@ -306,6 +355,12 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
             raise ValueError(
                 "inspect, resume or abort the existing stage before replacing it"
             )
+        if live and review is not None and same_session:
+            if aborted is not None:
+                raise ValueError("the decision attempt for this date was aborted")
+            if review != events[-1]:
+                raise ValueError("the decision review for this date is already frozen")
+            return _review_output(review, packet, live=True)
         if review is None or review != events[-1] or not same_session:
             context = _context(manager, events, now)
             if live:
@@ -325,9 +380,31 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
     if review is None or aborted is not None or seal is not None:
         raise ValueError("export an active whole-portfolio review first")
     _require_review_session(packet, now, review.timestamp)
+    if operation == "claim-turn":
+        assert live
+        if stage is not None or events[-1] != review:
+            raise ValueError("claim requires the current unstaged review")
+        if now.astimezone(NY).time() >= NATIVE_START_CUTOFF_NY:
+            raise ValueError("less than 15 minutes remain before the decision cutoff")
+        prompt = args.prompt.read_bytes()
+        receipt = (
+            json.dumps(
+                _review_output(review, packet, live=True),
+                indent=2,
+                sort_keys=True,
+                default=str,
+            )
+            + "\n"
+        ).encode()
+        if not prompt.endswith(receipt):
+            raise ValueError("native prompt must end with the exact frozen review")
+        return native_plan.claim_turn(
+            args.state, day, review.event_hash, args.session_id, prompt, now
+        )
     if operation == "stage":
-        plan = PortfolioPlan.model_validate_json(args.plan.read_bytes())
-        _check_plan(plan, review, mandate.allowed_symbols)
+        body = args.plan.read_bytes()
+        plan = PortfolioPlan.model_validate_json(body)
+        _check_plan(plan, review, mandate.allowed_symbols, live=live)
         payload = {"review_hash": review.event_hash, "plan": model_json(plan)}
         if live:
             if args.runtime is None:
@@ -336,6 +413,33 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
                 args.runtime.read_bytes()
             )
             _check_runtime(runtime, plan, review, now)
+            claim = native_plan.load_claim(args.state, day)
+            if stage is None and claim is None:
+                raise ValueError("stage requires a previously claimed native turn")
+            if claim is not None:
+                if claim.review_hash != review.event_hash or runtime.session_id != str(
+                    claim.session_id
+                ):
+                    raise ValueError(
+                        "stage requires the reply to the exact claimed turn"
+                    )
+                reply = native_plan.recover_reply(args.state, day, claim)
+                if (
+                    reply.answer.encode() != body
+                    or runtime.completed_at.replace(microsecond=0) != reply.completed_at
+                ):
+                    raise ValueError(
+                        "stage input differs from the original native reply"
+                    )
+                if reply.started_at.astimezone(NY).time() >= NATIVE_START_CUTOFF_NY:
+                    raise ValueError(
+                        "the native turn started after its 10:10 Central deadline"
+                    )
+                now = clock()
+                _require_review_session(packet, now, review.timestamp)
+                payload["native_turn_id"] = str(reply.turn_id)
+                payload["native_started_at"] = reply.started_at.isoformat()
+                payload["native_reply_sha256"] = identity_hash(reply)
             payload["native_runtime"] = model_json(runtime)
         elif args.runtime is not None:
             raise ValueError("native runtime receipts are supported by live books")
@@ -348,6 +452,8 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
         return {"stage_hash": stage.event_hash}
     if stage is None or args.stage_hash != stage.event_hash:
         raise ValueError("approval must name the exact active stage hash")
+    if live and args.decision == "approve":
+        _require_native_stage_claim(stage)
     if not args.actor.strip() or not args.rationale.strip():
         raise ValueError("a supervisor actor and rationale are required")
     payload = {
@@ -414,7 +520,7 @@ def _append(
 
 def _require_review_session(
     packet: ResearchPacket, now: datetime, issued: datetime | None = None
-) -> None:
+) -> date:
     day = session_for(packet, now)
     if (
         day is None
@@ -422,6 +528,41 @@ def _require_review_session(
         or (issued is not None and session_for(packet, issued) != day)
     ):
         raise ValueError("operation is outside the receipt's decision session")
+    if WHOLE_LIVE in packet.limitations and _live_cutoff_passed(now):
+        raise ValueError("the 10:25 a.m. Central decision cutoff has passed")
+    return day
+
+
+def _live_cutoff_passed(now: datetime) -> bool:
+    return now.astimezone(NY).time() >= DECISION_CUTOFF_NY
+
+
+def _open_live_decision_window(
+    packet: ResearchPacket, now: datetime, issued: datetime
+) -> bool:
+    day = session_for(packet, now)
+    return (
+        day is not None
+        and day == session_for(packet, issued)
+        and day not in packet.settlement_only_dates
+        and not _live_cutoff_passed(now)
+    )
+
+
+def _require_native_stage_claim(stage: AuditEvent) -> None:
+    if "native_reply_sha256" not in thaw(stage.payload):
+        raise ValueError("an unsealed live stage requires its native turn claim")
+
+
+def _require_unsealed_date(
+    packet: ResearchPacket, events: tuple[AuditEvent, ...], day: date
+) -> None:
+    if any(
+        event.event_type == PROSPECTIVE_SEAL
+        and session_for(packet, event.timestamp) == day
+        for event in events
+    ):
+        raise ValueError("a plan is already sealed on this decision date")
 
 
 def _leg_id(review: AuditEvent, symbol: str) -> str:
@@ -465,7 +606,11 @@ def _read_plan(stage: AuditEvent) -> PortfolioPlan:
 
 
 def _check_plan(
-    plan: PortfolioPlan, review: AuditEvent, allowed_symbols: tuple[str, ...]
+    plan: PortfolioPlan,
+    review: AuditEvent,
+    allowed_symbols: tuple[str, ...],
+    *,
+    live: bool,
 ) -> None:
     if plan.receipt_hash != review.event_hash:
         raise ValueError("plan does not name the saved review receipt")
@@ -489,12 +634,14 @@ def _check_plan(
             raise ValueError("plan must name each allowed symbol at most once")
         if symbol not in held and action.action != "buy":
             raise ValueError("only a buy can introduce a new symbol")
+        inference = (action.inference, action.model_identity)
+        native = inference == ("native_supervised", MODELS["sol"])
+        scripted = not live and inference == ("scripted", None)
         if (
             str(action.proposal_id) != _leg_id(review, symbol)
             or action.as_of != review.timestamp
             or action.execution != "simulation"
-            or action.model_identity != MODELS["sol"]
-            or action.inference != "native_supervised"
+            or not (native or scripted)
             or action.system_cost is not None
             or action.comparison_claims
         ):
@@ -554,7 +701,9 @@ def _resume(
     now = clock()
     packet, *_rest = replay(events)
     review = next(event for event in events if event.event_hash == plan.receipt_hash)
-    _require_review_session(packet, now, review.timestamp)
+    day = _require_review_session(packet, now, review.timestamp)
+    if WHOLE_LIVE in packet.limitations:
+        _require_unsealed_date(packet, events, day)
     if intent is None:
         if events[-1] != approval:
             raise ValueError("approval is stale; export a fresh context")
@@ -599,7 +748,9 @@ def _resume(
             }
     events = ledger.verified_events()
     now = clock()
-    _require_review_session(packet, now, review.timestamp)
+    day = _require_review_session(packet, now, review.timestamp)
+    if WHOLE_LIVE in packet.limitations:
+        _require_unsealed_date(packet, events, day)
     decisions = _decisions_after_intent(events, intent, plan, complete=True)
     seal = _append(
         ledger,

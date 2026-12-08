@@ -3,32 +3,41 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, TypeAdapter, field_validator
 
 from drift.domain.common import FrozenModel, NonBlankStr, SHA256Hash, UTCDateTime
 from drift.domain.events import AuditEvent
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     FILL,
+    MARK,
+    WHOLE_EXTENSION_TAIL,
     WHOLE_MARKET,
     WHOLE_RESEARCH,
+    WHOLE_SESSION_TARGET,
     WHOLE_TRADE_REFRESH_STARTED,
+    WHOLE_WINDOW_EXTENSION,
     Json,
+    WholeQualifiedSession,
+    WholeWindowExtension,
     append_manager_event,
     extend_packet,
     identity_hash,
     model_json,
     packet_through,
     session_for,
+    split_affected_at_mark,
     thaw,
 )
 from drift.manager.models import (
@@ -42,8 +51,10 @@ from drift.manager.models import (
 )
 from drift.manager.service import (
     PortfolioManager,
+    _invalidated_execution_proposals,
     _next_trade_observation,
     _pending_executions,
+    _settlements,
     _whole_fill_deadline,
     _whole_trade_watermark,
 )
@@ -58,8 +69,14 @@ from drift.prospective.collect import (
 )
 from drift.prospective.config import TRADING_SYMBOLS
 from drift.prospective.window import (
+    NY,
+    NYSECalendar,
+    ProspectiveWindow,
+    _immutable_write,
     active_window,
     configure_window,
+    load_window,
+    parse_nyse_calendar,
     verify_current_window,
     window_scope,
 )
@@ -96,6 +113,16 @@ class NativeRuntime(FrozenModel):
 class PlanRuntime(NativeRuntime):
     receipt_hash: SHA256Hash
     plan_sha256: SHA256Hash
+
+
+class SubscriptionAttestation(FrozenModel):
+    session: date
+    seal_hash: SHA256Hash
+    native_session_id: NonBlankStr
+    native_trace_sha256: SHA256Hash
+    verified_by: NonBlankStr = Field(max_length=200)
+    included_chatgpt_only: bool
+    additional_charge: bool
 
 
 class ResearchItem(FrozenModel):
@@ -151,14 +178,135 @@ def configured(state: Path) -> bool:
 
 @contextmanager
 def live_scope(state: Path) -> Iterator[None]:
-    with window_scope(state / CALENDAR):
-        if active_window() is None:
-            raise ValueError("configure a source-checked whole live window first")
+    original = load_window(state / CALENDAR)
+    if original is None:
+        raise ValueError("configure a source-checked whole live window first")
+    effective = original
+    path = state / WHOLE_PORTFOLIO_LEDGER
+    if path.is_file():
+        events = SQLiteLedger.open_existing(path).verified_events()
+        effective = _effective_window(state, original, events)
+    with window_scope(state / CALENDAR, effective=effective):
         token = _live_write.set(state.resolve())
         try:
             yield
         finally:
             _live_write.reset(token)
+
+
+def _extension_event(event: AuditEvent) -> WholeWindowExtension:
+    return WholeWindowExtension.model_validate_json(json.dumps(thaw(event.payload)))
+
+
+def _subscription_receipt(
+    directory: Path,
+    row: WholeQualifiedSession,
+    events: dict[str, AuditEvent],
+) -> tuple[str, bytes]:
+    name = f"subscription-{row.subscription_receipt_sha256}.json"
+    try:
+        body = (directory / name).read_bytes()
+    except FileNotFoundError as error:
+        raise ValueError(f"{row.session}: subscription receipt is missing") from error
+    if hashlib.sha256(body).hexdigest() != row.subscription_receipt_sha256:
+        raise ValueError(f"{row.session}: subscription receipt hash mismatch")
+    receipt = SubscriptionAttestation.model_validate_json(body)
+    if not receipt.included_chatgpt_only or receipt.additional_charge:
+        raise ValueError(
+            f"{row.session}: subscription receipt does not attest included-only usage"
+        )
+    seal = events.get(row.seal_hash)
+    intent = events.get(str(thaw(seal.payload).get("intent_hash"))) if seal else None
+    approval = (
+        events.get(str(thaw(intent.payload).get("approval_hash"))) if intent else None
+    )
+    stage = (
+        events.get(str(thaw(approval.payload).get("stage_hash"))) if approval else None
+    )
+    native = thaw(stage.payload).get("native_runtime") if stage else None
+    if (
+        not isinstance(native, dict)
+        or receipt.session != row.session
+        or receipt.seal_hash != row.seal_hash
+        or receipt.native_session_id != native.get("session_id")
+        or receipt.native_trace_sha256 != native.get("trace_sha256")
+    ):
+        raise ValueError(
+            f"{row.session}: subscription receipt does not match the sealed native plan"
+        )
+    return name, body
+
+
+def _future_sessions(
+    calendar: NYSECalendar, *, after: date, since: datetime, count: int
+) -> tuple[SimulationSession, ...]:
+    day = max(after + timedelta(days=1), since.astimezone(NY).date())
+    sessions: list[SimulationSession] = []
+    while len(sessions) < count:
+        if calendar.is_session(day) and calendar.open(day) > since:
+            sessions.append(
+                SimulationSession(
+                    local_date=day,
+                    opened_at=calendar.open(day),
+                    closed_at=calendar.close(day),
+                )
+            )
+        day += timedelta(days=1)
+    return tuple(sessions)
+
+
+def _effective_window(
+    state: Path, original: ProspectiveWindow, events: tuple[AuditEvent, ...]
+) -> ProspectiveWindow:
+    effective = original
+    events_by_hash = {event.event_hash: event for event in events}
+    for event in events:
+        if event.event_type != WHOLE_WINDOW_EXTENSION:
+            continue
+        extension = _extension_event(event)
+        directory = state / CALENDAR
+        for row in extension.qualified_sessions:
+            _subscription_receipt(directory, row, events_by_hash)
+        source = (
+            directory / f"nyse-calendar-{extension.source_sha256}.html"
+        ).read_bytes()
+        if (
+            hashlib.sha256(source).hexdigest() != extension.source_sha256
+            or hashlib.sha256((directory / "window.json").read_bytes()).hexdigest()
+            != extension.original_window_file_sha256
+            or hashlib.sha256((state / CAPTURE).read_bytes()).hexdigest()
+            != extension.opening_capture_file_sha256
+        ):
+            raise ValueError("whole calendar extension source or opening files changed")
+        calendar = parse_nyse_calendar(source, require_core_hours=True)
+        if extension.sessions != _future_sessions(
+            calendar,
+            after=effective.all_dates[-1],
+            since=event.timestamp,
+            count=len(extension.sessions),
+        ):
+            raise ValueError(
+                "whole calendar extension sessions do not match NYSE evidence"
+            )
+        tail = effective.all_dates[-1]
+        prior = effective.calendar
+        calendar = NYSECalendar(
+            years=tuple(sorted(set(prior.years) | set(calendar.years))),
+            holidays=tuple(day for day in prior.holidays if day <= tail)
+            + tuple(day for day in calendar.holidays if day > tail),
+            early_closes=tuple(day for day in prior.early_closes if day <= tail)
+            + tuple(day for day in calendar.early_closes if day > tail),
+        )
+        dates = tuple(session.local_date for session in extension.sessions)
+        effective = replace(
+            effective,
+            calendar=calendar,
+            added_decision_dates=effective.added_decision_dates
+            + dates[:-WHOLE_EXTENSION_TAIL],
+            added_settlement_dates=effective.added_settlement_dates
+            + dates[-WHOLE_EXTENSION_TAIL:],
+        )
+    return effective
 
 
 def configure(state: Path, start: date | None) -> dict[str, object]:
@@ -216,9 +364,9 @@ def _market_receipt(
     )
 
 
-def _opening_packet(capture: OpeningCapture) -> ResearchPacket:
+def _opening_packet(state: Path, capture: OpeningCapture) -> ResearchPacket:
     packet = capture.packet
-    window = active_window()
+    window = load_window(state / CALENDAR)
     assert window is not None
     start = window.calendar.open(window.dates[0])
     previous = window.dates[0] - timedelta(days=1)
@@ -268,12 +416,10 @@ def _opening_packet(capture: OpeningCapture) -> ResearchPacket:
 
 
 def prepare(state: Path) -> dict[str, object]:
-    from drift.prospective.window import _immutable_write
-
     existing = state / CAPTURE
     if existing.is_file():
         capture = OpeningCapture.model_validate_json(existing.read_bytes())
-        _opening_packet(capture)
+        _opening_packet(state, capture)
         return {"status": "already_prepared", "market": model_json(capture.market)}
     verify_current_window(state / CALENDAR)
     window = active_window()
@@ -305,7 +451,7 @@ def prepare(state: Path) -> dict[str, object]:
     )
     capture = OpeningCapture(packet=packet, market=_market_receipt(collection))
     try:
-        _opening_packet(capture)
+        _opening_packet(state, capture)
     except ValueError as error:
         raise ValueError(f"{error}. Collection gaps: {collection.gaps}") from error
     if _clock() >= window.calendar.open(window.dates[0]):
@@ -318,7 +464,7 @@ def prepare(state: Path) -> dict[str, object]:
 
 def open_live(state: Path, rules: SimulationMandate) -> dict[str, object]:
     capture = OpeningCapture.model_validate_json((state / CAPTURE).read_bytes())
-    packet = _opening_packet(capture)
+    packet = _opening_packet(state, capture)
     packet = packet.model_copy(
         update={
             "limitations": (
@@ -355,13 +501,206 @@ def require_live_book(state: Path, packet: ResearchPacket) -> bool:
             raise ValueError("the live book is missing its verified NYSE window")
         return False
     capture = OpeningCapture.model_validate_json((state / CAPTURE).read_bytes())
-    _opening_packet(capture)
+    _opening_packet(state, capture)
     if (
         WHOLE_LIVE not in packet.limitations
         or f"whole-opening-sha256:{identity_hash(capture)}" not in packet.limitations
     ):
         raise ValueError("live directory does not match the book's opening receipt")
     return True
+
+
+def _qualified_sessions(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    now: datetime,
+    attestations: tuple[WholeQualifiedSession, ...],
+) -> tuple[WholeQualifiedSession, ...]:
+    from drift.prospective.whole import _sealed_plans
+
+    by_hash = {event.event_hash: event for event in events}
+    seals = {seal.event_hash: plan for seal, plan in _sealed_plans(events, now)}
+    settlements = _settlements(events, now)
+    invalidated = _invalidated_execution_proposals(packet, events, now)
+    if invalidated:
+        raise ValueError("reconcile invalidated execution evidence before extending")
+    observed_dates: set[date] = set()
+    baseline_series = {
+        point.series_kind
+        for point in packet.benchmark
+        if point.available_at <= packet.sessions[0].opened_at
+        and point.series_kind != "unspecified"
+        and (
+            point.session_date is None
+            or point.session_date < packet.sessions[0].local_date
+        )
+    }
+    closes = {session.local_date: session.closed_at for session in packet.sessions}
+    marks: dict[str, AuditEvent] = {}
+    for event in events:
+        if event.event_type not in (FILL, MARK) or event.timestamp > now:
+            continue
+        payload = thaw(event.payload)
+        snapshot = payload.get("snapshot")
+        if not isinstance(snapshot, dict):
+            continue
+        session = str(snapshot["session"])
+        if event.event_type == FILL and payload.get("status") == "filled":
+            marks.pop(session, None)
+        elif event.event_type == MARK and snapshot.get("marked") is True:
+            marks[session] = event
+    for row in attestations:
+        plan = seals.get(row.seal_hash)
+        mark = marks.get(row.session.isoformat())
+        if (
+            row.session in observed_dates
+            or row.session in packet.settlement_only_dates
+            or plan is None
+            or session_for(packet, by_hash[row.seal_hash].timestamp) != row.session
+            or session_for(packet, by_hash[plan.receipt_hash].timestamp) != row.session
+            or mark is None
+            or mark.event_hash != row.mark_hash
+            or mark.timestamp < closes[row.session]
+        ):
+            raise ValueError(
+                f"{row.session}: qualified date lacks an eligible seal and mark"
+            )
+        observed_dates.add(row.session)
+        if not any(
+            point.session_date == row.session
+            and point.series_kind in baseline_series
+            and closes[row.session] <= point.available_at <= now
+            for point in packet.benchmark
+        ):
+            raise ValueError(
+                f"{row.session}: no same-date closing valuation and benchmark"
+            )
+        affected = split_affected_at_mark(packet, events, now, row.session, mark)
+        if affected:
+            raise ValueError(
+                f"{row.session}: unadjusted split affects {', '.join(sorted(affected))}"
+            )
+        if any(
+            leg.proposal.action != "hold"
+            and settlements.get(str(leg.proposal.proposal_id), {}).get("status")
+            not in {"filled", "rejected"}
+            for leg in plan.actions
+        ):
+            raise ValueError(f"{row.session}: plan still has an unresolved leg")
+    return tuple(sorted(attestations, key=lambda row: row.session))
+
+
+def extend_live(
+    state: Path,
+    ledger: SQLiteLedger,
+    events: tuple[AuditEvent, ...],
+    *,
+    actor: str,
+    expected_parent: str,
+    qualification_path: Path,
+) -> dict[str, object]:
+    from drift.prospective.whole import (
+        _append,
+        require_uninterrupted,
+        sealed_actions,
+    )
+
+    if not live_write_allowed(state) or not actor.strip():
+        raise ValueError("extension requires the live book and a named approval actor")
+    window = active_window()
+    assert window is not None
+    parent = next(
+        (
+            event
+            for event in reversed(events)
+            if event.event_type == WHOLE_WINDOW_EXTENSION
+        ),
+        None,
+    )
+    active_parent = parent.event_hash if parent else window.binding
+    existing = _extension_event(parent) if parent else None
+    attestations = TypeAdapter(tuple[WholeQualifiedSession, ...]).validate_json(
+        qualification_path.read_bytes()
+    )
+    if expected_parent != active_parent:
+        if parent is not None and existing is not None:
+            if (
+                expected_parent == (existing.previous_extension_hash or window.binding)
+                and actor.strip() == existing.approval_actor
+                and tuple(sorted(attestations, key=lambda row: row.session))
+                == existing.qualified_sessions
+            ):
+                return {
+                    "status": "already_extended",
+                    "extension_hash": parent.event_hash,
+                }
+        raise ValueError("extension parent no longer matches the live book")
+    packet = packet_through(events)
+    now = _clock()
+    if now <= packet.sessions[-1].closed_at:
+        raise ValueError("reconcile the existing settlement tail before extending")
+    require_uninterrupted(events)
+    pending, _ = _pending_executions(events, now)
+    authorized = sealed_actions(events, now)
+    if any(leg.proposal_id in authorized for leg in pending):
+        raise ValueError("settle outstanding approved legs before extending")
+    by_hash = {event.event_hash: event for event in events}
+    prior = set(existing.qualified_sessions) if existing is not None else set()
+    omitted = tuple(sorted(prior.difference(attestations), key=lambda row: row.session))
+    for row in omitted:
+        mark = by_hash.get(row.mark_hash)
+        if mark is None or not split_affected_at_mark(
+            packet, events, now, row.session, mark
+        ):
+            raise ValueError(
+                "extension must retain the original certified session evidence"
+            )
+    counted = _qualified_sessions(packet, events, now, attestations)
+    subscription_receipts = [
+        _subscription_receipt(qualification_path.parent, row, by_hash)
+        for row in counted
+    ]
+    remaining = WHOLE_SESSION_TARGET - len(counted)
+    if remaining <= 0:
+        raise ValueError("there is no remaining prospective session shortfall")
+    calendar, digest, received = verify_current_window(state / CALENDAR)
+    activation = _clock()
+    if not packet.sessions[-1].closed_at < received <= activation:
+        raise ValueError("extension requires fresh NYSE evidence after the tail")
+    sessions = _future_sessions(
+        calendar,
+        after=packet.sessions[-1].local_date,
+        since=activation,
+        count=remaining + WHOLE_EXTENSION_TAIL,
+    )
+    extension = WholeWindowExtension(
+        approval_actor=actor,
+        original_window_hash=window.binding,
+        original_window_file_sha256=hashlib.sha256(
+            (state / CALENDAR / "window.json").read_bytes()
+        ).hexdigest(),
+        opening_capture_file_sha256=hashlib.sha256(
+            (state / CAPTURE).read_bytes()
+        ).hexdigest(),
+        previous_extension_hash=parent.event_hash if parent else None,
+        source_sha256=digest,
+        source_received_at=received,
+        qualified_sessions=counted,
+        sessions=sessions,
+        split_invalidated_sessions=omitted,
+    )
+    payload = model_json(extension)
+    assert isinstance(payload, dict)
+    for name, body in subscription_receipts:
+        _immutable_write(state / CALENDAR / name, body)
+    event = _append(ledger, events, WHOLE_WINDOW_EXTENSION, activation, payload)
+    return {
+        "status": "extended",
+        "extension_hash": event.event_hash,
+        "qualified_count": len(counted),
+        "decision_dates": [session.local_date for session in sessions[:remaining]],
+        "settlement_dates": [session.local_date for session in sessions[remaining:]],
+    }
 
 
 def _append_inputs(

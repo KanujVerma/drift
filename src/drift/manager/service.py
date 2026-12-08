@@ -57,8 +57,11 @@ from drift.manager.book import (
     symbol_for,
     take_snapshot,
     thaw,
+    unadjusted_split_positions,
 )
-from drift.manager.corporate_actions import split_date
+from drift.manager.book import (
+    split_dates as _split_dates,
+)
 from drift.manager.decide import (
     Decision,
     RecordedOutcome,
@@ -309,7 +312,8 @@ class PortfolioManager:
         if not events:
             message = "ledger has no portfolio book"
             raise ManagerError(message)
-        stored_packet, stored_mandate, *_rest = replay(events)
+        replay(events)
+        stored_packet, stored_mandate, *_rest = load_inputs(events)
         if identity_hash(stored_packet) != identity_hash(packet):
             message = "ledger packet does not match the supplied packet"
             raise ManagerError(message)
@@ -794,13 +798,13 @@ class PortfolioManager:
             )
         from drift.prospective.config import NY
 
-        split_dates = (
+        observed_splits = (
             _split_dates(packet, as_of) if whole or _pilot_book(mandate) else {}
         )
         for item in pending:
             split_after_decision = any(
                 item.as_of.astimezone(NY).date() < day
-                for day in split_dates.get(item.symbol, ())
+                for day in observed_splits.get(item.symbol, ())
             )
             if (
                 whole
@@ -1166,7 +1170,7 @@ class PortfolioManager:
                 inference=None,
                 model_identity=None,
             )
-        if not prices:
+        if not prices and not live:
             return _result(
                 status="rejected",
                 reasons=("unsupported_evidence: there is no holding to mark",),
@@ -1178,7 +1182,7 @@ class PortfolioManager:
             )
         for day in advances:
             kernel.advance_session(simulation_session_key(date.fromisoformat(day)))
-        apply_mark_json(kernel, cast(Json, prices))
+        apply_mark_json(kernel, cast(Json, prices), allow_empty=live)
         payload: dict[str, Json] = {
             "advances": cast(list[Json], advances),
             "fill": None,
@@ -2542,68 +2546,17 @@ def _pilot_coverage_available(
     )
 
 
-def _split_dates(
-    packet: ResearchPacket, as_of: datetime
-) -> dict[str, tuple[date, ...]]:
-    from drift.prospective.config import NY
-
-    found: dict[str, list[date]] = {}
-    for item in packet.evidence:
-        if item.available_at > as_of or item.observed_at > as_of:
-            continue
-        day = split_date(item.source_label, item.evidence_id, item.symbol)
-        if day is not None and day <= as_of.astimezone(NY).date():
-            found.setdefault(item.symbol, []).append(day)
-    return {symbol: tuple(sorted(days)) for symbol, days in found.items()}
-
-
 def _unadjusted_split_holdings(
     packet: ResearchPacket,
     events: tuple[AuditEvent, ...],
     kernel: PortfolioAccountingKernel,
     as_of: datetime,
 ) -> set[str]:
-    splits = _split_dates(packet, as_of)
     held = {
         str(item.security_id): symbol_for(packet, item.security_id)
         for item in kernel.state.holdings
     }
-    affected: set[str] = set()
-    for security_id, symbol in held.items():
-        for day in splits.get(symbol, ()):
-            quantity = 0
-            for event in events:
-                if event.timestamp > as_of:
-                    continue
-                if event.event_type not in (DECISION, FILL):
-                    continue
-                payload = thaw(event.payload)
-                fill = payload.get("fill")
-                if not isinstance(fill, dict) or fill.get("security_id") != security_id:
-                    continue
-                evidence_id = fill.get("price_evidence_id")
-                evidence = next(
-                    (row for row in packet.evidence if row.evidence_id == evidence_id),
-                    None,
-                )
-                if evidence is None:
-                    affected.add(symbol)
-                    break
-                from drift.prospective.config import NY
-
-                if evidence.observed_at.astimezone(NY).date() >= day:
-                    continue
-                amount = fill.get("quantity")
-                if not isinstance(amount, int) or isinstance(amount, bool):
-                    raise LedgerIntegrityError("recorded fill quantity is invalid")
-                if fill.get("side") == "buy":
-                    quantity += amount
-                elif fill.get("side") == "sell":
-                    quantity -= amount
-            if quantity > 0 or symbol in affected:
-                affected.add(symbol)
-                break
-    return affected
+    return unadjusted_split_positions(packet, events, held, as_of)
 
 
 def _independent_marked_value(kernel: PortfolioAccountingKernel) -> Json:

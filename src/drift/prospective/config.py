@@ -99,7 +99,7 @@ def observation_dates() -> tuple[date, ...]:
 def calendar_dates() -> tuple[date, ...]:
     active = active_window()
     if active is not None:
-        return active.dates
+        return active.all_dates
     return trading_dates(OBSERVATION_COUNT + FILL_TAIL)
 
 
