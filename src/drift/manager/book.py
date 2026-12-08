@@ -206,14 +206,15 @@ def _evaluation_session(
     return draft.model_copy(update={"session_hash": evaluation_session_hash(draft)})
 
 
-def _clock(packet: ResearchPacket) -> SessionClockV1:
+def simulation_clock(calendar: tuple[SimulationSession, ...]) -> SessionClockV1:
+    """Build an exploratory account clock from explicit session bounds."""
     sessions = tuple(
         _evaluation_session(
             day=item.local_date,
             opened_at=item.opened_at,
             closed_at=item.closed_at,
         )
-        for item in packet.sessions
+        for item in calendar
     )
     draft = SessionClockV1.model_construct(
         schema_version="1",
@@ -295,7 +296,7 @@ def build_kernel(packet: ResearchPacket, packet_hash: str) -> PortfolioAccountin
     )
     return PortfolioAccountingKernel(
         state,
-        session_clock=_clock(packet),
+        session_clock=simulation_clock(packet.sessions),
         cent_basis_allocation=CENT_BASIS_ALLOCATION in packet.limitations,
     )
 
