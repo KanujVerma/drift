@@ -2563,6 +2563,8 @@ def _unadjusted_split_holdings(
     events: tuple[AuditEvent, ...],
     kernel: PortfolioAccountingKernel,
     as_of: datetime,
+    *,
+    effective_through: date | None = None,
 ) -> set[str]:
     splits = _split_dates(packet, as_of)
     held = {
@@ -2572,6 +2574,8 @@ def _unadjusted_split_holdings(
     affected: set[str] = set()
     for security_id, symbol in held.items():
         for day in splits.get(symbol, ()):
+            if effective_through is not None and day > effective_through:
+                break
             quantity = 0
             for event in events:
                 if event.timestamp > as_of:

@@ -118,6 +118,8 @@ settlement, closing valuation and escalation can continue after the cutoff.
 A later collection, settlement or mark records an expired unsealed intent
 before it proceeds, so a partial decision cannot authorize a fill.
 Repeat the close mark when a delayed fill changes that session's valuation.
+An unadjusted split effective by that close can disqualify a held position's
+mark even if the split was reported later.
 
 For each live planning attempt, start an empty dedicated Codex session and
 save the exact prompt ending in the raw `whole context` JSON output. Verify the
