@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,10 @@ VERIFICATION = ROOT / ".verification"
 Slug = Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]*$")]
 Text = Annotated[str, Field(min_length=1)]
 Module = Literal["manager", "prospective", "historical", "research"]
+FIXTURE_ARGUMENT = re.compile(r"[A-Za-z0-9_./-]+")
+FIXTURE_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+)
 
 
 def exact_integer(value: object) -> int:
@@ -144,7 +149,6 @@ def run_flow(flow_id: str, flow: Flow, scratch: Path) -> dict[str, object]:
             "invariant": step.invariant,
             "argv": ["python", *command],
         }
-        results.append(record)
         try:
             for argument in step.args:
                 value = (
@@ -152,7 +156,13 @@ def run_flow(flow_id: str, flow: Flow, scratch: Path) -> dict[str, object]:
                     if argument.startswith("--")
                     else argument
                 )
+                if not (
+                    FIXTURE_ARGUMENT.fullmatch(value)
+                    or FIXTURE_TIMESTAMP.fullmatch(value)
+                ):
+                    raise ValueError(f"unsupported fixture argument {argument!r}")
                 state_path(workspace, value)
+            results.append(record)
             result = subprocess.run(
                 [sys.executable, *command],
                 cwd=workspace,

@@ -6,16 +6,46 @@ import pytest
 
 
 @pytest.mark.parametrize(
-    "args",
+    "module, args, error",
     [
-        ["open", "--ledger", "/outside/book.sqlite"],
-        ["open", "--ledger=/outside/book.sqlite"],
-        ["open", "--ledger", "../book.sqlite"],
-        ["--state", "../history", "report"],
+        (
+            "manager",
+            ["open", "--ledger", "/outside/book.sqlite"],
+            "invalid fixture state path",
+        ),
+        (
+            "manager",
+            ["open", "--ledger=/outside/book.sqlite"],
+            "invalid fixture state path",
+        ),
+        (
+            "manager",
+            ["open", "--ledger", "../book.sqlite"],
+            "invalid fixture state path",
+        ),
+        (
+            "historical",
+            ["--state", "../history", "report"],
+            "invalid fixture state path",
+        ),
+        (
+            "prospective",
+            ["daily", "--proposal", "demo=packet.json"],
+            "unsupported fixture argument",
+        ),
+        (
+            "prospective",
+            ["daily", "--proposal=demo=packet.json"],
+            "unsupported fixture argument",
+        ),
     ],
 )
 def test_fixture_arguments_must_stay_in_workspace(
-    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    module: str,
+    args: list[str],
+    error: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
     verify = import_module("verify_repository")
@@ -24,7 +54,7 @@ def test_fixture_arguments_must_stay_in_workspace(
             "commands": [
                 {
                     "id": "check",
-                    "module": "manager",
+                    "module": module,
                     "args": args,
                     "invariant": "Keep fixture paths inside the workspace.",
                     "exit_code": 0,
@@ -37,5 +67,7 @@ def test_fixture_arguments_must_stay_in_workspace(
     with patch.object(verify.subprocess, "run") as run:
         result = verify.run_flow("path-contract", flow, tmp_path)
     assert result["status"] == "failed"
-    assert "invalid fixture state path" in result["errors"][0]
+    assert len(result["errors"]) == 1
+    assert error in result["errors"][0]
+    assert result["commands"] == []
     run.assert_not_called()

@@ -33,8 +33,9 @@ tests, fixtures and technical documents remain in Git history.
 Install [uv](https://docs.astral.sh/uv/) and run `./scripts/verify` from
 the checkout. It uses the pinned interpreter and lockfile and writes JSON
 proof for offline CLI journeys. The [feature map](.verification/feature-map.json)
-lists the commands and expected outcomes. Fixture arguments that name files
-or directories must stay relative to the fixture workspace. If the checkout
+lists the commands and expected outcomes. Use simple argument values, UTC
+timestamps, and paths relative to the fixture workspace. Compound values
+that encode multiple fields are unsupported. If the checkout
 lacks `origin/main`, pass `--base <trusted-local-commit>`. Install Node.js
 and npm for JavaScript or TypeScript changes and for the full gate,
 `./scripts/verify --full`.
