@@ -5,6 +5,7 @@ authority and they do not use realized-session stamp binding.
 """
 
 import json
+from collections.abc import Mapping
 from datetime import date, datetime
 from typing import Literal, cast
 from uuid import UUID
@@ -40,6 +41,7 @@ from drift.domain.sessions import SessionKeyV1
 from drift.errors import LedgerIntegrityError
 from drift.evaluator.portfolio import PortfolioAccountingKernel, initial_portfolio_state
 from drift.ledger.interface import AuditEventDraft, Ledger
+from drift.manager.corporate_actions import split_date
 from drift.manager.models import (
     CENT_BASIS_ALLOCATION,
     WHOLE_LIVE,
@@ -444,6 +446,96 @@ class WholeWindowExtension(FrozenModel):
     split_invalidated_sessions: tuple[WholeQualifiedSession, ...] = ()
 
 
+def split_dates(packet: ResearchPacket, as_of: datetime) -> dict[str, tuple[date, ...]]:
+    from drift.prospective.config import NY
+
+    found: dict[str, list[date]] = {}
+    for item in packet.evidence:
+        if item.available_at > as_of or item.observed_at > as_of:
+            continue
+        day = split_date(item.source_label, item.evidence_id, item.symbol)
+        if day is not None and day <= as_of.astimezone(NY).date():
+            found.setdefault(item.symbol, []).append(day)
+    return {symbol: tuple(sorted(days)) for symbol, days in found.items()}
+
+
+def unadjusted_split_positions(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    held: Mapping[str, str],
+    as_of: datetime,
+    *,
+    effective_through: date | None = None,
+) -> set[str]:
+    from drift.prospective.config import NY
+
+    splits = split_dates(packet, as_of)
+    prices = {item.evidence_id: item for item in packet.evidence}
+    affected: set[str] = set()
+    for security_id, symbol in held.items():
+        for day in splits.get(symbol, ()):
+            if effective_through is not None and day > effective_through:
+                break
+            quantity = 0
+            for event in events:
+                if event.timestamp > as_of or event.event_type not in (DECISION, FILL):
+                    continue
+                fill = thaw(event.payload).get("fill")
+                if not isinstance(fill, dict) or fill.get("security_id") != security_id:
+                    continue
+                evidence_id = fill.get("price_evidence_id")
+                evidence = (
+                    prices.get(evidence_id) if isinstance(evidence_id, str) else None
+                )
+                if evidence is None:
+                    affected.add(symbol)
+                    break
+                if evidence.observed_at.astimezone(NY).date() >= day:
+                    continue
+                amount = fill.get("quantity")
+                if not isinstance(amount, int) or isinstance(amount, bool):
+                    raise LedgerIntegrityError("recorded fill quantity is invalid")
+                if fill.get("side") == "buy":
+                    quantity += amount
+                elif fill.get("side") == "sell":
+                    quantity -= amount
+            if quantity > 0 or symbol in affected:
+                affected.add(symbol)
+                break
+    return affected
+
+
+def split_affected_at_mark(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    as_of: datetime,
+    session: date,
+    mark: AuditEvent,
+) -> set[str]:
+    snapshot = thaw(mark.payload).get("snapshot")
+    if (
+        mark.event_type != MARK
+        or mark.timestamp > as_of
+        or not isinstance(snapshot, dict)
+        or snapshot.get("session") != session.isoformat()
+        or snapshot.get("marked") is not True
+        or not isinstance(holdings := snapshot.get("holdings"), list)
+    ):
+        raise LedgerIntegrityError("split proof requires a dated close mark")
+    held: dict[str, str] = {}
+    for holding in holdings:
+        if (
+            not isinstance(holding, dict)
+            or not isinstance(security_id := holding.get("security_id"), str)
+            or not isinstance(symbol := holding.get("symbol"), str)
+        ):
+            raise LedgerIntegrityError("the certified close has an invalid holding")
+        held[security_id] = symbol
+    return unadjusted_split_positions(
+        packet, events[: events.index(mark)], held, as_of, effective_through=session
+    )
+
+
 def _extend_whole_calendar(
     packet: ResearchPacket,
     mandate: SimulationMandate,
@@ -455,7 +547,7 @@ def _extend_whole_calendar(
     """Resolve only append-only extensions visible to this ledger replay."""
     previous: str | None = None
     certified: set[WholeQualifiedSession] = set()
-    for event in events:
+    for index, event in enumerate(events):
         if event.event_type != WHOLE_WINDOW_EXTENSION or (
             until is not None
             and (event.timestamp > until if inclusive else event.timestamp >= until)
@@ -489,6 +581,16 @@ def _extend_whole_calendar(
                 or not set(qualified) <= dates.difference(packet.settlement_only_dates)
             ):
                 raise ValueError("extension does not bind to the prior calendar")
+            if invalidated:
+                prefix = events[:index]
+                visible_packet = _apply_recorded_inputs(packet, prefix, event.timestamp)
+                prior_events = {entry.event_hash: entry for entry in prefix}
+                for row in invalidated:
+                    mark = prior_events.get(row.mark_hash)
+                    if mark is None or not split_affected_at_mark(
+                        visible_packet, prefix, event.timestamp, row.session, mark
+                    ):
+                        raise ValueError("split disqualification lacks evidence")
             packet = packet.model_copy(
                 update={
                     "sessions": packet.sessions + extension.sessions,
@@ -546,6 +648,16 @@ def packet_through(
     """
     packet, mandate, *_rest = load_inputs(events)
     packet = _extend_whole_calendar(packet, mandate, events, until, inclusive=inclusive)
+    return _apply_recorded_inputs(packet, events, until, inclusive=inclusive)
+
+
+def _apply_recorded_inputs(
+    packet: ResearchPacket,
+    events: tuple[AuditEvent, ...],
+    until: datetime | None,
+    *,
+    inclusive: bool = True,
+) -> ResearchPacket:
     evidence: list[EvidenceItem] = []
     benchmark: list[BenchmarkPoint] = []
     for event in events[1:]:

@@ -18,8 +18,16 @@ from test_prospective_whole_live import (
 )
 from test_prospective_window import _nyse_html
 
+from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import MARK, load_inputs, packet_through, replay
+from drift.manager.book import (
+    MARK,
+    WHOLE_WINDOW_EXTENSION,
+    load_inputs,
+    model_json,
+    packet_through,
+    replay,
+)
 from drift.manager.service import PortfolioManager, _whole_fill_deadline
 from drift.prospective import __main__, whole, whole_market, window
 from drift.prospective.collect import SplitObservation, Trade
@@ -375,6 +383,40 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
     assert second["qualified_count"] == 1
     assert second["extension_hash"] != activated["extension_hash"]
     assert call(state, capsys, *next_args)["status"] == "already_extended"
+
+    events = ledger.verified_events()
+    tail_session = packet_through(events).sessions[-1]
+    now = tail_session.closed_at + timedelta(minutes=45)
+    prior = whole_market._extension_event(events[-1])
+    unsupported = prior.model_copy(
+        update={
+            "previous_extension_hash": second["extension_hash"],
+            "source_received_at": now,
+            "qualified_sessions": (),
+            "split_invalidated_sessions": prior.qualified_sessions,
+            "sessions": whole_market._future_sessions(
+                window.parse_nyse_calendar(source),
+                after=tail_session.local_date,
+                since=now,
+                count=25,
+            ),
+        }
+    )
+    payload = model_json(unsupported)
+    assert isinstance(payload, dict)
+    with whole_market.live_scope(state):
+        whole._append(
+            SQLiteLedger(state / BOOK, create_schema=False),
+            events,
+            WHOLE_WINDOW_EXTENSION,
+            now,
+            payload,
+        )
+    altered = ledger.verified_events()
+    assert altered[:-1] == events
+    with pytest.raises(LedgerIntegrityError, match="invalid whole-portfolio") as error:
+        replay(altered)
+    assert str(error.value.__cause__) == "split disqualification lacks evidence"
 
 
 def test_live_cash_book_can_retain_canonical_dated_close(
