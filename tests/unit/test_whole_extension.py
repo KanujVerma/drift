@@ -22,12 +22,16 @@ from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import MARK, load_inputs, packet_through, replay
 from drift.manager.service import PortfolioManager, _whole_fill_deadline
 from drift.prospective import __main__, whole, whole_market, window
-from drift.prospective.collect import Trade
+from drift.prospective.collect import SplitObservation, Trade
 from drift.prospective.whole import BOOK
 
 
+@pytest.mark.parametrize("late_split", [False, True])
 def test_live_extension_preserves_original_history_and_retries_without_appending(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    late_split: bool,
 ) -> None:
     now = PRIOR.replace(hour=22)
     current = market(now)
@@ -162,6 +166,69 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
     assert mark.event_type == MARK
     qualified["mark_hash"] = mark.event_hash
     original_report = call(state, capsys, "status")["report"]
+    if late_split:
+        session = original_packet.sessions[1]
+        now = session.opened_at + timedelta(minutes=3)
+        current = market(now)
+        call(state, capsys, "collect-live")
+        later_seal = seal([("AAPL", "hold", 0)])
+        now = session.closed_at + timedelta(minutes=5)
+        base = market(now, closed=True)
+        current = replace(
+            base,
+            bars=tuple(
+                replace(bar, observed_at=session.opened_at) for bar in base.bars
+            ),
+            benchmark_session_date=session.local_date,
+        )
+        call(state, capsys, "collect-live")
+        assert call(state, capsys, "mark")["status"] == "marked"
+        later_mark = ledger.verified_events()[-1]
+        later_receipt = {
+            **receipt,
+            "session": session.local_date.isoformat(),
+            "seal_hash": later_seal["seal_hash"],
+            "native_session_id": call(state, capsys, "inspect-stage")["stage"][
+                "native_runtime"
+            ]["session_id"],
+        }
+        later_body = json.dumps(later_receipt).encode()
+        later_digest = hashlib.sha256(later_body).hexdigest()
+        (tmp_path / f"subscription-{later_digest}.json").write_bytes(later_body)
+        now += timedelta(minutes=1)
+        current = replace(
+            current,
+            collected_at=now,
+            corporate_actions_received_at=now,
+            splits=(
+                SplitObservation(
+                    "AAPL", session.local_date, "fixture-split", "forward_split", now
+                ),
+            ),
+        )
+        call(state, capsys, "collect-live")
+        assert call(state, capsys, "status")["report"]["net_asset_value"] is None
+        prefix = ledger.verified_events()
+        now = tail + timedelta(minutes=45)
+        qualification.write_text(
+            json.dumps(
+                [
+                    {
+                        "session": later_receipt["session"],
+                        "seal_hash": later_seal["seal_hash"],
+                        "mark_hash": later_mark.event_hash,
+                        "subscription_receipt_sha256": later_digest,
+                    }
+                ]
+            )
+        )
+        refuse(state, capsys, "unadjusted split affects", *args)
+        assert ledger.verified_events() == prefix
+        receipt_path.write_bytes(receipt_body)
+        qualification.write_text(json.dumps([qualified]))
+        assert call(state, capsys, *args)["qualified_count"] == 1
+        return
+
     now = tail + timedelta(minutes=45)
 
     qualification.write_text(json.dumps([{**qualified, "mark_hash": "b" * 64}]))

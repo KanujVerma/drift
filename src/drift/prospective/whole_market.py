@@ -36,6 +36,7 @@ from drift.manager.book import (
     identity_hash,
     model_json,
     packet_through,
+    replay,
     session_for,
     thaw,
 )
@@ -54,6 +55,7 @@ from drift.manager.service import (
     _next_trade_observation,
     _pending_executions,
     _settlements,
+    _unadjusted_split_holdings,
     _whole_fill_deadline,
     _whole_trade_watermark,
 )
@@ -573,6 +575,15 @@ def _qualified_sessions(
         ):
             raise ValueError(
                 f"{row.session}: no same-date closing valuation and benchmark"
+            )
+        marked_prefix = events[: events.index(mark) + 1]
+        *_, marked_kernel = replay(marked_prefix)
+        affected = _unadjusted_split_holdings(
+            packet, marked_prefix, marked_kernel, now, effective_through=row.session
+        )
+        if affected:
+            raise ValueError(
+                f"{row.session}: unadjusted split affects {', '.join(sorted(affected))}"
             )
         if any(
             leg.proposal.action != "hold"
