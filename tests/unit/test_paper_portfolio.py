@@ -28,6 +28,7 @@ from drift.prospective import whole
 SECOND_ASSET = "656eada3-ba98-4c04-8dd7-12e27d7af24e"
 SECOND_ORDER = "bdb050f7-0709-4acf-a3a3-f678109ef2d4"
 THIRD_ORDER = "bdb050f7-0709-4acf-a3a3-f678109ef2d5"
+OTHER_ORDER = "bdb050f7-0709-4acf-a3a3-f678109ef2d6"
 
 
 class PortfolioBroker(FakePaper):
@@ -226,6 +227,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         )
         digest = prepared["approval_digest"]
         assert isinstance(digest, str)
+        assert operate("portfolio-status")["prepared_order"] == prepared
         approved = approve_order(digest)
         with pytest.raises(ValueError, match="outcome unconfirmed"):
             operate("portfolio-dispatch", approval=approved)
@@ -327,6 +329,20 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                 approval=sell_approval,
             )
             assert broker.portfolio_order is not None
+            broker.portfolio_order["id"] = OTHER_ORDER
+            with pytest.raises(ValueError, match="broker order identity changed"):
+                paper_portfolio.run(
+                    sell_http, trial, journal, "portfolio-status", lambda: NOW
+                )
+            broker.portfolio_order["id"] = THIRD_ORDER
+            broker.portfolio_order["created_at"] = (
+                NOW - timedelta(seconds=1)
+            ).isoformat()
+            with pytest.raises(ValueError, match="predates the recorded attempt"):
+                paper_portfolio.run(
+                    sell_http, trial, journal, "portfolio-status", lambda: NOW
+                )
+            broker.portfolio_order["created_at"] = NOW.isoformat()
             if sell_fills:
                 broker.portfolio_order.update(
                     status="filled", filled_qty="1", filled_avg_price="151"

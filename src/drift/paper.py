@@ -556,6 +556,8 @@ def _submit(
     cash: str,
     now: datetime,
     clock: Callable[[], datetime],
+    *,
+    status_command: str = "status",
 ) -> dict[str, Json]:
     session = intent.session
     attempt = _record(
@@ -588,7 +590,7 @@ def _submit(
         receipt = _order_readback(intent, data)
     except ValueError as error:
         raise ValueError(
-            f"paper submission outcome unconfirmed; use status: {error}"
+            f"paper submission outcome unconfirmed; use {status_command}: {error}"
         ) from None
     _record(ledger, (*events, attempt), intent, SUBMISSION, clock(), receipt)
     return {"status": "submitted", "broker_order": receipt}

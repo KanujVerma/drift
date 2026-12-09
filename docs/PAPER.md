@@ -114,7 +114,8 @@ uv run --locked python -m drift.paper portfolio-cancel --approval-file "$cancel_
 ```
 
 Both order and cancellation attempts are durable before the broker call.
-After interruption, rerun `portfolio-status`. Resolve by the stable client
+After interruption, rerun `portfolio-status`. It also returns any latest
+unattempted preparation and its approval digest. Resolve by the stable client
 order ID and wait for account activity to agree. A lost response can conceal
 an order or a cancellation. The same attempt cannot be sent again. A partial
 fill remains in the account even if the remainder is canceled. A broker order

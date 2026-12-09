@@ -57,9 +57,10 @@ class Order:
     intent: paper.PaperIntent
     prepared: AuditEvent
     attempt: AuditEvent | None = None
+    submitted_id: str | None = None
     terminal: AuditEvent | None = None
     expired_before_post: bool = False
-    cancel_attempt: AuditEvent | None = None
+    cancel_approval: CancelApproval | None = None
 
     @property
     def unresolved(self) -> bool:
@@ -112,12 +113,17 @@ def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
                 if approval.intent_sha256 != identity_hash(order.intent):
                     raise ValueError("paper attempt does not have its exact approval")
                 order.attempt = event
-            elif event.event_type == paper.EXPIRED_BEFORE_POST and order.unresolved:
+            elif (
+                event.event_type == paper.EXPIRED_BEFORE_POST
+                and order.unresolved
+                and order.submitted_id is None
+                and order.cancel_approval is None
+            ):
                 order.expired_before_post = True
             elif (
                 event.event_type == CANCEL_ATTEMPT
                 and order.unresolved
-                and order.cancel_attempt is None
+                and order.cancel_approval is None
             ):
                 cancel = CancelApproval.model_validate_json(
                     json.dumps(thaw(event.payload))
@@ -126,10 +132,22 @@ def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
                     raise ValueError(
                         "paper cancellation has no matching order approval"
                     )
-                order.cancel_attempt = event
+                order.cancel_approval = cancel
+            elif (
+                event.event_type == paper.SUBMISSION
+                and order.unresolved
+                and order.submitted_id is None
+                and order.cancel_approval is None
+            ):
+                observed = thaw(event.payload)
+                if observed.get("client_order_id") != order.intent.client_order_id:
+                    raise ValueError(
+                        "paper submission receipt has a different client order ID"
+                    )
+                order.submitted_id = str(UUID(paper._text(observed, "id")))
             elif event.event_type == SETTLED and order.unresolved:
                 order.terminal = event
-            elif event.event_type != paper.SUBMISSION or not order.unresolved:
+            else:
                 raise ValueError("paper journal has an invalid order transition")
     return orders
 
@@ -138,8 +156,12 @@ def _anchor(
     trial: tuple[AuditEvent, ...],
 ) -> tuple[paper.PaperIntent, dict[str, Json], Decimal]:
     intent = paper._intent(trial)
-    if len(trial) < 3 or trial[1].event_type != paper.ATTEMPTED:
-        raise ValueError("paper portfolio needs a completed supervised trial")
+    if (
+        intent.instrument.symbol != "XOM"
+        or len(trial) < 3
+        or trial[1].event_type != paper.ATTEMPTED
+    ):
+        raise ValueError("paper portfolio needs the completed supervised XOM trial")
     attempt = thaw(trial[1].payload)
     approval = paper.PaperApproval.model_validate_json(json.dumps(attempt["approval"]))
     if approval.intent_sha256 != identity_hash(intent):
@@ -263,6 +285,7 @@ def _snapshot(
         raise ValueError("paper trial fill identity changed")
     _replay_fills(kernel, anchor, anchor_readback, anchor_fills)
     instruments = {anchor.instrument.security_id: anchor}
+    seen_broker_ids = {anchor_id}
     unresolved: list[str] = []
     active: list[str] = []
     pending_buys: dict[str, Decimal] = {}
@@ -295,6 +318,18 @@ def _snapshot(
             continue
         readback = paper._order_readback(intent, data)
         broker_id = paper._text(readback, "id")
+        if (
+            broker_id in seen_broker_ids
+            or (order.submitted_id is not None and broker_id != order.submitted_id)
+            or (
+                order.cancel_approval is not None
+                and broker_id != str(order.cancel_approval.broker_order_id)
+            )
+        ):
+            raise ValueError("paper broker order identity changed")
+        seen_broker_ids.add(broker_id)
+        if paper._timestamp(readback, "created_at") < order.attempt.timestamp:
+            raise ValueError("paper broker order predates the recorded attempt")
         last_status = readback["status"]
         fills = activities.pop(broker_id, [])
         _replay_fills(kernel, intent, readback, fills)
@@ -306,22 +341,23 @@ def _snapshot(
                 pending_buys[intent.instrument.symbol] = remaining * parse_money(
                     intent.limit_price
                 )
-        if readback["status"] in paper.OPEN:
-            if order.terminal is not None:
-                raise ValueError("a reconciled terminal paper order became open")
+        if order.terminal is not None:
+            if thaw(order.terminal.payload) != {
+                "order": readback,
+                "fills": list(fills),
+            }:
+                raise ValueError("reconciled terminal paper evidence changed")
+        elif readback["status"] in paper.OPEN:
             active.append(broker_id)
             open_order = {
                 **readback,
                 **intent.order(),
                 "intent_sha256": identity_hash(intent),
-                "cancel_attempt_recorded": order.cancel_attempt is not None,
+                "cancel_attempt_recorded": order.cancel_approval is not None,
             }
         elif readback["status"] in paper.TERMINAL:
             evidence: dict[str, Json] = {"order": readback, "fills": list(fills)}
-            if order.terminal is None:
-                terminal_pending = intent, evidence
-            elif thaw(order.terminal.payload) != evidence:
-                raise ValueError("reconciled terminal paper evidence changed")
+            terminal_pending = intent, evidence
         else:
             unresolved.append(intent.client_order_id)
     if activities:
@@ -380,6 +416,7 @@ def _snapshot(
         alerts.append("paper sleeve drawdown limit reached")
     if gross > MAX_GROSS or any(value > MAX_POSITION for value in exposures.values()):
         alerts.append("marked exposure exceeds the paper sleeve limit")
+    pending = orders[-1] if orders and orders[-1].attempt is None else None
     return Account(
         {
             "status": "submission_unknown"
@@ -396,6 +433,7 @@ def _snapshot(
             "broker_basis": broker_bases,
             "open_order_count": len(active),
             "open_order": open_order,
+            "prepared_order": thaw(pending.prepared.payload) if pending else None,
             "risk_alerts": alerts,
             "unknown_client_order_ids": list(unresolved),
             "sleeve_equity": money_text(equity),
@@ -496,7 +534,7 @@ def run(
         if (
             account.active != [broker_id]
             or order.attempt is None
-            or order.cancel_attempt is not None
+            or order.cancel_approval is not None
             or cancellation.intent_sha256 != identity_hash(order.intent)
             or not order.attempt.timestamp <= cancellation.approved_at <= now
         ):
@@ -561,4 +599,5 @@ def run(
         money_text(account.cash),
         now,
         clock,
+        status_command="portfolio-status",
     )
