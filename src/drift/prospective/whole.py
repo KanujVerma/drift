@@ -591,6 +591,20 @@ def _review_output(
             "items from this review for that symbol. Use the receipt's proposal IDs, "
             "cutoff and model identity with simulation execution and native_supervised "
             "inference. Return one PortfolioPlan."
+            + (
+                ""
+                if live
+                else (
+                    " For a numeric price exit, supply kind and a positive threshold "
+                    'as canonical decimal text. Write "424" for a whole-dollar value '
+                    'and "424.05" for a fractional value. Omit trailing fractional '
+                    "zeros, dollar signs, commas, and exponents. A valid object is "
+                    '{"kind":"price_below","threshold":"424"} with no text field. '
+                    "Put the rationale in allocation_reasoning or a separate "
+                    '{"kind":"narrative","text":"..."} condition with no threshold. '
+                    "Exit conditions call for reassessment."
+                )
+            )
         ),
         "plan_schema": PortfolioPlan.model_json_schema(),
         **(

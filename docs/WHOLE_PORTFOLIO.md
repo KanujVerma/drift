@@ -193,6 +193,13 @@ The current bound scheduler dispatch follows the thread's active provider
 and reports prompt delivery. Verify the exact source revision and the
 resulting decision and valuation separately.
 
+While recurrence is paused, resume the original book from an active T3
+conversation. At the next authorized start, verify the interactive Codex
+subscription and quota before claiming or sending a turn. After the decision
+cutoff, read back the ledger first. Record a missed decision only for an
+eligible date without a sealed plan. Run collection and settlement, then
+mark once the completed close and its source receipts are available.
+
 After the current segment's settlement tail closes, verify outstanding legs
 and assemble the complete supervisor qualification list. Each qualifying
 row supplies `session`, `seal_hash`, `mark_hash` and

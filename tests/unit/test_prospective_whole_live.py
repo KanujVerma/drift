@@ -157,6 +157,7 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
 
     now += timedelta(seconds=1)
     review = call(state, capsys, "context")
+    assert "Omit trailing fractional zeros" not in review["instruction"]
     assert (
         review["context"]["research_receipts"][0]["event_hash"]
         == evidence_receipt["event_hash"]

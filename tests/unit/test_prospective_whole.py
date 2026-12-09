@@ -110,6 +110,8 @@ def test_whole_book_opens_separately_and_seals_a_cash_hold(
     review = call(state, capsys, "context", *clock)
     assert review["context"]["book"]["cash"] == "10000"
     assert review["receipt"]["model_identity"] == MODELS["sol"]
+    assert '{"kind":"price_below","threshold":"424"}' in review["instruction"]
+    assert "Omit trailing fractional zeros" in review["instruction"]
     proposal = tmp_path / "plan.json"
     proposal.write_text(
         json.dumps(

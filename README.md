@@ -14,7 +14,7 @@ in [docs/V02.md](docs/V02.md). `python -m drift.historical` replays the same
 cycle on past prices without writing those books; see
 [docs/HISTORICAL.md](docs/HISTORICAL.md). The separate
 [supervised paper trial](docs/PAPER.md) prepares and reconciles one explicitly
-approved Alpaca paper order. Broker validation requires a completed trial.
+approved Alpaca paper order. The December 9 trial filled and reconciled.
 Real-money operation requires separate authorization and controls.
 
 ## Find the right context
