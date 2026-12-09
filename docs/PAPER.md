@@ -94,7 +94,10 @@ cash difference or extra activity blocks further orders.
 
 Prepare one accepted native simulated buy or sell at a time. Use no more than
 its sealed quantity, with a fresh owner approval for the exact prepared order
-and regular-session DAY limit.
+and regular-session DAY limit. Before dispatch, compare the latest evidence
+with the sealed thesis and its reassessment conditions. Preserve the
+preparation and approval if a thesis requires review and leave the order
+unsubmitted. A changed thesis requires a new sealed decision and exact approval.
 
 ```sh
 uv run --locked python -m drift.paper portfolio-prepare \

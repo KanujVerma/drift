@@ -73,8 +73,22 @@ def market(now: datetime, *, closed: bool = False) -> Collection:
     )
 
 
+def test_identical_claim_race_does_not_grant_a_second_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = uuid7()
+    args = (tmp_path, START.date(), "a" * 64, session_id, b"prompt", START)
+    assert native_plan.claim_turn(*args)["status"] == "claimed"
+    monkeypatch.setattr(native_plan, "load_claim", lambda *_: None)
+    assert native_plan.claim_turn(*args)["status"] == "already_claimed"
+
+
+@pytest.mark.parametrize("model_provider", ["openai", "openai_token_sharing"])
 def test_source_verified_live_cli_with_native_evidence_and_restart(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    model_provider: str,
 ) -> None:
     now = PRIOR.replace(hour=22)
     current = market(now)
@@ -212,15 +226,33 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
     prompt.write_text(
         "Use this review.\n" + json.dumps(review, indent=2, sort_keys=True) + "\n"
     )
-    claim_args = ("claim-turn", str(session_id), str(prompt))
-    assert call(state, capsys, *claim_args)["status"] == "claimed"
+    claim_args: tuple[str, ...] = ("claim-turn", str(session_id), str(prompt))
+    other_provider = "openai_token_sharing" if model_provider == "openai" else "openai"
+    if model_provider == "openai_token_sharing":
+        claim_args += ("--model-provider", model_provider)
+    claimed = call(state, capsys, *claim_args)
+    assert claimed["status"] == "claimed"
+    if model_provider == "openai":
+        assert "model_provider" not in claimed["claim"]
+    else:
+        assert claimed["claim"]["model_provider"] == model_provider
     assert call(state, capsys, *claim_args)["status"] == "already_claimed"
     refuse(state, capsys, "already claimed", "claim-turn", str(uuid7()), str(prompt))
+    refuse(
+        state,
+        capsys,
+        "already claimed",
+        "claim-turn",
+        str(session_id),
+        str(prompt),
+        "--model-provider",
+        other_provider,
+    )
 
     thread: dict[str, Any] = {
         "id": str(session_id),
         "model": "gpt-6.2-sol",
-        "modelProvider": "openai",
+        "modelProvider": model_provider,
         "reasoningEffort": "xhigh",
         "turns": [],
     }
@@ -264,10 +296,35 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
             ],
         }
     ]
+    thread["modelProvider"] = other_provider
+    refuse(state, capsys, "sole turn", "recover-turn", day)
+    assert not retained_reply.exists()
+    thread["modelProvider"] = model_provider
+    with monkeypatch.context() as failed:
+        failed_turn = {
+            **thread["turns"][0],
+            "status": "failed",
+            "error": {"message": "You have reached the plan usage limit"},
+            "items": thread["turns"][0]["items"][:1],
+        }
+        failed.setitem(thread, "turns", [failed_turn])
+        refuse(state, capsys, "original native turn is unresolved", "recover-turn", day)
+        refuse(
+            state,
+            capsys,
+            "original native turn is unresolved",
+            "stage",
+            str(plan_file),
+            "--runtime",
+            str(runtime_file),
+        )
+        assert not retained_reply.exists()
+        assert call(state, capsys, "inspect-stage")["stage_hash"] is None
+        assert call(state, capsys, *claim_args)["status"] == "already_claimed"
     recovered = call(state, capsys, "recover-turn", day)
     assert (recovered["turn_id"], recovered["answer"]) == (turn_id, answer)
     assert call(state, capsys, "recover-turn", day) == recovered
-    assert reads == [session_id, session_id, session_id]
+    assert reads == [session_id] * 6
     recovery = native_plan.recover_reply
     with monkeypatch.context() as late:
         late.setattr(
