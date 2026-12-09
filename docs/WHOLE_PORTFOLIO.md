@@ -225,9 +225,20 @@ the separate managed planning session's native ID, then record the exact
 prompt and provider with `claim-turn` before sending any investment input to
 that session. The scheduling turn must do no investment inference. Recover
 the original plan and verify the exact staged result in the owner conversation.
-The December 9 timer probe verified delivery. The supported handoff that
-allocates a managed planning session before sending its first turn still
-needs runtime proof. Verify the source revision and resulting ledger records
+The December 9 timer probe verified delivery. A managed idle T3 thread had
+no native session until its first turn. Codex App Server separates
+`thread/start` and `turn/start`, but the T3-managed connection does not
+expose those operations independently. A separate neutral probe recorded
+a unique request key before sending. Replaying the key in the same T3
+session located the original run, and Codex history returned its exact
+reply. The probe did not qualify a live planning turn.
+
+T3 thread messages are limited to 120,000 characters. The last sealed live
+review exceeded 341,000 characters even as compact JSON. T3 file attachments
+pass a path to Codex, so they do not carry the exact frozen review into native
+input. Leave recurrence paused until a supported managed handoff carries the
+full frozen review, preserves the pre-inference claim and returns the exact
+response for supervision. Verify the source revision and ledger records
 independently of task status.
 
 While recurrence is paused, resume the original book from an active T3
