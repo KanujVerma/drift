@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -60,7 +60,6 @@ class Order:
     prepared: AuditEvent
     attempt: AuditEvent | None = None
     observed: dict[str, Json] | None = None
-    observed_fills: dict[str, dict[str, Json]] = field(default_factory=dict)
     terminal: AuditEvent | None = None
     expired_before_post: bool = False
     cancel_approval: CancelApproval | None = None
@@ -114,22 +113,24 @@ def _require_order_progress(
         raise ValueError("paper broker order evidence regressed")
 
 
-def _require_fill_history(
-    previous: dict[str, dict[str, Json]], fills: list[dict[str, Json]]
-) -> dict[str, dict[str, Json]]:
-    observed = {paper._text(fill, "id"): fill for fill in fills}
-    if len(observed) != len(fills) or any(
-        observed.get(key) != fill for key, fill in previous.items()
-    ):
-        raise ValueError("paper account fill activity regressed")
-    return observed
-
-
-def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
+def _journal(
+    events: tuple[AuditEvent, ...], anchor_id: UUID
+) -> tuple[list[Order], dict[str, dict[str, Json]]]:
     orders: list[Order] = []
     prior_ids: set[str] = set()
+    observed_fills: dict[str, dict[str, Json]] = {}
     for event in events:
-        if event.event_type == paper.PREPARED:
+        if event.event_type == FILLS_OBSERVED:
+            if event.entity_id != anchor_id:
+                raise ValueError("paper fill observation is bound to another account")
+            for fill in paper._rows(thaw(event.payload)["fills"]):
+                key = paper._text(fill, "id")
+                if key in observed_fills or fill.get("activity_type") != "FILL":
+                    raise ValueError(
+                        "paper journal contains an invalid fill observation"
+                    )
+                observed_fills[key] = fill
+        elif event.event_type == paper.PREPARED:
             intent = paper._prepared_intent(event)
             if (
                 intent.client_order_id in prior_ids
@@ -185,16 +186,11 @@ def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
                     )
                 _require_order_progress(order.observed, observed)
                 order.observed = observed
-            elif event.event_type == FILLS_OBSERVED and order.unresolved:
-                fills = paper._rows(thaw(event.payload)["fills"])
-                order.observed_fills = _require_fill_history(
-                    order.observed_fills, fills
-                )
             elif event.event_type == SETTLED and order.unresolved:
                 order.terminal = event
             else:
                 raise ValueError("paper journal has an invalid order transition")
-    return orders
+    return orders, observed_fills
 
 
 def _anchor(
@@ -339,7 +335,7 @@ def _snapshot(
     anchor, receipt, initial_cash = _anchor(trial)
     anchor_readback = paper._object(receipt["broker_order"])
     account = paper._active_account(http)
-    orders = _journal(events)
+    orders, observed_fills = _journal(events, trial[0].entity_id)
     for intent in (anchor, *(row.intent for row in orders)):
         if (
             paper._fingerprint(account) != intent.account_fingerprint
@@ -365,6 +361,20 @@ def _snapshot(
     activities = _activities(http, anchor.session.opened_at)
     anchor_id = paper._text(anchor_readback, "id")
     anchor_fills = activities.pop(anchor_id, [])
+    current_fills = {
+        paper._text(fill, "id"): fill for group in activities.values() for fill in group
+    }
+    new_fills: list[Json] = [
+        fill for key, fill in current_fills.items() if key not in observed_fills
+    ]
+    if new_fills and ledger is not None:
+        # Keep positive fill evidence even if subsequent order lookup fails.
+        observation = paper._record(
+            ledger, events, anchor, FILLS_OBSERVED, now, {"fills": new_fills}
+        )
+        events = (*events, observation)
+    if any(current_fills.get(key) != fill for key, fill in observed_fills.items()):
+        raise ValueError("paper account fill activity regressed")
     if [row.get("id") for row in anchor_fills] != [receipt["activity_id"]]:
         raise ValueError("paper trial fill identity changed")
     _require_fill_totals(
@@ -385,17 +395,11 @@ def _snapshot(
         if order.attempt is None or order.expired_before_post:
             continue
         earliest = paper._timestamp(thaw(order.attempt.payload), "broker_clock_at")
-        readback = None
-        lookup_error = None
-        try:
-            data = paper._lookup(http, intent)
-            if data is not None:
-                candidate = paper._order_readback(intent, data)
-                _require_broker_identity(order, candidate, earliest, seen_broker_ids)
-                _require_order_progress(order.observed, candidate)
-                readback = candidate
-        except ValueError as error:
-            lookup_error = error
+        data = paper._lookup(http, intent)
+        readback = paper._order_readback(intent, data) if data is not None else None
+        if readback is not None:
+            _require_broker_identity(order, readback, earliest, seen_broker_ids)
+            _require_order_progress(order.observed, readback)
         if (
             readback is not None
             and order.terminal is None
@@ -415,20 +419,7 @@ def _snapshot(
             )
             seen_broker_ids.add(broker_id)
             fills = activities.pop(broker_id, [])
-            observed_fills = _require_fill_history(order.observed_fills, fills)
             totals = _replay_fills(kernel, intent, reference, fills)
-            if (
-                order.terminal is None
-                and observed_fills != order.observed_fills
-                and ledger is not None
-            ):
-                observation = paper._record(
-                    ledger, events, intent, FILLS_OBSERVED, now, {"fills": list(fills)}
-                )
-                events = (*events, observation)
-
-        if lookup_error is not None:
-            raise lookup_error
         if readback is None:
             last_status = "submission_unknown"
             if order.terminal is not None:
@@ -637,7 +628,7 @@ def run(
     if ledger is None:
         raise ValueError("paper portfolio journal is missing")
     events = ledger.verified_events()
-    orders = _journal(events)
+    orders, _ = _journal(events, trial[0].entity_id)
     pending = orders[-1] if orders and orders[-1].attempt is None else None
     if operation == "portfolio-cancel":
         if not orders or cancellation is None or account.unresolved:

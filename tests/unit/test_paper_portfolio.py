@@ -23,7 +23,7 @@ from test_prospective_whole import (
 
 from drift import paper, paper_portfolio
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import Json
+from drift.manager.book import Json, thaw
 from drift.memory.recorder import deterministic_memory_uuid7
 from drift.prospective import whole
 
@@ -346,12 +346,16 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         with pytest.raises(ValueError, match="cancellation unconfirmed"):
             operate("portfolio-cancel", cancellation=cancel)
         if sell_fills:
-            late_fill = broker.fills[0] | {"id": "late-partial"}
-            broker.fills.append(late_fill)
+            first_fill = broker.fills[0]
+            late_fill = first_fill | {"id": "late-partial"}
             broker.cash = "99611.70"
             broker.portfolio_positions[0].update(
                 qty="2", market_value="240", cost_basis="238"
             )
+            broker.fills[:] = [late_fill]
+            with pytest.raises(ValueError, match="fill activity regressed"):
+                operate("portfolio-status")
+            broker.fills[:] = [first_fill, late_fill]
             with pytest.raises(
                 ValueError, match="fill activity and order quantity disagree"
             ):
@@ -378,27 +382,29 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         assert [e.event_type for e in journal.verified_events()] == [
             paper.PREPARED,
             paper.ATTEMPTED,
-            paper_portfolio.OBSERVED,
-            paper_portfolio.FILLS_OBSERVED,
             *([paper_portfolio.OBSERVED] if sell_fills else []),
-            paper_portfolio.CANCEL_ATTEMPT,
+            paper_portfolio.FILLS_OBSERVED,
             paper_portfolio.OBSERVED,
-            *(
-                [paper_portfolio.FILLS_OBSERVED, paper_portfolio.OBSERVED]
-                if sell_fills
-                else []
-            ),
+            paper_portfolio.CANCEL_ATTEMPT,
+            *([paper_portfolio.FILLS_OBSERVED] if sell_fills else []),
+            paper_portfolio.OBSERVED,
+            *([paper_portfolio.OBSERVED] if sell_fills else []),
             paper_portfolio.SETTLED,
         ]
         assert operate("portfolio-status")["holdings"] == terminal["holdings"]
 
         canceled = dict(broker.portfolio_order)
+        prior_lookup_available = True
 
         def with_history(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/v2/orders:by_client_order_id" and (
                 request.url.params["client_order_id"] == canceled["client_order_id"]
             ):
-                return httpx.Response(200, json=canceled)
+                return (
+                    httpx.Response(200, json=canceled)
+                    if prior_lookup_available
+                    else httpx.Response(404)
+                )
             return broker.request(request)
 
         broker.lose_response = False
@@ -467,6 +473,23 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                 )
                 broker.cash = "99762.70"
                 broker.anchor_position = False
+                prior_lookup_available = False
+                with pytest.raises(
+                    ValueError, match="previously reconciled paper order"
+                ):
+                    paper_portfolio.run(
+                        sell_http, trial, journal, "portfolio-status", lambda: NOW
+                    )
+                observations = [
+                    event
+                    for event in journal.verified_events()
+                    if event.event_type == paper_portfolio.FILLS_OBSERVED
+                ]
+                assert (
+                    paper._rows(thaw(observations[-1].payload)["fills"])[0]["id"]
+                    == "sale"
+                )
+                prior_lookup_available = True
             else:
                 broker.portfolio_order.update(
                     status="rejected", filled_qty="0", filled_avg_price=None
