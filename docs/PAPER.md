@@ -117,11 +117,11 @@ Both order and cancellation attempts are durable before the broker call.
 After interruption, rerun `portfolio-status`. It also returns any latest
 unattempted preparation and its approval digest. Resolve by the stable client
 order ID and wait for account activity to agree. A lost response can conceal
-an order or a cancellation. The journal retains broker order observations and
-refuses a later readback that reverses a known fill or terminal status. The
-same attempt cannot be sent again. A partial
-fill remains in the account even if the remainder is canceled. A broker order
-may fill while a cancellation is pending.
+an order or a cancellation. The journal retains both order observations and
+fill activity while the broker's views catch up. It refuses a later readback
+that drops known fills or reverses terminal status. The same attempt cannot
+be sent again. A broker order can fill while cancellation is pending, and any
+partial fill remains in the account after the remainder is canceled.
 
 Reconciliation replays the original fill and all later matched fill activity
 into Drift's accounting kernel, then compares cash, every position's asset and

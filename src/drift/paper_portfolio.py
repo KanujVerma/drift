@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -35,6 +35,7 @@ from drift.manager.models import SimulationMandate, money_text, parse_money
 BOOK = "paper-portfolio.sqlite"
 SETTLED = "paper.portfolio_settled"
 OBSERVED = "paper.portfolio_order_observed"
+FILLS_OBSERVED = "paper.portfolio_fills_observed"
 CANCEL_ATTEMPT = "paper.portfolio_cancel_attempt"
 SYMBOLS = ("AAPL", "MSFT", "SPY", "XOM")
 CAPITAL = Decimal("3000")
@@ -59,6 +60,7 @@ class Order:
     prepared: AuditEvent
     attempt: AuditEvent | None = None
     observed: dict[str, Json] | None = None
+    observed_fills: dict[str, dict[str, Json]] = field(default_factory=dict)
     terminal: AuditEvent | None = None
     expired_before_post: bool = False
     cancel_approval: CancelApproval | None = None
@@ -106,10 +108,21 @@ def _require_order_progress(
         )
         or (
             previous["status"] in paper.TERMINAL
-            and (observed["status"] != previous["status"] or filled != prior_filled)
+            and observed["status"] != previous["status"]
         )
     ):
         raise ValueError("paper broker order evidence regressed")
+
+
+def _require_fill_history(
+    previous: dict[str, dict[str, Json]], fills: list[dict[str, Json]]
+) -> dict[str, dict[str, Json]]:
+    observed = {paper._text(fill, "id"): fill for fill in fills}
+    if len(observed) != len(fills) or any(
+        observed.get(key) != fill for key, fill in previous.items()
+    ):
+        raise ValueError("paper account fill activity regressed")
+    return observed
 
 
 def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
@@ -172,6 +185,11 @@ def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
                     )
                 _require_order_progress(order.observed, observed)
                 order.observed = observed
+            elif event.event_type == FILLS_OBSERVED and order.unresolved:
+                fills = paper._rows(thaw(event.payload)["fills"])
+                order.observed_fills = _require_fill_history(
+                    order.observed_fills, fills
+                )
             elif event.event_type == SETTLED and order.unresolved:
                 order.terminal = event
             else:
@@ -233,7 +251,7 @@ def _replay_fills(
     intent: paper.PaperIntent,
     readback: dict[str, Json],
     fills: list[dict[str, Json]],
-) -> None:
+) -> tuple[int, Decimal]:
     total = 0
     notional = Decimal(0)
     with decimal_context():
@@ -262,6 +280,13 @@ def _replay_fills(
                     fill_price=parse_money(price),
                 )
             )
+    return total, notional
+
+
+def _require_fill_totals(
+    readback: dict[str, Json], total: int, notional: Decimal
+) -> None:
+    with decimal_context():
         if total != int(paper._text(readback, "filled_qty")):
             raise ValueError("paper account fill activity and order quantity disagree")
         if total:
@@ -323,7 +348,9 @@ def _snapshot(
     anchor_fills = activities.pop(anchor_id, [])
     if [row.get("id") for row in anchor_fills] != [receipt["activity_id"]]:
         raise ValueError("paper trial fill identity changed")
-    _replay_fills(kernel, anchor, anchor_readback, anchor_fills)
+    _require_fill_totals(
+        anchor_readback, *_replay_fills(kernel, anchor, anchor_readback, anchor_fills)
+    )
     instruments = {anchor.instrument.security_id: anchor}
     seen_broker_ids = {anchor_id}
     unresolved: list[str] = []
@@ -368,7 +395,18 @@ def _snapshot(
             events = (*events, observation)
         last_status = readback["status"]
         fills = activities.pop(broker_id, [])
-        _replay_fills(kernel, intent, readback, fills)
+        observed_fills = _require_fill_history(order.observed_fills, fills)
+        totals = _replay_fills(kernel, intent, readback, fills)
+        if (
+            order.terminal is None
+            and observed_fills != order.observed_fills
+            and ledger is not None
+        ):
+            observation = paper._record(
+                ledger, events, intent, FILLS_OBSERVED, now, {"fills": list(fills)}
+            )
+            events = (*events, observation)
+        _require_fill_totals(readback, *totals)
         if intent.side == "buy" and last_status not in paper.TERMINAL:
             with decimal_context():
                 remaining = intent.quantity - parse_money(

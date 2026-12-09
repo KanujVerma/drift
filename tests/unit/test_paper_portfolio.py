@@ -155,7 +155,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
     source_state = open_book(tmp_path, capsys)
     decision_time = START + timedelta(minutes=1)
     stage = approve(
-        source_state, capsys, decision_time, [("XOM", "buy", 1), ("MSFT", "buy", 2)]
+        source_state, capsys, decision_time, [("XOM", "buy", 1), ("MSFT", "buy", 3)]
     )
     call(source_state, capsys, "resume-stage", stage, *clock(decision_time))
     traded_at = START + timedelta(minutes=2)
@@ -262,7 +262,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
             proposal_id=proposals["MSFT", "buy"],
             day=SESSION.date(),
             limit="120",
-            quantity=2,
+            quantity=3,
         )
         digest = prepared["approval_digest"]
         assert isinstance(digest, str)
@@ -309,8 +309,8 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         assert partial["status"] == "reconciled_open_order"
         assert partial["holdings"] == {"XOM": 1, "MSFT": 1}
         assert partial["sleeve_cash"] == "2730.7"
-        assert partial["pending_buy_notional"] == "120"
-        assert partial["gross_exposure_with_pending_buys"] == "391"
+        assert partial["pending_buy_notional"] == "240"
+        assert partial["gross_exposure_with_pending_buys"] == "511"
         broker.portfolio_order.update(
             status="new", filled_qty="0", filled_avg_price=None
         )
@@ -329,6 +329,32 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         )
         with pytest.raises(ValueError, match="cancellation unconfirmed"):
             operate("portfolio-cancel", cancellation=cancel)
+        if sell_fills:
+            late_fill = broker.fills[0] | {"id": "late-partial"}
+            broker.fills.append(late_fill)
+            broker.cash = "99611.70"
+            broker.portfolio_positions[0].update(
+                qty="2", market_value="240", cost_basis="238"
+            )
+            with pytest.raises(
+                ValueError, match="fill activity and order quantity disagree"
+            ):
+                operate("portfolio-status")
+            broker.fills.pop()
+            broker.cash = "99730.70"
+            broker.portfolio_positions[0].update(
+                qty="1", market_value="120", cost_basis="119"
+            )
+            with pytest.raises(ValueError, match="fill activity regressed"):
+                operate("portfolio-status")
+            broker.fills.append(late_fill)
+            broker.cash = "99611.70"
+            broker.portfolio_positions[0].update(
+                qty="2", market_value="240", cost_basis="238"
+            )
+            broker.portfolio_order.update(
+                filled_qty="2", updated_at=(NOW + timedelta(microseconds=1)).isoformat()
+            )
         terminal = operate("portfolio-status")
         assert terminal["status"] == "reconciled_idle"
         assert terminal["last_broker_status"] == "canceled"
@@ -337,8 +363,14 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
             paper.PREPARED,
             paper.ATTEMPTED,
             paper_portfolio.OBSERVED,
+            paper_portfolio.FILLS_OBSERVED,
             paper_portfolio.CANCEL_ATTEMPT,
             paper_portfolio.OBSERVED,
+            *(
+                [paper_portfolio.FILLS_OBSERVED, paper_portfolio.OBSERVED]
+                if sell_fills
+                else []
+            ),
             paper_portfolio.SETTLED,
         ]
         assert operate("portfolio-status")["holdings"] == terminal["holdings"]
@@ -416,7 +448,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                         "transaction_time": NOW.isoformat(),
                     }
                 )
-                broker.cash = "99881.70"
+                broker.cash = "99762.70"
                 broker.anchor_position = False
             else:
                 broker.portfolio_order.update(
@@ -429,7 +461,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                 "filled" if sell_fills else "rejected"
             )
             assert observed["holdings"] == (
-                {"MSFT": 1} if sell_fills else terminal["holdings"]
+                {"MSFT": 2} if sell_fills else terminal["holdings"]
             )
             broker.extra_activity = True
             with pytest.raises(ValueError, match="non-fill activity"):
