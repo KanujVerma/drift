@@ -875,11 +875,11 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(
                         "paper portfolio journal must be local to its state"
                     )
-                portfolio = None
-                if args.operation == "portfolio-prepare":
-                    portfolio = SQLiteLedger(portfolio_path)
-                elif portfolio_path.exists():
-                    portfolio = SQLiteLedger(portfolio_path, create_schema=False)
+                portfolio = SQLiteLedger(
+                    portfolio_path,
+                    create_schema=args.operation
+                    in {"portfolio-prepare", "portfolio-status"},
+                )
                 approval = None
                 if args.operation == "portfolio-dispatch":
                     approval = PaperApproval.model_validate_json(

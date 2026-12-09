@@ -35,7 +35,7 @@ from drift.manager.models import SimulationMandate, money_text, parse_money
 BOOK = "paper-portfolio.sqlite"
 SETTLED = "paper.portfolio_settled"
 OBSERVED = "paper.portfolio_order_observed"
-FILLS_OBSERVED = "paper.portfolio_fills_observed"
+ACTIVITIES_OBSERVED = "paper.portfolio_activities_observed"
 CANCEL_ATTEMPT = "paper.portfolio_cancel_attempt"
 SYMBOLS = ("AAPL", "MSFT", "SPY", "XOM")
 CAPITAL = Decimal("3000")
@@ -118,18 +118,20 @@ def _journal(
 ) -> tuple[list[Order], dict[str, dict[str, Json]]]:
     orders: list[Order] = []
     prior_ids: set[str] = set()
-    observed_fills: dict[str, dict[str, Json]] = {}
+    observed_activities: dict[str, dict[str, Json]] = {}
     for event in events:
-        if event.event_type == FILLS_OBSERVED:
+        if event.event_type == ACTIVITIES_OBSERVED:
             if event.entity_id != anchor_id:
-                raise ValueError("paper fill observation is bound to another account")
-            for fill in paper._rows(thaw(event.payload)["fills"]):
-                key = paper._text(fill, "id")
-                if key in observed_fills or fill.get("activity_type") != "FILL":
+                raise ValueError(
+                    "paper activity observation is bound to another account"
+                )
+            for row in paper._rows(thaw(event.payload)["activities"]):
+                key = paper._text(row, "id")
+                if key in observed_activities:
                     raise ValueError(
-                        "paper journal contains an invalid fill observation"
+                        "paper journal contains a duplicate activity observation"
                     )
-                observed_fills[key] = fill
+                observed_activities[key] = row
         elif event.event_type == paper.PREPARED:
             intent = paper._prepared_intent(event)
             if (
@@ -190,7 +192,7 @@ def _journal(
                 order.terminal = event
             else:
                 raise ValueError("paper journal has an invalid order transition")
-    return orders, observed_fills
+    return orders, observed_activities
 
 
 def _anchor(
@@ -218,27 +220,65 @@ def _anchor(
 
 
 def _activities(
-    http: httpx.Client, start: datetime
-) -> dict[str, list[dict[str, Json]]]:
-    params = {"after": start.isoformat(), "direction": "asc", "page_size": "100"}
+    http: httpx.Client,
+    anchor: paper.PaperIntent,
+    anchor_order_id: str,
+    observed: dict[str, dict[str, Json]],
+    ledger: SQLiteLedger,
+    events: tuple[AuditEvent, ...],
+    now: datetime,
+) -> tuple[dict[str, list[dict[str, Json]]], tuple[AuditEvent, ...]]:
+    params = {
+        "after": anchor.session.opened_at.isoformat(),
+        "direction": "asc",
+        "page_size": "100",
+    }
     groups: dict[str, list[dict[str, Json]]] = defaultdict(list)
     seen: set[str] = set()
     while True:
-        rows = paper._rows(
-            paper._request(http, "GET", "/v2/account/activities", params=params)
-        )
+        page = paper._request(http, "GET", "/v2/account/activities", params=params)
+        if not isinstance(page, list):
+            raise ValueError("paper account activity page has an unexpected shape")
+        rows = [row for row in page if isinstance(row, dict)]
+        new: dict[str, dict[str, Json]] = {}
+        for row in rows:
+            key = row.get("id")
+            if (
+                isinstance(key, str)
+                and key
+                and key not in observed
+                and row.get("order_id") != anchor_order_id
+            ):
+                new.setdefault(key, row)
+        if new:
+            observation = paper._record(
+                ledger,
+                events,
+                anchor,
+                ACTIVITIES_OBSERVED,
+                now,
+                {"activities": list(new.values())},
+            )
+            events = (*events, observation)
+            observed.update(new)
+        if len(rows) != len(page):
+            raise ValueError("paper account activity page has an unexpected row")
         for row in rows:
             activity_id = paper._text(row, "id")
             if activity_id in seen:
                 raise ValueError("paper account activity pagination repeated an ID")
             seen.add(activity_id)
+            if activity_id in observed and observed[activity_id] != row:
+                raise ValueError("paper account activity regressed")
             if row.get("activity_type") != "FILL":
                 raise ValueError(
                     "paper account has non-fill activity requiring reconciliation"
                 )
             groups[paper._text(row, "order_id")].append(row)
         if len(rows) < 100:
-            return groups
+            if observed.keys() - seen:
+                raise ValueError("paper account activity regressed")
+            return groups, events
         params["page_token"] = paper._text(rows[-1], "id")
 
 
@@ -329,13 +369,13 @@ def _snapshot(
     http: httpx.Client,
     trial: tuple[AuditEvent, ...],
     events: tuple[AuditEvent, ...],
-    ledger: SQLiteLedger | None,
+    ledger: SQLiteLedger,
     now: datetime,
 ) -> Account:
     anchor, receipt, initial_cash = _anchor(trial)
     anchor_readback = paper._object(receipt["broker_order"])
     account = paper._active_account(http)
-    orders, observed_fills = _journal(events, trial[0].entity_id)
+    orders, observed_activities = _journal(events, trial[0].entity_id)
     for intent in (anchor, *(row.intent for row in orders)):
         if (
             paper._fingerprint(account) != intent.account_fingerprint
@@ -358,23 +398,11 @@ def _snapshot(
         ),
         cent_basis_allocation=True,
     )
-    activities = _activities(http, anchor.session.opened_at)
     anchor_id = paper._text(anchor_readback, "id")
+    activities, events = _activities(
+        http, anchor, anchor_id, observed_activities, ledger, events, now
+    )
     anchor_fills = activities.pop(anchor_id, [])
-    current_fills = {
-        paper._text(fill, "id"): fill for group in activities.values() for fill in group
-    }
-    new_fills: list[Json] = [
-        fill for key, fill in current_fills.items() if key not in observed_fills
-    ]
-    if new_fills and ledger is not None:
-        # Keep positive fill evidence even if subsequent order lookup fails.
-        observation = paper._record(
-            ledger, events, anchor, FILLS_OBSERVED, now, {"fills": new_fills}
-        )
-        events = (*events, observation)
-    if any(current_fills.get(key) != fill for key, fill in observed_fills.items()):
-        raise ValueError("paper account fill activity regressed")
     if [row.get("id") for row in anchor_fills] != [receipt["activity_id"]]:
         raise ValueError("paper trial fill identity changed")
     _require_fill_totals(
@@ -404,7 +432,6 @@ def _snapshot(
             readback is not None
             and order.terminal is None
             and readback != order.observed
-            and ledger is not None
         ):
             observation = paper._record(ledger, events, intent, OBSERVED, now, readback)
             events = (*events, observation)
@@ -500,7 +527,7 @@ def _snapshot(
             raise ValueError("paper account has an unavailable market value")
     if values.keys() != lots.keys():
         raise ValueError("paper account is missing a replayed position")
-    if terminal_pending is not None and ledger is not None:
+    if terminal_pending is not None:
         intent, evidence = terminal_pending
         paper._record(ledger, events, intent, SETTLED, now, evidence)
     with decimal_context():
@@ -607,7 +634,7 @@ def _risk(
 def run(
     http: httpx.Client,
     trial_ledger: SQLiteLedger,
-    ledger: SQLiteLedger | None,
+    ledger: SQLiteLedger,
     operation: str,
     clock: Callable[[], datetime],
     *,
@@ -620,13 +647,11 @@ def run(
     cancellation: CancelApproval | None = None,
 ) -> dict[str, Json]:
     trial = trial_ledger.verified_events()
-    events = ledger.verified_events() if ledger is not None else ()
+    events = ledger.verified_events()
     now = clock()
     account = _snapshot(http, trial, events, ledger, now)
     if operation == "portfolio-status":
         return account.snapshot
-    if ledger is None:
-        raise ValueError("paper portfolio journal is missing")
     events = ledger.verified_events()
     orders, _ = _journal(events, trial[0].entity_id)
     pending = orders[-1] if orders and orders[-1].attempt is None else None

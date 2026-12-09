@@ -71,8 +71,8 @@ a paper account that meets the opening checks.
 
 The portfolio commands anchor to the reconciled trial and retain its original
 journal and owner approval. They record broader activity in
-`paper-portfolio.sqlite` in the same private directory. Start with a GET-only
-account check.
+`paper-portfolio.sqlite` in the same private directory. The first account
+check initializes the portfolio journal locally and uses GET at Alpaca.
 
 ```sh
 uv run --locked python -m drift.paper portfolio-status

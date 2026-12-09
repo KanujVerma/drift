@@ -10,6 +10,7 @@ from uuid import UUID
 import httpx
 import pytest
 from test_paper import ASSET, NOW, ORDER, SESSION, FakePaper, ready
+from test_paper import sealed as sealed
 from test_prospective_whole import (
     START,
     approve,
@@ -154,6 +155,50 @@ class PortfolioBroker(FakePaper):
                 },
             )
         return self.trial.request(request)
+
+
+@pytest.mark.parametrize("with_non_fill", [False, True])
+def test_initial_cli_status_preserves_unmapped_fill(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    sealed: tuple[Path, UUID],
+    with_non_fill: bool,
+) -> None:
+    state = tmp_path / "paper-state"
+    state.mkdir(mode=0o700)
+    base = FakePaper()
+    http, trial, approval = ready(base, state, sealed)
+    with closing(http):
+        paper.dispatch(http, trial, approval, lambda: NOW)
+        assert paper.status(http, trial, NOW)["status"] == "reconciled"
+    trial.path.rename(state / paper.BOOK)
+    broker = PortfolioBroker(base)
+    broker.fills.append(
+        {"id": "unmapped", "activity_type": "FILL", "order_id": OTHER_ORDER}
+    )
+    broker.extra_activity = with_non_fill
+    client = httpx.Client
+    monkeypatch.setattr(paper, "DEFAULT_STATE", state)
+    monkeypatch.setattr(
+        paper, "credential_names", lambda: ("DRIFT_TEST_KEY", "DRIFT_TEST_SECRET")
+    )
+    monkeypatch.setenv("DRIFT_TEST_KEY", "fake")
+    monkeypatch.setenv("DRIFT_TEST_SECRET", "fake")
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(broker.request)),
+    )
+    args = ["--state", str(state), "portfolio-status"]
+    assert paper.main(args) == 2
+    error = "non-fill activity" if with_non_fill else "fills outside this journal"
+    assert error in capsys.readouterr().err
+    broker.fills.clear()
+    broker.extra_activity = False
+    assert paper.main(args) == 2
+    assert "activity regressed" in capsys.readouterr().err
+    assert broker.posts == 0
 
 
 @pytest.mark.parametrize("sell_fills", [False, True])
@@ -353,7 +398,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                 qty="2", market_value="240", cost_basis="238"
             )
             broker.fills[:] = [late_fill]
-            with pytest.raises(ValueError, match="fill activity regressed"):
+            with pytest.raises(ValueError, match="activity regressed"):
                 operate("portfolio-status")
             broker.fills[:] = [first_fill, late_fill]
             with pytest.raises(
@@ -365,7 +410,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
             broker.portfolio_positions[0].update(
                 qty="1", market_value="120", cost_basis="119"
             )
-            with pytest.raises(ValueError, match="fill activity regressed"):
+            with pytest.raises(ValueError, match="activity regressed"):
                 operate("portfolio-status")
             broker.fills.append(late_fill)
             broker.cash = "99611.70"
@@ -383,10 +428,10 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
             paper.PREPARED,
             paper.ATTEMPTED,
             *([paper_portfolio.OBSERVED] if sell_fills else []),
-            paper_portfolio.FILLS_OBSERVED,
+            paper_portfolio.ACTIVITIES_OBSERVED,
             paper_portfolio.OBSERVED,
             paper_portfolio.CANCEL_ATTEMPT,
-            *([paper_portfolio.FILLS_OBSERVED] if sell_fills else []),
+            *([paper_portfolio.ACTIVITIES_OBSERVED] if sell_fills else []),
             paper_portfolio.OBSERVED,
             *([paper_portfolio.OBSERVED] if sell_fills else []),
             paper_portfolio.SETTLED,
@@ -483,10 +528,10 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                 observations = [
                     event
                     for event in journal.verified_events()
-                    if event.event_type == paper_portfolio.FILLS_OBSERVED
+                    if event.event_type == paper_portfolio.ACTIVITIES_OBSERVED
                 ]
                 assert (
-                    paper._rows(thaw(observations[-1].payload)["fills"])[0]["id"]
+                    paper._rows(thaw(observations[-1].payload)["activities"])[0]["id"]
                     == "sale"
                 )
                 prior_lookup_available = True
