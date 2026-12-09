@@ -189,9 +189,26 @@ event and settlement checks independent of decision eligibility, and include
 the weekly summary in the Friday close report. Keep recurrence paused until
 the scheduler can enforce subscription-only usage before starting a model
 turn and deliver a scheduler-originated alert to the intended conversation.
-The current bound scheduler dispatch follows the thread's active provider
-and reports prompt delivery. Verify the exact source revision and the
-resulting decision and valuation separately.
+The two superseded v0.2 schedules are retired. On T3 Code 0.1.15, a one-time
+probe bound to the owner conversation authenticated and ran GPT-6.2 Sol Extra
+High through the [T3-managed ChatGPT connection](https://t3.codes/docs/providers-codex#connect-a-chatgpt-account)
+using a fresh session. Its reply appeared in the owner conversation. The
+earlier attempt to continue an existing CLI session returned HTTP 401 in the
+same conversation. That error established failure delivery.
+
+The provider's [usage controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites)
+allow the owner-approved 100% weekly T3 cap with app credit use disabled.
+Automatic reload is also off. The managed runtime uses OpenAI token sharing
+and drops ambient API key variables. OpenAI documents that included usage
+stops at quota exhaustion when credit use is off. A quota-exhausted request
+remains unobserved. The banked reset was preserved.
+
+Keep the supervised CLI path while the actual investment workflow is
+qualified. The successful probe identifies its native provider as
+`openai_token_sharing`. `whole recover-turn` currently validates the existing
+`openai` provider. Qualify an exact, preclaimed, recoverable planning turn
+through the managed route before scheduling a live decision. Verify the
+source revision and resulting decisions and marks independently of task status.
 
 While recurrence is paused, resume the original book from an active T3
 conversation. At the next authorized start, verify the interactive Codex
