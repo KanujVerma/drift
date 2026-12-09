@@ -131,6 +131,12 @@ whole claim-turn "$native_session_id" "$prompt_file"
 whole recover-turn "$decision_date"
 ```
 
+For a T3-managed ChatGPT session, pass
+`--model-provider openai_token_sharing` to `whole claim-turn`. Existing
+claims and claims without the option use `openai`. Recovery requires the
+claimed provider, model and reasoning effort along with the original session
+and exact input. Verify subscription and usage controls separately.
+
 Only a new claim authorizes the runner to send once. If the response or turn ID
 is lost, recover it from that session. An existing claim, unresolved turn or
 mismatched prompt is a stop for a replacement request. Recovery reads native
@@ -186,29 +192,43 @@ Keep all reports in the designated owner conversation. The approved
 supervised start is 9:10 a.m. Central. Use the regular close plus 45 minutes for
 the closing report. On early-close days that is 12:45 p.m. Central. Keep later
 event and settlement checks independent of decision eligibility, and include
-the weekly summary in the Friday close report. Keep recurrence paused until
-the scheduler can enforce subscription-only usage before starting a model
-turn and deliver a scheduler-originated alert to the intended conversation.
+the weekly summary in the Friday close report. Keep recurrence paused until a
+timer-originated planning run completes the claim, recovery, validation and
+supervisor review and reports the result to the owner conversation.
 The two superseded v0.2 schedules are retired. On T3 Code 0.1.15, a one-time
 probe bound to the owner conversation authenticated and ran GPT-6.2 Sol Extra
 High through the [T3-managed ChatGPT connection](https://t3.codes/docs/providers-codex#connect-a-chatgpt-account)
 using a fresh session. Its reply appeared in the owner conversation. The
-earlier attempt to continue an existing CLI session returned HTTP 401 in the
-same conversation. That error established failure delivery.
+attempts to continue the old CLI-native session returned HTTP 401 in both the
+scheduled and interactive paths. Codex resumed its stored `openai` provider,
+while the fresh run used `openai_token_sharing`. For a one-time native
+scheduler check in the owner conversation, use T3's fresh-session option.
 
-The provider's [usage controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites)
-allow the owner-approved 100% weekly T3 cap with app credit use disabled.
-Automatic reload is also off. The managed runtime uses OpenAI token sharing
-and drops ambient API key variables. OpenAI documents that included usage
-stops at quota exhaustion when credit use is off. A quota-exhausted request
-remains unobserved. The banked reset was preserved.
+Keep the owner-approved 100% weekly T3 cap, app credit use off and automatic
+credit purchases off. The managed runtime uses OpenAI token sharing and drops
+ambient API key overrides. OpenAI's [usage controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites)
+document that app usage stops at the included limit when credit use is off.
+The December 9 settings readback recorded both switches off and one unused
+banked reset.
 
-Keep the supervised CLI path while the actual investment workflow is
-qualified. The successful probe identifies its native provider as
-`openai_token_sharing`. `whole recover-turn` currently validates the existing
-`openai` provider. Qualify an exact, preclaimed, recoverable planning turn
-through the managed route before scheduling a live decision. Verify the
-source revision and resulting decisions and marks independently of task status.
+Initial quota acceptance requires the documented provider restriction,
+verified account settings and a tested fail-closed quota path. The test
+injects a usage-limit failure into native history and verifies that the
+original claim prevents a replacement and cannot produce a reply or stage.
+Record a real refusal if one occurs during authorized usage. Preserve banked
+resets and avoid retries or paid fallback after refusal. Report documented
+enforcement, settings, simulated handling and live provider results separately.
+
+Keep the supervised CLI path while qualifying managed scheduling. Use the
+fresh scheduled turn to coordinate collection and freeze the review. Obtain
+the separate managed planning session's native ID, then record the exact
+prompt and provider with `claim-turn` before sending any investment input to
+that session. The scheduling turn must do no investment inference. Recover
+the original plan and verify the exact staged result in the owner conversation.
+The December 9 timer probe verified delivery. The supported handoff that
+allocates a managed planning session before sending its first turn still
+needs runtime proof. Verify the source revision and resulting ledger records
+independently of task status.
 
 While recurrence is paused, resume the original book from an active T3
 conversation. At the next authorized start, verify the interactive Codex

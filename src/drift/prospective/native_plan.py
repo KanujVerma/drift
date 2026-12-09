@@ -14,8 +14,12 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
+from pydantic import Field
+
 from drift.domain.common import UUID7, FrozenModel, SHA256Hash, UTCDateTime
 from drift.prospective.window import _immutable_write
+
+type ModelProvider = Literal["openai", "openai_token_sharing"]
 
 
 class TurnClaim(FrozenModel):
@@ -23,6 +27,9 @@ class TurnClaim(FrozenModel):
     review_hash: SHA256Hash
     prompt_sha256: SHA256Hash
     claimed_at: UTCDateTime
+    model_provider: ModelProvider = Field(
+        "openai", exclude_if=lambda value: value == "openai"
+    )
 
 
 class TurnReply(FrozenModel):
@@ -44,15 +51,22 @@ def claim_turn(
     session_id: UUID,
     prompt: bytes,
     now: datetime,
+    model_provider: ModelProvider = "openai",
 ) -> dict[str, Any]:
     path = claim_path(state, day)
     prior = load_claim(state, day)
     digest = hashlib.sha256(prompt).hexdigest()
     if prior is not None:
-        if (prior.review_hash, prior.session_id, prior.prompt_sha256) != (
+        if (
+            prior.review_hash,
+            prior.session_id,
+            prior.prompt_sha256,
+            prior.model_provider,
+        ) != (
             review_hash,
             session_id,
             digest,
+            model_provider,
         ):
             raise ValueError("a different native turn is already claimed for this date")
         return {"status": "already_claimed", "claim": prior.model_dump(mode="json")}
@@ -61,9 +75,11 @@ def claim_turn(
         review_hash=review_hash,
         prompt_sha256=digest,
         claimed_at=now,
+        model_provider=model_provider,
     )
-    _immutable_write(path, claim.model_dump_json().encode())
-    return {"status": "claimed", "claim": claim.model_dump(mode="json")}
+    created = _immutable_write(path, claim.model_dump_json().encode())
+    status = "claimed" if created else "already_claimed"
+    return {"status": status, "claim": claim.model_dump(mode="json")}
 
 
 def load_claim(state: Path, day: date) -> TurnClaim | None:
@@ -80,7 +96,7 @@ def recover_reply(state: Path, day: date, claim: TurnClaim) -> TurnReply:
     if (
         thread["id"] != str(claim.session_id)
         or thread["model"] != "gpt-6.2-sol"
-        or thread["modelProvider"] != "openai"
+        or thread["modelProvider"] != claim.model_provider
         or thread["reasoningEffort"] != "xhigh"
         or len(turns) != 1
     ):

@@ -478,7 +478,7 @@ def _fetch_nyse() -> tuple[bytes, datetime]:
     return body, received_at
 
 
-def _immutable_write(path: Path, body: bytes) -> None:
+def _immutable_write(path: Path, body: bytes) -> bool:
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -487,11 +487,13 @@ def _immutable_write(path: Path, body: bytes) -> None:
             os.fsync(handle.fileno())
         try:
             os.link(temporary, path)
+            return True
         except FileExistsError:
             if path.read_bytes() != body:
                 raise ValueError(
                     "prospective window evidence conflicts with the existing file"
                 ) from None
+            return False
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

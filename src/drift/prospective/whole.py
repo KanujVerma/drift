@@ -87,6 +87,9 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     claim = commands.add_parser("claim-turn")
     claim.add_argument("session_id", type=UUID)
     claim.add_argument("prompt", type=Path)
+    claim.add_argument(
+        "--model-provider", choices=("openai", "openai_token_sharing"), default="openai"
+    )
     recovery = commands.add_parser("recover-turn")
     recovery.add_argument("date", type=date.fromisoformat)
     stage = commands.add_parser("stage")
@@ -399,7 +402,13 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
         if not prompt.endswith(receipt):
             raise ValueError("native prompt must end with the exact frozen review")
         return native_plan.claim_turn(
-            args.state, day, review.event_hash, args.session_id, prompt, now
+            args.state,
+            day,
+            review.event_hash,
+            args.session_id,
+            prompt,
+            now,
+            model_provider=args.model_provider,
         )
     if operation == "stage":
         body = args.plan.read_bytes()
