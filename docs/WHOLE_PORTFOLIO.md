@@ -195,11 +195,10 @@ resulting decision and valuation separately.
 
 While recurrence is paused, resume the original book from an active T3
 conversation. At the next authorized start, verify the interactive Codex
-subscription and quota before claiming or sending a turn. If the decision
-window has passed, record the missed date and run the existing readback,
-collection and settlement commands. Mark only after the completed close
-and its source receipts are available. Keep the after-close work independent
-of the morning decision.
+subscription and quota before claiming or sending a turn. After the decision
+cutoff, read back the ledger first. Record a missed decision only for an
+eligible date without a sealed plan. Run collection and settlement, then
+mark once the completed close and its source receipts are available.
 
 After the current segment's settlement tail closes, verify outstanding legs
 and assemble the complete supervisor qualification list. Each qualifying
