@@ -79,6 +79,7 @@ class Account:
     lots: dict[str, int]
     bases: dict[str, Decimal]
     exposures: dict[str, Decimal]
+    instruments: dict[UUID, paper.PaperIntent]
     sleeve_equity: Decimal
     unresolved: list[str]
     active: list[str]
@@ -245,6 +246,19 @@ def _replay_fills(
                 )
 
 
+def _require_instrument_identity(
+    instruments: dict[UUID, paper.PaperIntent], intent: paper.PaperIntent
+) -> None:
+    for known in instruments.values():
+        same_id = known.instrument.security_id == intent.instrument.security_id
+        same_asset = known.asset_id == intent.asset_id
+        same_symbol = known.instrument.symbol == intent.instrument.symbol
+        if (same_id or same_asset or same_symbol) and not (
+            same_id and same_asset and same_symbol
+        ):
+            raise ValueError("paper sleeve has a conflicting instrument identity")
+
+
 def _snapshot(
     http: httpx.Client,
     trial: tuple[AuditEvent, ...],
@@ -294,12 +308,8 @@ def _snapshot(
     terminal_pending: tuple[paper.PaperIntent, dict[str, Json]] | None = None
     for order in orders:
         intent = order.intent
-        prior = instruments.setdefault(intent.instrument.security_id, intent)
-        if (
-            prior.asset_id != intent.asset_id
-            or prior.instrument.symbol != intent.instrument.symbol
-        ):
-            raise ValueError("paper journal has a conflicting instrument identity")
+        _require_instrument_identity(instruments, intent)
+        instruments.setdefault(intent.instrument.security_id, intent)
         if order.attempt is None or order.expired_before_post:
             continue
         data = paper._lookup(http, intent)
@@ -444,6 +454,7 @@ def _snapshot(
         lots,
         bases,
         exposures,
+        instruments,
         equity,
         unresolved,
         active,
@@ -459,6 +470,7 @@ def _risk(
         raise ValueError(
             "paper account must reconcile with no active or unknown outcome"
         )
+    _require_instrument_identity(account.instruments, intent)
     symbol = intent.instrument.symbol
     price = parse_money(intent.limit_price)
     with decimal_context():

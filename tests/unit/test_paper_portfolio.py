@@ -18,11 +18,13 @@ from test_prospective_whole import (
     evidence,
     ingest,
     open_book,
+    packet,
 )
 
 from drift import paper, paper_portfolio
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import Json
+from drift.memory.recorder import deterministic_memory_uuid7
 from drift.prospective import whole
 
 SECOND_ASSET = "656eada3-ba98-4c04-8dd7-12e27d7af24e"
@@ -175,6 +177,29 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         (entry.proposal.symbol, entry.proposal.action): UUID(key)
         for key, (_, entry) in whole.sealed_actions(source_events, NOW).items()
     }
+    alternate = packet()
+    alternate = alternate.model_copy(
+        update={
+            "instruments": tuple(
+                instrument.model_copy(
+                    update={"security_id": deterministic_memory_uuid7("alternate:XOM")}
+                )
+                if instrument.symbol == "XOM"
+                else instrument
+                for instrument in alternate.instruments
+            ),
+        }
+    )
+    alternate_inputs = tmp_path / "alternate-packet.json"
+    alternate_inputs.write_text(alternate.model_dump_json())
+    alternate_state = tmp_path / "alternate-source"
+    call(alternate_state, capsys, "open", str(alternate_inputs))
+    stage = approve(alternate_state, capsys, decision_time, [("XOM", "buy", 1)])
+    call(alternate_state, capsys, "resume-stage", stage, *clock(decision_time))
+    alternate_source = alternate_state / whole.BOOK
+    (alternate_proposal_id,) = whole.sealed_actions(
+        SQLiteLedger.open_existing(alternate_source).verified_events(), NOW
+    )
     base = FakePaper()
     trial_http, trial, approval = ready(
         base, tmp_path, (source, proposals["XOM", "buy"])
@@ -206,6 +231,15 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         assert opening["holdings"] == {"XOM": 1}
         assert opening["sleeve_cash"] == "2849.7"
         assert opening["pending_buy_notional"] == "0"
+        with pytest.raises(ValueError, match="conflicting instrument identity"):
+            operate(
+                "portfolio-prepare",
+                source=alternate_source,
+                proposal_id=UUID(alternate_proposal_id),
+                day=SESSION.date(),
+                limit="150",
+                quantity=1,
+            )
         broker.anchor_mark = "0.30"
         with pytest.raises(ValueError, match="sleeve loss"):
             operate(
