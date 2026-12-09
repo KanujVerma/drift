@@ -31,6 +31,8 @@ SECOND_ASSET = "656eada3-ba98-4c04-8dd7-12e27d7af24e"
 SECOND_ORDER = "bdb050f7-0709-4acf-a3a3-f678109ef2d4"
 THIRD_ORDER = "bdb050f7-0709-4acf-a3a3-f678109ef2d5"
 OTHER_ORDER = "bdb050f7-0709-4acf-a3a3-f678109ef2d6"
+BROKER_CLOCK = NOW - timedelta(seconds=2)
+BROKER_CREATED = NOW - timedelta(seconds=1)
 
 
 class PortfolioBroker(FakePaper):
@@ -62,7 +64,7 @@ class PortfolioBroker(FakePaper):
                 **payload,
                 "id": self.order_id,
                 "asset_id": ASSET if payload["symbol"] == "XOM" else SECOND_ASSET,
-                "created_at": NOW.isoformat(),
+                "created_at": BROKER_CREATED.isoformat(),
                 "updated_at": NOW.isoformat(),
                 "status": "new",
                 "filled_qty": "0",
@@ -82,6 +84,12 @@ class PortfolioBroker(FakePaper):
             self.portfolio_order["status"] = "canceled"
             raise httpx.ReadTimeout("cancel response lost")
         assert request.method == "GET"
+        if path == "/v2/clock":
+            return httpx.Response(
+                200,
+                json=self.trial.request(request).json()
+                | {"timestamp": BROKER_CLOCK.isoformat()},
+            )
         if path == "/v2/account":
             return httpx.Response(
                 200, json=self.trial.request(request).json() | {"cash": self.cash}
@@ -277,6 +285,8 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         assert broker.portfolio_order is not None
 
         broker.lookup_ready = True
+        if sell_fills:
+            assert operate("portfolio-status")["status"] == "reconciled_open_order"
         broker.portfolio_order.update(
             status="partially_filled",
             filled_qty="1",
@@ -305,6 +315,12 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                 "cost_basis": "119",
             }
         )
+        if sell_fills:
+            broker.lookup_ready = False
+            unknown = operate("portfolio-status")
+            assert unknown["status"] == "submission_unknown"
+            assert unknown["holdings"] == {"XOM": 1, "MSFT": 1}
+            broker.lookup_ready = True
         partial = operate("portfolio-status")
         assert partial["status"] == "reconciled_open_order"
         assert partial["holdings"] == {"XOM": 1, "MSFT": 1}
@@ -364,6 +380,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
             paper.ATTEMPTED,
             paper_portfolio.OBSERVED,
             paper_portfolio.FILLS_OBSERVED,
+            *([paper_portfolio.OBSERVED] if sell_fills else []),
             paper_portfolio.CANCEL_ATTEMPT,
             paper_portfolio.OBSERVED,
             *(
@@ -418,13 +435,13 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                 )
             broker.portfolio_order["id"] = THIRD_ORDER
             broker.portfolio_order["created_at"] = (
-                NOW - timedelta(seconds=1)
+                BROKER_CLOCK - timedelta(seconds=1)
             ).isoformat()
             with pytest.raises(ValueError, match="predates the recorded attempt"):
                 paper_portfolio.run(
                     sell_http, trial, journal, "portfolio-status", lambda: NOW
                 )
-            broker.portfolio_order["created_at"] = NOW.isoformat()
+            broker.portfolio_order["created_at"] = BROKER_CREATED.isoformat()
             if sell_fills:
                 broker.portfolio_order.update(
                     status="canceled", filled_qty="0", filled_avg_price=None

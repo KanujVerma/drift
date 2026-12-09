@@ -280,6 +280,8 @@ def _replay_fills(
                     fill_price=parse_money(price),
                 )
             )
+    if total > intent.quantity:
+        raise ValueError("paper account fills exceed the approved quantity")
     return total, notional
 
 
@@ -308,6 +310,23 @@ def _require_instrument_identity(
             same_id and same_asset and same_symbol
         ):
             raise ValueError("paper sleeve has a conflicting instrument identity")
+
+
+def _require_broker_identity(
+    order: Order,
+    readback: dict[str, Json],
+    earliest: datetime,
+    seen_ids: set[str],
+) -> str:
+    broker_id = paper._text(readback, "id")
+    if broker_id in seen_ids or (
+        order.cancel_approval is not None
+        and broker_id != str(order.cancel_approval.broker_order_id)
+    ):
+        raise ValueError("paper broker order identity changed")
+    if paper._timestamp(readback, "created_at") < earliest:
+        raise ValueError("paper broker order predates the recorded attempt")
+    return broker_id
 
 
 def _snapshot(
@@ -365,8 +384,52 @@ def _snapshot(
         instruments.setdefault(intent.instrument.security_id, intent)
         if order.attempt is None or order.expired_before_post:
             continue
-        data = paper._lookup(http, intent)
-        if data is None:
+        earliest = paper._timestamp(thaw(order.attempt.payload), "broker_clock_at")
+        readback = None
+        lookup_error = None
+        try:
+            data = paper._lookup(http, intent)
+            if data is not None:
+                candidate = paper._order_readback(intent, data)
+                _require_broker_identity(order, candidate, earliest, seen_broker_ids)
+                _require_order_progress(order.observed, candidate)
+                readback = candidate
+        except ValueError as error:
+            lookup_error = error
+        if (
+            readback is not None
+            and order.terminal is None
+            and readback != order.observed
+            and ledger is not None
+        ):
+            observation = paper._record(ledger, events, intent, OBSERVED, now, readback)
+            events = (*events, observation)
+
+        reference = order.observed if readback is None else readback
+        fills: list[dict[str, Json]] = []
+        totals = (0, Decimal(0))
+        broker_id = ""
+        if reference is not None:
+            broker_id = _require_broker_identity(
+                order, reference, earliest, seen_broker_ids
+            )
+            seen_broker_ids.add(broker_id)
+            fills = activities.pop(broker_id, [])
+            observed_fills = _require_fill_history(order.observed_fills, fills)
+            totals = _replay_fills(kernel, intent, reference, fills)
+            if (
+                order.terminal is None
+                and observed_fills != order.observed_fills
+                and ledger is not None
+            ):
+                observation = paper._record(
+                    ledger, events, intent, FILLS_OBSERVED, now, {"fills": list(fills)}
+                )
+                events = (*events, observation)
+
+        if lookup_error is not None:
+            raise lookup_error
+        if readback is None:
             last_status = "submission_unknown"
             if order.terminal is not None:
                 raise ValueError(
@@ -376,36 +439,10 @@ def _snapshot(
             if intent.side == "buy":
                 with decimal_context():
                     pending_buys[intent.instrument.symbol] = (
-                        intent.quantity * parse_money(intent.limit_price)
-                    )
+                        intent.quantity - totals[0]
+                    ) * parse_money(intent.limit_price)
             continue
-        readback = paper._order_readback(intent, data)
-        broker_id = paper._text(readback, "id")
-        if broker_id in seen_broker_ids or (
-            order.cancel_approval is not None
-            and broker_id != str(order.cancel_approval.broker_order_id)
-        ):
-            raise ValueError("paper broker order identity changed")
-        seen_broker_ids.add(broker_id)
-        if paper._timestamp(readback, "created_at") < order.attempt.timestamp:
-            raise ValueError("paper broker order predates the recorded attempt")
-        _require_order_progress(order.observed, readback)
-        if order.terminal is None and readback != order.observed and ledger is not None:
-            observation = paper._record(ledger, events, intent, OBSERVED, now, readback)
-            events = (*events, observation)
         last_status = readback["status"]
-        fills = activities.pop(broker_id, [])
-        observed_fills = _require_fill_history(order.observed_fills, fills)
-        totals = _replay_fills(kernel, intent, readback, fills)
-        if (
-            order.terminal is None
-            and observed_fills != order.observed_fills
-            and ledger is not None
-        ):
-            observation = paper._record(
-                ledger, events, intent, FILLS_OBSERVED, now, {"fills": list(fills)}
-            )
-            events = (*events, observation)
         _require_fill_totals(readback, *totals)
         if intent.side == "buy" and last_status not in paper.TERMINAL:
             with decimal_context():
@@ -665,7 +702,7 @@ def run(
     if paper._asset(http, intent.instrument.symbol) != intent.asset_id:
         raise ValueError("Alpaca paper asset differs from the approved asset")
     _risk(http, intent, account)
-    now = paper._verify_dispatch_window(http, intent, approval, clock)
+    now, broker_clock_at = paper._verify_dispatch_window(http, intent, approval, clock)
     return paper._submit(
         http,
         ledger,
@@ -675,5 +712,6 @@ def run(
         money_text(account.cash),
         now,
         clock,
+        broker_clock_at=broker_clock_at,
         status_command="portfolio-status",
     )

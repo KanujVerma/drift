@@ -519,8 +519,18 @@ def dispatch(
     if _asset(http, intent.instrument.symbol) != intent.asset_id:
         raise ValueError("Alpaca paper asset differs from the approved asset")
     cash = _risk(http, intent, account)
-    now = _verify_dispatch_window(http, intent, approval, clock)
-    return _submit(http, ledger, events, intent, approval, cash, now, clock)
+    now, broker_clock_at = _verify_dispatch_window(http, intent, approval, clock)
+    return _submit(
+        http,
+        ledger,
+        events,
+        intent,
+        approval,
+        cash,
+        now,
+        clock,
+        broker_clock_at=broker_clock_at,
+    )
 
 
 def _verify_dispatch_window(
@@ -528,23 +538,22 @@ def _verify_dispatch_window(
     intent: PaperIntent,
     approval: PaperApproval,
     clock: Callable[[], datetime],
-) -> datetime:
+) -> tuple[datetime, datetime]:
     broker_clock = _object(_request(http, "GET", "/v2/clock"))
+    broker_clock_at = _timestamp(broker_clock, "timestamp")
     now = clock()
     session = _session(http, intent.session.local_date, broker_clock, now)
     now = clock()
     if (
         session != intent.session
         or broker_clock.get("is_open") is not True
-        or not session.opened_at
-        <= _timestamp(broker_clock, "timestamp")
-        < session.closed_at
+        or not session.opened_at <= broker_clock_at < session.closed_at
         or not session.opened_at <= now < session.closed_at - timedelta(seconds=30)
     ):
         raise ValueError("paper dispatch requires the approved regular market session")
     if approval.approved_at > now:
         raise ValueError("owner approval cannot be dated in the future")
-    return now
+    return now, broker_clock_at
 
 
 def _submit(
@@ -557,6 +566,7 @@ def _submit(
     now: datetime,
     clock: Callable[[], datetime],
     *,
+    broker_clock_at: datetime,
     status_command: str = "status",
 ) -> dict[str, Json]:
     session = intent.session
@@ -566,7 +576,11 @@ def _submit(
         intent,
         ATTEMPTED,
         now,
-        {"approval": model_json(approval), "cash": cash},
+        {
+            "approval": model_json(approval),
+            "cash": cash,
+            "broker_clock_at": broker_clock_at.isoformat(),
+        },
     )
     before_post = clock()
     if not now <= before_post < session.closed_at - timedelta(seconds=30):
