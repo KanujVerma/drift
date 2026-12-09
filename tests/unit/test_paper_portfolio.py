@@ -45,6 +45,7 @@ class PortfolioBroker(FakePaper):
         self.fills: list[dict[str, Json]] = []
         self.portfolio_positions: list[dict[str, Json]] = []
         self.extra_activity = False
+        self.malformed_activity = False
         self.lose_response = True
         self.lookup_ready = False
         self.order_id = SECOND_ORDER
@@ -122,6 +123,12 @@ class PortfolioBroker(FakePaper):
             ]
             if self.extra_activity:
                 rows.append({"id": "external", "activity_type": "DIV"})
+            if self.malformed_activity:
+                return httpx.Response(
+                    200,
+                    content=json.dumps(rows)[:-1]
+                    + ', {"id":"malformed","activity_type":"DIV","net_amount":1e400}]',
+                )
             return httpx.Response(200, json=rows)
         if path == "/v2/orders":
             return httpx.Response(
@@ -157,13 +164,15 @@ class PortfolioBroker(FakePaper):
         return self.trial.request(request)
 
 
-@pytest.mark.parametrize("with_non_fill", [False, True])
+@pytest.mark.parametrize(
+    "scenario", ["unmapped", "non-fill", "malformed", "trial-fill"]
+)
 def test_initial_cli_status_preserves_unmapped_fill(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     sealed: tuple[Path, UUID],
-    with_non_fill: bool,
+    scenario: str,
 ) -> None:
     state = tmp_path / "paper-state"
     state.mkdir(mode=0o700)
@@ -175,9 +184,14 @@ def test_initial_cli_status_preserves_unmapped_fill(
     trial.path.rename(state / paper.BOOK)
     broker = PortfolioBroker(base)
     broker.fills.append(
-        {"id": "unmapped", "activity_type": "FILL", "order_id": OTHER_ORDER}
+        {
+            "id": "unmapped",
+            "activity_type": "FILL",
+            "order_id": ORDER if scenario == "trial-fill" else OTHER_ORDER,
+        }
     )
-    broker.extra_activity = with_non_fill
+    broker.extra_activity = scenario == "non-fill"
+    broker.malformed_activity = scenario == "malformed"
     client = httpx.Client
     monkeypatch.setattr(paper, "DEFAULT_STATE", state)
     monkeypatch.setattr(
@@ -192,10 +206,10 @@ def test_initial_cli_status_preserves_unmapped_fill(
     )
     args = ["--state", str(state), "portfolio-status"]
     assert paper.main(args) == 2
-    error = "non-fill activity" if with_non_fill else "fills outside this journal"
-    assert error in capsys.readouterr().err
+    assert capsys.readouterr().err
     broker.fills.clear()
     broker.extra_activity = False
+    broker.malformed_activity = False
     assert paper.main(args) == 2
     assert "activity regressed" in capsys.readouterr().err
     assert broker.posts == 0

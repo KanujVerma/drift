@@ -18,6 +18,7 @@ from drift import paper
 from drift.domain.common import FrozenModel, NonBlankStr, SHA256Hash, UTCDateTime
 from drift.domain.evaluator_portfolio import PortfolioFillV1, decimal_context
 from drift.domain.events import AuditEvent
+from drift.errors import CanonicalSerializationError
 from drift.evaluator.portfolio import PortfolioAccountingKernel, initial_portfolio_state
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
@@ -31,6 +32,7 @@ from drift.manager.book import (
 )
 from drift.manager.decide import fill_limit_reasons
 from drift.manager.models import SimulationMandate, money_text, parse_money
+from drift.serialization.canonical import canonical_json
 
 BOOK = "paper-portfolio.sqlite"
 SETTLED = "paper.portfolio_settled"
@@ -222,7 +224,7 @@ def _anchor(
 def _activities(
     http: httpx.Client,
     anchor: paper.PaperIntent,
-    anchor_order_id: str,
+    anchor_activity_id: str,
     observed: dict[str, dict[str, Json]],
     ledger: SQLiteLedger,
     events: tuple[AuditEvent, ...],
@@ -241,14 +243,20 @@ def _activities(
             raise ValueError("paper account activity page has an unexpected shape")
         rows = [row for row in page if isinstance(row, dict)]
         new: dict[str, dict[str, Json]] = {}
+        malformed = len(rows) != len(page)
         for row in rows:
             key = row.get("id")
             if (
                 isinstance(key, str)
                 and key
                 and key not in observed
-                and row.get("order_id") != anchor_order_id
+                and key != anchor_activity_id
             ):
+                try:
+                    canonical_json(row)
+                except CanonicalSerializationError, UnicodeEncodeError, RecursionError:
+                    malformed = True
+                    continue
                 new.setdefault(key, row)
         if new:
             observation = paper._record(
@@ -261,7 +269,7 @@ def _activities(
             )
             events = (*events, observation)
             observed.update(new)
-        if len(rows) != len(page):
+        if malformed:
             raise ValueError("paper account activity page has an unexpected row")
         for row in rows:
             activity_id = paper._text(row, "id")
@@ -399,11 +407,12 @@ def _snapshot(
         cent_basis_allocation=True,
     )
     anchor_id = paper._text(anchor_readback, "id")
+    anchor_activity_id = paper._text(receipt, "activity_id")
     activities, events = _activities(
-        http, anchor, anchor_id, observed_activities, ledger, events, now
+        http, anchor, anchor_activity_id, observed_activities, ledger, events, now
     )
     anchor_fills = activities.pop(anchor_id, [])
-    if [row.get("id") for row in anchor_fills] != [receipt["activity_id"]]:
+    if [row.get("id") for row in anchor_fills] != [anchor_activity_id]:
         raise ValueError("paper trial fill identity changed")
     _require_fill_totals(
         anchor_readback, *_replay_fills(kernel, anchor, anchor_readback, anchor_fills)
