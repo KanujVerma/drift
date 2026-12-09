@@ -34,6 +34,7 @@ from drift.manager.models import SimulationMandate, money_text, parse_money
 
 BOOK = "paper-portfolio.sqlite"
 SETTLED = "paper.portfolio_settled"
+OBSERVED = "paper.portfolio_order_observed"
 CANCEL_ATTEMPT = "paper.portfolio_cancel_attempt"
 SYMBOLS = ("AAPL", "MSFT", "SPY", "XOM")
 CAPITAL = Decimal("3000")
@@ -57,7 +58,7 @@ class Order:
     intent: paper.PaperIntent
     prepared: AuditEvent
     attempt: AuditEvent | None = None
-    submitted_id: str | None = None
+    observed: dict[str, Json] | None = None
     terminal: AuditEvent | None = None
     expired_before_post: bool = False
     cancel_approval: CancelApproval | None = None
@@ -83,6 +84,32 @@ class Account:
     sleeve_equity: Decimal
     unresolved: list[str]
     active: list[str]
+
+
+def _require_order_progress(
+    previous: dict[str, Json] | None, observed: dict[str, Json]
+) -> None:
+    if previous is None:
+        return
+    if observed["id"] != previous["id"]:
+        raise ValueError("paper broker order identity changed")
+    prior_filled = parse_money(paper._text(previous, "filled_qty"))
+    filled = parse_money(paper._text(observed, "filled_qty"))
+    if (
+        observed["created_at"] != previous["created_at"]
+        or paper._timestamp(observed, "updated_at")
+        < paper._timestamp(previous, "updated_at")
+        or filled < prior_filled
+        or (
+            filled == prior_filled
+            and observed["filled_avg_price"] != previous["filled_avg_price"]
+        )
+        or (
+            previous["status"] in paper.TERMINAL
+            and (observed["status"] != previous["status"] or filled != prior_filled)
+        )
+    ):
+        raise ValueError("paper broker order evidence regressed")
 
 
 def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
@@ -117,7 +144,7 @@ def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
             elif (
                 event.event_type == paper.EXPIRED_BEFORE_POST
                 and order.unresolved
-                and order.submitted_id is None
+                and order.observed is None
                 and order.cancel_approval is None
             ):
                 order.expired_before_post = True
@@ -134,18 +161,17 @@ def _journal(events: tuple[AuditEvent, ...]) -> list[Order]:
                         "paper cancellation has no matching order approval"
                     )
                 order.cancel_approval = cancel
-            elif (
-                event.event_type == paper.SUBMISSION
-                and order.unresolved
-                and order.submitted_id is None
-                and order.cancel_approval is None
+            elif order.unresolved and (
+                event.event_type == OBSERVED
+                or (event.event_type == paper.SUBMISSION and order.observed is None)
             ):
                 observed = thaw(event.payload)
                 if observed.get("client_order_id") != order.intent.client_order_id:
                     raise ValueError(
                         "paper submission receipt has a different client order ID"
                     )
-                order.submitted_id = str(UUID(paper._text(observed, "id")))
+                _require_order_progress(order.observed, observed)
+                order.observed = observed
             elif event.event_type == SETTLED and order.unresolved:
                 order.terminal = event
             else:
@@ -328,18 +354,18 @@ def _snapshot(
             continue
         readback = paper._order_readback(intent, data)
         broker_id = paper._text(readback, "id")
-        if (
-            broker_id in seen_broker_ids
-            or (order.submitted_id is not None and broker_id != order.submitted_id)
-            or (
-                order.cancel_approval is not None
-                and broker_id != str(order.cancel_approval.broker_order_id)
-            )
+        if broker_id in seen_broker_ids or (
+            order.cancel_approval is not None
+            and broker_id != str(order.cancel_approval.broker_order_id)
         ):
             raise ValueError("paper broker order identity changed")
         seen_broker_ids.add(broker_id)
         if paper._timestamp(readback, "created_at") < order.attempt.timestamp:
             raise ValueError("paper broker order predates the recorded attempt")
+        _require_order_progress(order.observed, readback)
+        if order.terminal is None and readback != order.observed and ledger is not None:
+            observation = paper._record(ledger, events, intent, OBSERVED, now, readback)
+            events = (*events, observation)
         last_status = readback["status"]
         fills = activities.pop(broker_id, [])
         _replay_fills(kernel, intent, readback, fills)

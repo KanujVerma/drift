@@ -47,6 +47,7 @@ class PortfolioBroker(FakePaper):
         self.order_id = SECOND_ORDER
         self.anchor_position = True
         self.anchor_mark = "151"
+        self.post_filled_sale = False
         self.cancels = 0
 
     def request(self, request: httpx.Request) -> httpx.Response:
@@ -67,6 +68,10 @@ class PortfolioBroker(FakePaper):
                 "filled_qty": "0",
                 "filled_avg_price": None,
             }
+            if self.post_filled_sale:
+                self.portfolio_order.update(
+                    status="filled", filled_qty="1", filled_avg_price="151"
+                )
             if self.lose_response:
                 raise httpx.ReadTimeout("response lost")
             return httpx.Response(200, json=self.portfolio_order)
@@ -306,6 +311,14 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         assert partial["sleeve_cash"] == "2730.7"
         assert partial["pending_buy_notional"] == "120"
         assert partial["gross_exposure_with_pending_buys"] == "391"
+        broker.portfolio_order.update(
+            status="new", filled_qty="0", filled_avg_price=None
+        )
+        with pytest.raises(ValueError, match="broker order evidence regressed"):
+            operate("portfolio-status")
+        broker.portfolio_order.update(
+            status="partially_filled", filled_qty="1", filled_avg_price="119"
+        )
         cancel = paper_portfolio.CancelApproval(
             decision="approve_cancel_order",
             intent_sha256=digest,
@@ -323,7 +336,9 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         assert [e.event_type for e in journal.verified_events()] == [
             paper.PREPARED,
             paper.ATTEMPTED,
+            paper_portfolio.OBSERVED,
             paper_portfolio.CANCEL_ATTEMPT,
+            paper_portfolio.OBSERVED,
             paper_portfolio.SETTLED,
         ]
         assert operate("portfolio-status")["holdings"] == terminal["holdings"]
@@ -339,6 +354,7 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
 
         broker.lose_response = False
         broker.order_id = THIRD_ORDER
+        broker.post_filled_sale = sell_fills
         with httpx.Client(transport=httpx.MockTransport(with_history)) as sell_http:
             prepared_sell = paper_portfolio.run(
                 sell_http,
@@ -378,6 +394,13 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
                 )
             broker.portfolio_order["created_at"] = NOW.isoformat()
             if sell_fills:
+                broker.portfolio_order.update(
+                    status="canceled", filled_qty="0", filled_avg_price=None
+                )
+                with pytest.raises(ValueError, match="broker order evidence regressed"):
+                    paper_portfolio.run(
+                        sell_http, trial, journal, "portfolio-status", lambda: NOW
+                    )
                 broker.portfolio_order.update(
                     status="filled", filled_qty="1", filled_avg_price="151"
                 )
