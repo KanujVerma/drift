@@ -66,3 +66,87 @@ A fresh process read back the same fill and reconciled one share, zero open
 orders, and $99,837.58 in cash against the $100,000 opening paper balance.
 The approval was consumed. A different order requires its own approval and
 a paper account that meets the opening checks.
+
+## Bounded portfolio rehearsal
+
+The portfolio commands anchor to the reconciled trial and retain its original
+journal and owner approval. They record broader activity in
+`paper-portfolio.sqlite` in the same private directory. Start with a GET-only
+account check.
+
+```sh
+uv run --locked python -m drift.paper portfolio-status
+```
+
+The approved initial sleeve allocates $3,000 of virtual capital to long,
+whole-share XOM, AAPL, MSFT and SPY. Gross exposure is capped at $1,800, one
+position at $900, and each order's quantity times its limit at $900. These
+limits apply only to the initial validation. Drift derives sleeve cash from
+the original $3,000 plus the replayed change in broker cash. It values existing
+positions at the greater of Drift's replayed basis or Alpaca's market value for
+exposure checks. It reserves outstanding buy quantities at their approved limit
+and blocks every new order until the prior one has reconciled to a terminal
+state. New buys pause whenever reconciled sleeve equity is at or below $2,850,
+including realized and unrealized losses. An approved sale can reduce exposure.
+There is no borrowing or shorting. Alpaca's paper equities do not model separate
+regulatory fees. Fill prices determine the execution cost and any unexplained
+cash difference or extra activity blocks further orders.
+
+Prepare one accepted native simulated buy or sell at a time. Use no more than
+its sealed quantity, with a fresh owner approval for the exact prepared order
+and regular-session DAY limit.
+
+```sh
+uv run --locked python -m drift.paper portfolio-prepare \
+  --source "$whole_book_copy" --proposal-id "$proposal_id" \
+  --quantity "$quantity" --session "$session_date" --limit-price "$limit_price"
+uv run --locked python -m drift.paper portfolio-dispatch --approval-file "$approval_file"
+```
+
+For a supervised cancellation, show the open order from `portfolio-status`
+to the owner. Record an approval JSON with `decision` set to
+`approve_cancel_order`, the prepared `intent_sha256`, the exact
+`broker_order_id`, `approved_by`, UTC `approved_at`, and the digest of the
+owner's reply as `owner_reply_sha256`.
+
+```sh
+uv run --locked python -m drift.paper portfolio-cancel --approval-file "$cancel_file"
+```
+
+Both order and cancellation attempts are durable before the broker call.
+After interruption, rerun `portfolio-status`. Resolve by the stable client
+order ID and wait for account activity to agree. A lost response can conceal
+an order or a cancellation. The same attempt cannot be sent again. A partial
+fill remains in the account even if the remainder is canceled. A broker order
+may fill while a cancellation is pending.
+
+Reconciliation replays the original fill and all later matched fill activity
+into Drift's accounting kernel, then compares cash, every position's asset and
+quantity, and the open order set to Alpaca. Both cost bases are reported because
+the broker's lot accounting can differ from Drift's pooled basis. Corporate
+actions, dividends, fees and other non-fill activity require operator
+reconciliation before any further writes. Stop at the first disputed readback
+and preserve the ledger. Broker-paper POST and DELETE results for the broader
+path still require new supervised evidence. Unattended dispatch requires the
+owner's separate authorization after that validation.
+
+### Supervised validation sequence
+
+1. Reconcile the original XOM share and an idle order set. For the next
+   supported investment decision that adds a second holding, record the
+   sealed proposal, exact order and live risk readback for approval. After
+   the fill, reconcile both positions and cash in a fresh process.
+2. Reconcile a subsequent approved sale when the thesis or allocation calls
+   for reducing exposure. If an approved working order should be withdrawn,
+   present its broker order ID for cancellation approval and reconcile any
+   fill that preceded the terminal broker state.
+3. Keep the offline cases for partial fills and lost POST or DELETE responses.
+   Alpaca paper can produce partial fills, but their timing is random. If a
+   partial fill or lost response occurs during a necessary order, retain the
+   actual broker evidence and recover from a fresh process. An ambiguous
+   submission or cancellation blocks further orders while it is reconciled.
+
+Keep the original trial evidence. Require broker observations of a second
+position, sell and cancellation with consistent readback before considering
+standing paper authority. Use the offline tests to document the remaining
+failure paths if the broker does not produce them during necessary trades.

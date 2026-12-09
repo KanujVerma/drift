@@ -45,10 +45,10 @@ fixed. Keep study changes in isolated runs with separate evidence.
 
 | Work | Next evidence |
 | --- | --- |
-| Supervised prospective simulation | The December 9 readback retained two completed decisions and three missed dates. Collection and settlement continue when the decision window is closed. Recurrence needs pre-inference subscription enforcement and a verified scheduler alert to the owner conversation. Reconcile the original settlement tail before extending the same book. |
-| Whole-portfolio historical backtesting | Preserve the scripted and earlier native replays. The dated-research study sealed 12 native plans and recorded 14 simulated fills across two additional windows. Use cash, fixed SPY and exposure-matched SPY, and disclose the limits of reconstructed availability and bar-open fills. |
-| Learning and improvement | The research lesson improved catalyst explanations on two held-out windows. Returns were mixed against the baseline and exposure-matched SPY. Use the lesson as an offline review aid and keep the prospective investor fixed. Follow the retention criteria in [the historical guide](HISTORICAL.md#whole-portfolio-learning). |
-| Supervised Alpaca paper | The December 9 trial submitted one approved XOM buy. One share filled at $162.42 and reconciled after restart. Keep the receipt and single-attempt journal, and require fresh approval for any later trial. |
+| Supervised prospective simulation | The December 9 readback retained two sealed decisions and three missed dates. The managed T3 probe reached the owner conversation. Before recurrence, qualify the actual managed investment turn and verify quota refusal where the provider supports a controlled check. Reconcile the original settlement tail before extending the same book. |
+| Whole-portfolio historical backtesting | Keep the scripted and native replays. Compare with cash, fixed SPY, exposure-matched SPY and relevant quantitative controls. Record the limits of reconstructed availability and bar-open fills. |
+| Learning and improvement | The catalyst lesson improved explanations with mixed returns. The later valuation lesson held cash in both windows and lagged the baseline. Keep the prospective investor fixed. Use fresh dates and an exposure constraint when testing a narrower valuation lesson. Follow the retention criteria in [the historical guide](HISTORICAL.md#whole-portfolio-learning). |
+| Supervised Alpaca paper | The December 9 trial submitted one approved XOM buy. One share filled at $162.42 and reconciled after restart. Use the [bounded portfolio rehearsal](PAPER.md#bounded-portfolio-rehearsal) for the next exact supervised approval. The broader lifecycle has offline broker tests and live GET reconciliation. Verify new paper fills, terminal states and recovery under supervision before deciding on unattended dispatch. |
 | Research and opportunity discovery | Continue screening and source verification. Keep the funnel grounded in dated primary evidence and record material counter-theses, missing coverage and mandate escalations. |
 | Repository and documentation | Keep the existing CLI and ledger as the operating path. Maintain the [whole-portfolio guide](WHOLE_PORTFOLIO.md) and record study evidence in its own run artifacts. |
 
@@ -57,9 +57,9 @@ fixed. Keep study changes in isolated runs with separate evidence.
 - **Offline development and simulation:** Use authorized local and synthetic
   evidence with its limitations. Offline results are not connected paper
   evidence, live readiness or permission to use a provider.
-- **Paper validation:** Verify one explicitly approved order through its broker
-  lifecycle under a separate paper-only boundary. Account access and offline
-  simulations are preliminary evidence.
+- **Paper validation:** Verify explicitly approved orders through the broker
+  lifecycle under the separate paper-only boundary. Reconcile the full account
+  after restart and verify partial fills, rejections and cancellations.
 - **$100 pilot:** Future intent only, after paper validation and a separate
   explicit real-money authorization. The figure is not permission to fund an
   account, connect, place orders or spend money.

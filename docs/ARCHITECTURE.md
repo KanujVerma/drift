@@ -68,12 +68,11 @@ economics are related but distinct measures.
   ([#360](https://github.com/KanujVerma/drift/issues/360)). Those remain
   unresolved for any path that would depend on them. A passing simulation is
   not an investing edge or a broker connection.
-- The [Alpaca paper trial](PAPER.md) consumes one accepted, sealed simulated buy.
-  It binds the limit order to a single paper account, session, and exact owner
-  approval. It uses the same deterministic position and cash checks and
-  accounting kernel. Its one-attempt journal keeps broker observations separate
-  from the prospective portfolio. The first supervised order filled and
-  reconciled after restart. Its evidence covers that isolated order.
+- The [Alpaca paper boundary](PAPER.md) starts from the reconciled trial. It
+  consumes sealed simulated decisions under separate, exact supervised approvals
+  and a bounded sleeve. It journals attempts before the paper broker request and
+  replays account activity into the existing accounting kernel. Cash, positions,
+  open orders and unresolved outcomes gate further submissions.
 - The legacy evaluator engine, broader broker adapters, router, live dispatch,
   shadow, canary, promotion and study runtimes are retired. A broader connected
   implementation needs

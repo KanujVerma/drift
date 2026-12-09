@@ -22,6 +22,7 @@ from drift.domain.events import AuditEvent
 from drift.errors import LedgerIntegrityError
 from drift.evaluator.portfolio import PortfolioAccountingKernel, initial_portfolio_state
 from drift.historical.sources import _dotenv, credential_names
+from drift.ledger.hashing import GENESIS_HASH
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     PROSPECTIVE_SEAL,
@@ -59,7 +60,14 @@ SUBMISSION = "paper.submission_readback"
 RECONCILIATION = "paper.reconciliation"
 TERMINAL = frozenset(("filled", "expired", "canceled", "rejected"))
 OPEN = frozenset(
-    ("new", "accepted", "pending_new", "accepted_for_bidding", "pending_cancel")
+    (
+        "new",
+        "accepted",
+        "pending_new",
+        "accepted_for_bidding",
+        "pending_cancel",
+        "partially_filled",
+    )
 )
 
 
@@ -83,8 +91,8 @@ class PaperIntent(FrozenModel):
     limit_price: str
     mandate: SimulationMandate
     hostname: Literal["paper-api.alpaca.markets"] = "paper-api.alpaca.markets"
-    quantity: Literal[1] = 1
-    side: Literal["buy"] = "buy"
+    quantity: int = Field(default=1, gt=0, strict=True)
+    side: Literal["buy", "sell"] = "buy"
     type: Literal["limit"] = "limit"
     time_in_force: Literal["day"] = "day"
     extended_hours: Literal[False] = False
@@ -154,7 +162,7 @@ def _timestamp(row: dict[str, Json], name: str) -> datetime:
 
 def _request(
     http: httpx.Client,
-    method: Literal["GET", "POST"],
+    method: Literal["GET", "POST", "DELETE"],
     path: str,
     *,
     params: dict[str, str] | None = None,
@@ -176,6 +184,8 @@ def _request(
         raise ValueError(
             f"Alpaca paper {method} {path} returned HTTP {response.status_code}"
         )
+    if method == "DELETE" and response.status_code == 204:
+        return None
     try:
         return cast(Json, response.json())
     except ValueError:
@@ -294,7 +304,7 @@ def _record(
         dedup_key=f"{intent.client_order_id}:{kind}:{len(events)}",
         timestamp=now,
         payload=payload,
-        expected_previous_hash=events[-1].event_hash if events else None,
+        expected_previous_hash=events[-1].event_hash if events else GENESIS_HASH,
     )
 
 
@@ -311,6 +321,21 @@ def prepare(
     events = ledger.verified_events()
     if events:
         raise ValueError("this paper state already has an intent")
+    intent, account = _build_intent(http, source, proposal_id, day, limit, now)
+    _risk(http, intent, account)
+    return _save_intent(ledger, events, intent, now)
+
+
+def _build_intent(
+    http: httpx.Client,
+    source: Path,
+    proposal_id: UUID,
+    day: date,
+    limit: str,
+    now: datetime,
+    *,
+    quantity: int | None = None,
+) -> tuple[PaperIntent, dict[str, Json]]:
     source_events = SQLiteLedger.open_existing(source).verified_events()
     packet, mandate, *_ = replay(source_events)
     bound = whole.sealed_actions(source_events, now).get(str(proposal_id))
@@ -319,11 +344,16 @@ def prepare(
     sealed_at, leg = bound
     proposal = leg.proposal
     if (
-        proposal.action != "buy"
+        proposal.action == "hold"
+        or (quantity is None and proposal.action != "buy")
         or proposal.inference != "native_supervised"
         or proposal.execution != "simulation"
     ):
-        raise ValueError("the sealed source must contain a native simulated buy")
+        raise ValueError(
+            "the sealed source must contain an eligible native simulated trade"
+        )
+    if quantity is not None and quantity > proposal.quantity:
+        raise ValueError("paper quantity exceeds the accepted simulation proposal")
     decision = next(
         event
         for event in source_events
@@ -341,8 +371,16 @@ def prepare(
     asset_id = _asset(http, proposal.symbol)
     clock = _object(_request(http, "GET", "/v2/clock"))
     session = _session(http, day, clock, now)
-    if session.closed_at <= now or session.opened_at <= sealed_at:
-        raise ValueError("the paper session must be upcoming and after the source seal")
+    if session.closed_at <= now or (
+        quantity is None and session.opened_at <= sealed_at
+    ):
+        raise ValueError(
+            "the paper session must remain available after the source seal"
+        )
+    if quantity is not None and day < sealed_at.astimezone(NY).date():
+        raise ValueError(
+            "a portfolio order cannot use a session before its source seal"
+        )
     intent = PaperIntent(
         account_fingerprint=_fingerprint(account),
         account_suffix=_text(account, "account_number")[-4:],
@@ -356,8 +394,18 @@ def prepare(
         session=session,
         limit_price=_money({"limit_price": limit}, "limit_price"),
         mandate=mandate,
+        quantity=1 if quantity is None else quantity,
+        side=proposal.action,
     )
-    _risk(http, intent, account)
+    return intent, account
+
+
+def _save_intent(
+    ledger: SQLiteLedger,
+    events: tuple[AuditEvent, ...],
+    intent: PaperIntent,
+    now: datetime,
+) -> dict[str, Json]:
     prepared = {
         "status": "prepared",
         "approval_digest": identity_hash(intent),
@@ -371,15 +419,25 @@ def prepare(
 def _intent(events: tuple[AuditEvent, ...]) -> PaperIntent:
     if not events or events[0].event_type != PREPARED:
         raise ValueError("prepare a paper intent first")
-    receipt = thaw(events[0].payload)
-    intent = PaperIntent.model_validate_json(json.dumps(receipt["intent"]))
+    intent = _prepared_intent(events[0])
     if (
-        receipt["approval_digest"] != identity_hash(intent)
-        or receipt["order"] != intent.order()
+        intent.side != "buy"
+        or intent.quantity != 1
         or any(
             event.entity_id != deterministic_memory_uuid7(intent.client_order_id)
             for event in events
         )
+    ):
+        raise LedgerIntegrityError("paper ledger intent does not match its approval")
+    return intent
+
+
+def _prepared_intent(event: AuditEvent) -> PaperIntent:
+    receipt = thaw(event.payload)
+    intent = PaperIntent.model_validate_json(json.dumps(receipt["intent"]))
+    if (
+        receipt["approval_digest"] != identity_hash(intent)
+        or receipt["order"] != intent.order()
     ):
         raise LedgerIntegrityError("paper ledger intent does not match its approval")
     return intent
@@ -410,14 +468,17 @@ def _order_readback(intent: PaperIntent, data: Json) -> dict[str, Json]:
         if order.get("filled_avg_price") is None
         else _money(order, "filled_avg_price")
     )
+    filled_number = parse_money(filled)
     if (
-        (filled != "0" and filled != str(intent.quantity))
+        not 0 <= filled_number <= intent.quantity
+        or filled_number != filled_number.to_integral_value()
         or (filled == "0" and avg is not None)
         or (
             filled != "0"
-            and (avg is None or parse_money(avg) > parse_money(intent.limit_price))
+            and (avg is None or parse_money(avg) <= 0 or not _at_limit(intent, avg))
         )
         or (state == "filled") != (filled == str(intent.quantity))
+        or (state == "partially_filled" and filled == "0")
     ):
         raise ValueError("Alpaca paper order has inconsistent whole-share fill fields")
     return {
@@ -429,6 +490,12 @@ def _order_readback(intent: PaperIntent, data: Json) -> dict[str, Json]:
         "created_at": _timestamp(order, "created_at").isoformat(),
         "updated_at": _timestamp(order, "updated_at").isoformat(),
     }
+
+
+def _at_limit(intent: PaperIntent, price: str) -> bool:
+    observed = parse_money(price)
+    limit = parse_money(intent.limit_price)
+    return observed <= limit if intent.side == "buy" else observed >= limit
 
 
 def dispatch(
@@ -452,6 +519,16 @@ def dispatch(
     if _asset(http, intent.instrument.symbol) != intent.asset_id:
         raise ValueError("Alpaca paper asset differs from the approved asset")
     cash = _risk(http, intent, account)
+    now = _verify_dispatch_window(http, intent, approval, clock)
+    return _submit(http, ledger, events, intent, approval, cash, now, clock)
+
+
+def _verify_dispatch_window(
+    http: httpx.Client,
+    intent: PaperIntent,
+    approval: PaperApproval,
+    clock: Callable[[], datetime],
+) -> datetime:
     broker_clock = _object(_request(http, "GET", "/v2/clock"))
     now = clock()
     session = _session(http, intent.session.local_date, broker_clock, now)
@@ -467,6 +544,20 @@ def dispatch(
         raise ValueError("paper dispatch requires the approved regular market session")
     if approval.approved_at > now:
         raise ValueError("owner approval cannot be dated in the future")
+    return now
+
+
+def _submit(
+    http: httpx.Client,
+    ledger: SQLiteLedger,
+    events: tuple[AuditEvent, ...],
+    intent: PaperIntent,
+    approval: PaperApproval,
+    cash: str,
+    now: datetime,
+    clock: Callable[[], datetime],
+) -> dict[str, Json]:
+    session = intent.session
     attempt = _record(
         ledger,
         events,
@@ -673,7 +764,24 @@ def main(argv: list[str] | None = None) -> int:
         "dispatch", help="make one operator-approved paper submission"
     )
     send.add_argument("--approval-file", required=True, type=Path)
-    actions.add_parser("status", help="read back and reconcile the paper account")
+    actions.add_parser("status", help="read back and reconcile the trial")
+    portfolio_build = actions.add_parser(
+        "portfolio-prepare", help="prepare one proposed portfolio order"
+    )
+    portfolio_build.add_argument("--source", required=True, type=Path)
+    portfolio_build.add_argument("--proposal-id", required=True, type=UUID)
+    portfolio_build.add_argument("--session", required=True, type=date.fromisoformat)
+    portfolio_build.add_argument("--limit-price", required=True)
+    portfolio_build.add_argument("--quantity", required=True, type=int)
+    portfolio_send = actions.add_parser(
+        "portfolio-dispatch", help="submit one specifically approved portfolio order"
+    )
+    portfolio_send.add_argument("--approval-file", required=True, type=Path)
+    portfolio_cancel = actions.add_parser(
+        "portfolio-cancel", help="cancel one specifically approved open paper order"
+    )
+    portfolio_cancel.add_argument("--approval-file", required=True, type=Path)
+    actions.add_parser("portfolio-status", help="reconcile the full paper account")
     args = parser.parse_args(argv)
     state = args.state.resolve()
     try:
@@ -681,9 +789,15 @@ def main(argv: list[str] | None = None) -> int:
 
         if DEFAULT_STATE.is_symlink() or state != DEFAULT_STATE.resolve():
             raise ValueError("paper CLI requires its fixed private journal directory")
-        if args.operation == "dispatch" and not sys.stdin.isatty():
+        if (
+            args.operation in {"dispatch", "portfolio-dispatch", "portfolio-cancel"}
+            and not sys.stdin.isatty()
+        ):
             raise ValueError("paper dispatch requires a supervised terminal")
-        if args.operation == "prepare" and args.source.resolve().is_relative_to(state):
+        if args.operation in {
+            "prepare",
+            "portfolio-prepare",
+        } and args.source.resolve().is_relative_to(state):
             raise ValueError("the source ledger must be outside the paper state")
         whole.require_separate_state(state, PROSPECTIVE_STATE)
         if (state / ".pilot.lock").is_symlink():
@@ -715,7 +829,11 @@ def main(argv: list[str] | None = None) -> int:
             path = state / BOOK
             if path.is_symlink():
                 raise ValueError("paper ledger must be local to its state directory")
-            ledger = SQLiteLedger(path, create_schema=args.operation == "prepare")
+            ledger = (
+                SQLiteLedger.open_existing(path)
+                if args.operation.startswith("portfolio-")
+                else SQLiteLedger(path, create_schema=args.operation == "prepare")
+            )
             if args.operation == "prepare":
                 result = prepare(
                     http,
@@ -731,8 +849,45 @@ def main(argv: list[str] | None = None) -> int:
                     args.approval_file.read_bytes()
                 )
                 result = dispatch(http, ledger, approval, lambda: datetime.now(UTC))
-            else:
+            elif args.operation == "status":
                 result = status(http, ledger, datetime.now(UTC))
+            else:
+                from drift import paper_portfolio
+
+                portfolio_path = state / paper_portfolio.BOOK
+                if portfolio_path.is_symlink():
+                    raise ValueError(
+                        "paper portfolio journal must be local to its state"
+                    )
+                portfolio = None
+                if args.operation == "portfolio-prepare":
+                    portfolio = SQLiteLedger(portfolio_path)
+                elif portfolio_path.exists():
+                    portfolio = SQLiteLedger(portfolio_path, create_schema=False)
+                approval = None
+                if args.operation == "portfolio-dispatch":
+                    approval = PaperApproval.model_validate_json(
+                        args.approval_file.read_bytes()
+                    )
+                cancellation = None
+                if args.operation == "portfolio-cancel":
+                    cancellation = paper_portfolio.CancelApproval.model_validate_json(
+                        args.approval_file.read_bytes()
+                    )
+                result = paper_portfolio.run(
+                    http,
+                    ledger,
+                    portfolio,
+                    args.operation,
+                    lambda: datetime.now(UTC),
+                    source=getattr(args, "source", None),
+                    proposal_id=getattr(args, "proposal_id", None),
+                    day=getattr(args, "session", None),
+                    limit=getattr(args, "limit_price", None),
+                    quantity=getattr(args, "quantity", None),
+                    approval=approval,
+                    cancellation=cancellation,
+                )
     except (OSError, ValueError, LedgerIntegrityError) as error:
         print(error, file=sys.stderr)
         return 2

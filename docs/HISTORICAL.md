@@ -156,3 +156,39 @@ pricing continues to offset declining volumes. [Microsoft's January 30
 release](https://www.microsoft.com/en-us/investor/earnings/fy-2024-q2/press-release-webcast)
 and [Linde's October 26 filing](https://www.sec.gov/Archives/edgar/data/1707925/000165495423013397/lin_ex991.htm)
 provide the original disclosures.
+
+A separate December 9 scripted rehearsal added the March 2022 oil supply shock
+and March 2023 bank stress. It tested whether issuer evidence and the economic
+channel changed an event-driven allocation. The first pass retained three
+stale-news citation refusals. A citation-corrected diagnostic completed all ten
+arms with 30 seals and six fills. In oil, the smaller research-based XOM
+allocation earned $86.24 versus $180.75 for the larger catalyst-only allocation
+with roughly half the starting equity exposure. Its exposure-matched SPY
+control lost $48.80. In banking the research rule held cash,
+versus a $63.58 loss for the catalyst-only JPM allocation and a $26.70 gain for
+fixed partial SPY. These two observations support further testing of the rule
+under different economic channels and risk levels. The study used no new native
+model turns and left the prospective configuration fixed.
+
+The next frozen comparison ran 12 native Sol Extra High turns across those
+oil and banking dates. All 12 sealed. The dates were new to the native arms
+and the scripted control results were already known to the operator. Both
+arms used identical dated research and prices. The new lesson required a
+grounded entry valuation or an explicit evidence gap, a feasible alternative,
+and a reassessment tied to changed information.
+
+| Window | Baseline | Lesson | Cash | Fixed partial SPY | 22-close trend | SPY matched to baseline |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Oil supply shock | +144.40 bp | 0.00 bp | 0.00 bp | -84.72 bp | -122.76 bp | -80.66 bp |
+| Banking stress | +31.34 bp | 0.00 bp | 0.00 bp | +26.70 bp | 0.00 bp | +13.60 bp |
+
+The baseline bought XOM in oil and PG during banking stress. Both positions
+filled in simulation and exceeded their exposure-matched SPY controls. The
+lesson stayed entirely in cash in both windows, so its matched SPY return
+was also zero. It quantified the JPM earnings sensitivity and raised the XOM
+entry hurdle as price rose. It also passed over the profitable positions. The
+lesson used 150,918 provider-reported tokens versus 146,219 for the baseline.
+These runs support targeted valuation questions as an offline diagnostic.
+Reject the broad entry gate as a default policy on this evidence. Test a
+narrower instruction on fresh dates with predeclared exposure bands before
+changing the investor. Keep the current prospective configuration fixed.

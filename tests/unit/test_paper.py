@@ -12,6 +12,7 @@ from test_prospective_whole import START, approve, call, clock, open_book
 
 from drift import paper
 from drift.ledger.sqlite import SQLiteLedger
+from drift.manager.book import Json
 from drift.prospective import whole
 
 ACCOUNT = "7d5d4400-73d9-475a-be41-a289ed5281fb"
@@ -23,7 +24,7 @@ NOW = SESSION + timedelta(minutes=5)
 
 class FakePaper:
     def __init__(self) -> None:
-        self.payload: dict[str, object] | None = None
+        self.payload: dict[str, Json] | None = None
         self.posts = 0
         self.mode = "filled"
         self.account = ACCOUNT
@@ -32,7 +33,7 @@ class FakePaper:
         self.now = NOW
         self.requests: list[tuple[str, str]] = []
 
-    def order(self, *, accepted: bool = False) -> dict[str, object]:
+    def order(self, *, accepted: bool = False) -> dict[str, Json]:
         assert self.payload is not None
         if accepted or self.mode == "open":
             order_status, qty, avg = "new", "0", None
@@ -370,3 +371,38 @@ def test_day_order_can_expire_flat_after_restart(
     assert result["expected_cash"] == "100000"
     assert result["expected_position_qty"] == 0
     assert broker.posts == 1
+
+
+def test_portfolio_order_accepts_partial_and_canceled_remaining(
+    tmp_path: Path, sealed: tuple[Path, UUID]
+) -> None:
+    fake = FakePaper()
+    source, proposal_id = sealed
+    with httpx.Client(transport=httpx.MockTransport(fake.request)) as http:
+        journal = SQLiteLedger(tmp_path / "portfolio-partial.sqlite")
+        paper.prepare(
+            http,
+            journal,
+            source=source,
+            proposal_id=proposal_id,
+            day=SESSION.date(),
+            limit="171",
+            now=NOW,
+        )
+        intent = paper._intent(journal.verified_events()).model_copy(
+            update={"quantity": 3}
+        )
+        fake.payload = intent.order()
+        observation = fake.order() | {"status": "partially_filled", "filled_qty": "1"}
+        assert (
+            paper._order_readback(intent, paper._object(observation))["filled_qty"]
+            == "1"
+        )
+        observation["status"] = "canceled"
+        assert (
+            paper._order_readback(intent, paper._object(observation))["status"]
+            == "canceled"
+        )
+        observation["status"] = "filled"
+        with pytest.raises(ValueError, match="inconsistent"):
+            paper._order_readback(intent, paper._object(observation))
