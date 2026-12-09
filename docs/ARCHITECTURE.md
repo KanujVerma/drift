@@ -72,8 +72,8 @@ economics are related but distinct measures.
   It binds the limit order to a single paper account, session, and exact owner
   approval. It uses the same deterministic position and cash checks and
   accounting kernel. Its one-attempt journal keeps broker observations separate
-  from the prospective portfolio. The trial needs broker lifecycle evidence
-  before it qualifies as an operational capability.
+  from the prospective portfolio. The first supervised order filled and
+  reconciled after restart. Its evidence covers that isolated order.
 - The legacy evaluator engine, broader broker adapters, router, live dispatch,
   shadow, canary, promotion and study runtimes are retired. A broader connected
   implementation needs

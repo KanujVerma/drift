@@ -57,3 +57,12 @@ for reconciliation. A limit order can finish the session without filling.
 The paper journal is separate from the prospective book. Paper lifecycle
 evidence measures simulated broker behavior and routing. The documented scope
 is one isolated supervised order.
+
+## First supervised result
+
+On December 9, 2026, the approved buy of one XOM share at a $171 DAY limit
+produced one recorded submission and one simulated broker fill at $162.42.
+A fresh process read back the same fill and reconciled one share, zero open
+orders, and $99,837.58 in cash against the $100,000 opening paper balance.
+The approval was consumed. A different order requires its own approval and
+a paper account that meets the opening checks.

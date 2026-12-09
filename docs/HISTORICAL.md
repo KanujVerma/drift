@@ -75,3 +75,84 @@ The recorded comparison is in
 [evaluation/historical-replay/results.md](../evaluation/historical-replay/results.md).
 A later ten-decision check of the research block is in
 [evaluation/decision-quality/results.md](../evaluation/decision-quality/results.md).
+
+## Whole-portfolio learning
+
+For full-book comparisons, run the offline
+[whole-portfolio CLI](WHOLE_PORTFOLIO.md) with a separate book per arm.
+Use this review cycle to test one lesson at a time.
+
+1. Read sealed plans, accepted and refused decisions, fills, marks, and the
+   evidence actually visible at each review. Write down one repeatable error
+   or useful behavior, its source, a proposed instruction, and a case where
+   the rule could be wrong. Separate validation errors from investment judgment.
+2. Freeze the dates, lesson text, source eligibility, scoring and adoption
+   criteria before inference. Give both arms the same dated evidence, format
+   guidance, model, mandate, and accounting. Keep refusals in the assigned
+   denominator. The next review inherits the allocation that actually remains.
+3. Check selection, fundamental citations, catalyst mechanism, thesis
+   invalidation and portfolio allocation against the retained input. Audit
+   factual claims and calculations before scoring the prose. Keep dollars
+   and tokens separate from the quality score.
+4. Compare with cash and a predeclared SPY holding through the same books.
+   For an exposure diagnostic, multiply each arm's post-fill dollar exposure
+   at the open by SPY's return to the next open or final close. Sum those
+   dollar returns and deduct the arm's fees. Reconcile the arm's own price
+   changes and fees to its ledger NAV. This diagnostic uses contemporaneous
+   filled exposure and can use fractional SPY.
+5. Record retain, revise or reject with the measured result and the next
+   check. Retain a review aid offline if quality improves across held-out
+   windows without weaker factual accuracy or validation. Revise mixed
+   effects on development examples and freeze fresh dates. Reject changes
+   that reduce quality or weaken safety. Keep economic promotion separate
+   until materially broader evidence supports it.
+
+Keep the protocol, source receipts, original replies, reviews and ledger
+readbacks together with the results. Reuse the CLI and study inputs for
+later tests.
+
+The December 8 matched replay generated twelve native decisions across May
+2022 and July 2024. Eleven plans sealed. The lesson produced a valid cited
+alternative with a whole-share size and reassessment trigger on five of six
+dates, compared with zero of six for the current investor. The lesson lost
+less than the current investor in both windows. Cash and a fixed partial SPY
+allocation outperformed both arms. The price-only windows used reconstructed
+IEX availability and cannot establish a risk-adjusted investing edge.
+
+The offline review now states the exit-condition format enforced at staging.
+Numeric exits take a positive canonical decimal string, such as `"424"` or
+`"424.05"`, with no `text`. Narrative exits take text with no `threshold`.
+The format change addresses two observed failures. A fresh native smoke
+review with both rules explicit staged successfully. The allocation lesson
+remains experimental.
+
+The December 9 study added SEC facts and dated issuer releases to both arms,
+and tested an offline lesson about opportunity selection, operating drivers,
+catalysts, invalidation and allocation. All 12 responses sealed and produced
+14 simulated fills. The manually scored reviews earned 30 of 30 rubric points
+with the lesson and 25 of 30 without it. Catalyst explanations accounted for
+four of the five additional points. Both arms used cited non-price evidence
+and stated a fundamental or event-based invalidation condition on all six
+reviews. The lesson used 160,498 provider-reported tokens versus 160,201.
+
+| Held-out window | Baseline | Lesson | Cash | Fixed SPY | SPY matched to baseline | SPY matched to lesson |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| October 25-30, 2023 | -14.01 bp | +47.08 bp | 0.00 bp | -4.28 bp | -10.12 bp | +4.10 bp |
+| February 1-6, 2024 | +23.01 bp | +9.35 bp | 0.00 bp | +16.32 bp | +38.69 bp | +16.70 bp |
+
+The lesson exceeded its own exposure-matched SPY by 42.98 bp in October
+and trailed it by 7.35 bp in February. Its residual versus matched SPY
+improved over the baseline in both windows, while its raw return improved
+in one. The lesson held less equity at every invested open and gross
+trading fell from $10,375.16 to $8,198.36. These are four-session,
+fee-adjusted price returns using reconstructed IEX open and close data.
+Both windows center on earnings and are public historical observations.
+Keep the lesson as an offline review aid. Future economic assessment needs
+more varied windows and comparable cost and exposure controls.
+
+Examples include separating Microsoft's cloud growth from the effect of the
+Activision acquisition on its gaming results, and checking whether Linde's
+pricing continues to offset declining volumes. [Microsoft's January 30
+release](https://www.microsoft.com/en-us/investor/earnings/fy-2024-q2/press-release-webcast)
+and [Linde's October 26 filing](https://www.sec.gov/Archives/edgar/data/1707925/000165495423013397/lin_ex991.htm)
+provide the original disclosures.
