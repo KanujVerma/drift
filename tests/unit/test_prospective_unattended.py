@@ -424,6 +424,52 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     assert returns["cumulative_benchmark"] == "0.02"
 
 
+def test_report_keeps_booked_fill_and_flags_later_invalidation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = open_book(tmp_path, capsys)
+    decided = START + timedelta(minutes=1)
+    stage = approve(state, capsys, decided, [("XOM", "buy", 5)])
+    seal = call(state, capsys, "resume-stage", stage, *clock(decided))
+    fill_at = decided + timedelta(minutes=1)
+    trade = alpaca_evidence("XOM", fill_at.isoformat(), fill_at, price="106")
+    ingest(state, capsys, items=(trade,))
+    call(state, capsys, "settle", *clock(fill_at))
+    corrected_at = fill_at + timedelta(minutes=1)
+    notice = evidence("XOM", "research", corrected_at).model_copy(
+        update={
+            "kind": "news",
+            "source_label": "alpaca-trade-invalidation",
+            "evidence_id": f"alpaca:trade-invalid:{trade.evidence_id}:canceled",
+        }
+    )
+    ingest(state, capsys, items=(notice,))
+    morning = scheduled._morning_report(
+        state, START.date(), corrected_at, seal["seal_hash"]
+    )
+
+    def retained_market(
+        path: Path, get_time: scheduled.DecisionClock, operation: str
+    ) -> dict[str, object]:
+        if operation == "collect-live":
+            return {"market": {}}
+        result: dict[str, object] = call(path, capsys, operation, *clock(get_time()))
+        return result
+
+    monkeypatch.setattr(scheduled, "_operation", retained_market)
+    close_at = START.replace(hour=21, minute=45)
+    close = scheduled._close(state, lambda: close_at, START.date(), (START.date(),))
+    for report in (morning, close):
+        (fill,) = cast(list[dict[str, Any]], report["invalidated_simulated_fills"])
+        assert fill["status"] == "filled"
+        assert fill["price_invalidated"] is True
+        assert (fill["quantity"], fill["price"], fill["fee"]) == (5, "106", "1")
+        message = str(report["owner_summary"])
+        assert message.count("source trade was later invalidated") == 1
+    assert close["status"] == "escalate_closing_valuation"
+    assert close["session_simulation_fees"] == "1"
+
+
 @pytest.mark.parametrize("case", ("valid", "canceled", "pre_split", "aborted_plan"))
 def test_weekly_learning_checks_only_decision_time_citations(
     tmp_path: Path,

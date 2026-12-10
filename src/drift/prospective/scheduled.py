@@ -33,6 +33,7 @@ from drift.manager.book import (
 from drift.manager.service import (
     ManagerError,
     PortfolioManager,
+    _invalidated_execution_proposals,
     _invalidated_trade_ids,
     _pending_executions,
     _return_ratio,
@@ -263,6 +264,9 @@ def _execution_details(
 ) -> dict[str, dict[str, Any]]:
     actions = whole.sealed_actions(events, as_of)
     pending, _ = _pending_executions(events, as_of)
+    invalidated = _invalidated_execution_proposals(
+        packet_through(events, until=as_of), events, as_of
+    )
     details = {
         leg.proposal_id: {
             "symbol": leg.symbol,
@@ -294,6 +298,7 @@ def _execution_details(
                     "price": fill["fill_price"],
                     "fee": fill["transaction_costs"],
                     "quantity": fill["quantity"],
+                    "price_invalidated": proposal_id in invalidated,
                 }
                 if fill is not None
                 else {"reasons": body["reasons"]}
@@ -305,6 +310,12 @@ def _execution_details(
 def _execution_summary(row: dict[str, Any]) -> str:
     action = f"{row['action']} {row['quantity']} {row['symbol']}"
     if row["status"] == "filled":
+        if row["price_invalidated"]:
+            return (
+                f"The {row['recorded_session']} ledger booked a simulated "
+                f"{action} at ${row['price']} with a ${row['fee']} fee. "
+                "The source trade was later invalidated. Review required."
+            )
         return f"Filled {action} at ${row['price']} per share with a ${row['fee']} fee."
     if row["status"] == "pending":
         return f"Pending simulated {action}."
@@ -419,7 +430,10 @@ def _morning_report(
                     f"Sealed {proposal.action} of {proposal.quantity} "
                     f"{proposal.symbol} shares. Target {target} shares if filled."
                 )
-            lines.append(f"{label} {proposal.thesis} {' '.join(conditions)}")
+            lines.append(
+                f"{label} {proposal.thesis} {proposal.uncertainty} "
+                f"{' '.join(conditions)}"
+            )
         lead = (
             f"Drift sealed the {day} simulation plan."
             if any(row["action"] != "hold" for row in decisions)
@@ -431,7 +445,13 @@ def _morning_report(
         if row.get("recorded_session") == day.isoformat()
     ]
     pending = [row for row in details.values() if row["status"] == "pending"]
-    lines.extend(_execution_summary(row) for row in recorded + pending)
+    corrections = [row for row in details.values() if row.get("price_invalidated")]
+    lines.extend(
+        _execution_summary(row)
+        for row in corrections
+        + [row for row in recorded if not row.get("price_invalidated")]
+        + pending
+    )
     if not pending:
         lines.append("No simulated trades await settlement.")
     return {
@@ -441,6 +461,7 @@ def _morning_report(
         "portfolio_reasoning": reasoning,
         "settlement_recorded_today": recorded,
         "pending_settlement": pending,
+        "invalidated_simulated_fills": corrections,
     }
 
 
@@ -729,6 +750,7 @@ def _close(
         if row.get("recorded_session") == day.isoformat()
     ]
     pending = [execution[proposal_id] for proposal_id in unresolved]
+    corrections = [row for row in execution.values() if row.get("price_invalidated")]
     fees = sum((Decimal(row["fee"]) for row in recorded if "fee" in row), Decimal(0))
     positions = ", ".join(
         f"{row['quantity']} {row['symbol']}" for row in report["positions"]
@@ -753,7 +775,12 @@ def _close(
         else:
             line += " Matched benchmark comparison unavailable."
         lines.append(line)
-    lines.extend(_execution_summary(row) for row in recorded + pending)
+    lines.extend(
+        _execution_summary(row)
+        for row in corrections
+        + [row for row in recorded if not row.get("price_invalidated")]
+        + pending
+    )
     if not any(row["status"] == "filled" for row in recorded):
         lines.append("No simulated fills were recorded this session.")
     if not pending:
@@ -808,6 +835,7 @@ def _close(
         "unresolved_legs": unresolved,
         "pending_settlement": pending,
         "settlement_recorded_today": recorded,
+        "invalidated_simulated_fills": corrections,
         "session_simulation_fees": str(fees),
         "returns": returns,
         "data_gaps": gaps,
