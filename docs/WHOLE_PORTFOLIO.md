@@ -1,4 +1,4 @@
-# Supervised whole-portfolio simulation v1
+# Whole-portfolio simulation v1
 
 Run this path with `python -m drift.prospective --state <separate-directory> whole`.
 It opens one local SQLite book with $10,000 of simulated cash. Its files and
@@ -188,13 +188,62 @@ order placement and scheduling are outside this CLI.
 
 ## T3 Code operation and calendar continuation
 
-Keep all reports in the designated owner conversation. The approved
-supervised start is 9:10 a.m. Central. Use the regular close plus 45 minutes for
-the closing report. On early-close days that is 12:45 p.m. Central. Keep later
-event and settlement checks independent of decision eligibility, and include
-the weekly summary in the Friday close report. Keep recurrence paused until a
-timer-originated planning run completes the claim, recovery, validation and
-supervisor review and reports the result to the owner conversation.
+Keep all reports in the designated owner conversation. The morning
+task runs at 9:10 a.m. Central. The regular-close task runs at 3:45 p.m. Central
+and skips early closes. The December 24, 2026 one-time task covers the noon
+Central close at 12:45 p.m. Central. Drift checks the retained book and the
+current NYSE calendar at dispatch. Settlement-only sessions still get settlement
+and valuation. The Friday result also reports the week's eligible sessions,
+seals, missed dates and simulated fills.
+
+Standing authorization covers routine research, included-usage inference,
+portfolio decisions, simulated execution, settlement and reporting inside the
+existing mandate. Escalate material mandate changes, consequential exceptions,
+unauthorized actions and spending issues.
+
+### Unattended command
+
+The owner conversation uses T3 Supervised mode with fresh sessions. Allow the
+fixed absolute path to `scripts/drift-simulation` with one named phase:
+`morning`, `close`, or `early-close`. Use `readback` for a bound verification
+task. The launcher accepts exactly one phase and starts with a clean environment.
+The owner's private `~/.local/share/drift/scheduled.json` binds the original
+book path and UUID, the owner thread, project, managed coordinator provider,
+and exact T3 task IDs and prompt hashes. The command requires one recent,
+native timer run with an active attempt that started in Supervised mode.
+Apply a trusted project rule so unrelated user-level command grants still
+require approval in the Drift checkout. Qualify this rule on the native T3
+caller before enabling writes.
+Manual launches, edited prompts and other books fail that check. The coordinator
+issues the matching command and relays its result in the owner conversation.
+
+The morning command collects sources and settles any previous legs before it
+freezes the review. The standalone subscription worker receives the review as
+input. It uses GPT-6.2 Sol Extra High and the qualified `driftcycle` read-only
+profile with network, shell, code mode and MCP disabled. The worker checks the
+ChatGPT sign-in and included usage before dispatch and checks quota and credits
+again at completion. Drift claims the exact request and persists it before
+inference. A repeated invocation recovers that native turn. An unresolved or
+interrupted turn escalates and retains the claim for that date.
+
+Staging checks the native trace alongside the native turn record. Drift binds
+the worker configuration, frozen review, request ID, session, turn, trace hash
+and exact reply to the stage. The stage and the seal require matching evidence.
+Unexpected actions, extra inputs, altered permissions, incomplete traces and
+unresolved turns stop before a seal can authorize simulated fills. Existing
+sealed events remain available for replay. The recorded standing authorization
+lets Drift apply the same deterministic risk checks to the exact staged plan.
+
+The close command collects, settles and marks in that order. The first output
+line gives the dated closing NAV or explains why it is unavailable. Copy that
+line verbatim and report the ledger results, missing observations, unresolved
+legs, benchmark and costs. Before changing the three live tasks, independently
+qualify the restricted T3 command, production stage and seal, failure handling,
+simulated settlement, and the NAV in the owner-visible output. Check the next
+real decision and close against the same book after activation.
+
+### Subscription and supervised recovery
+
 The two superseded v0.2 schedules are retired. On T3 Code 0.1.15, a one-time
 probe bound to the owner conversation authenticated and ran GPT-6.2 Sol Extra
 High through the [T3-managed ChatGPT connection](https://t3.codes/docs/providers-codex#connect-a-chatgpt-account)
@@ -252,22 +301,24 @@ sandbox and model. Missing local approval evidence fails recovery. It verifies
 all original pages in model-visible history, including order and SHA-256,
 and refuses unrelated tools, changed files, incomplete output and ambiguous
 sessions or replies. Unrelated tools remain blocked for an inline plan.
-Use the native session and trace hash returned by recovery when preparing the
-stage runtime receipt. Stage and supervise the exact recovered JSON.
+Use the native session and raw trace hash returned by recovery when preparing
+the stage runtime receipt. For an unstaged inline turn with a previously
+prepared notification-log receipt, refresh the trace hash from recovery. Drift
+rechecks the raw trace for a stage already recorded with the earlier receipt.
+Stage and supervise the exact recovered JSON.
 
-Recurrence requires a repeatable read authorization that stays inside the
-read-only sandbox and one complete timer-originated planning cycle against
-these checks. A session-wide approval covers additional commands and expires
-with the native session. Keep the existing supervised flow while that
-boundary remains open. The file route operates independently of any upstream
-T3 message-limit change.
+The installed T3 Supervised planner route uses a read-only sandbox and the
+exact one-time reader approval. Keep this route for supervised recovery.
+The unattended worker uses the qualified standalone profile with the frozen
+review as inline input. Its recovery checks the raw trace for shell and code-mode
+actions that can be absent from the normalized history. Keep the worker proof,
+raw trace and exact reply private in their retained host locations.
 
-While recurrence is paused, resume the original book from an active T3
-conversation. At the next authorized start, verify the interactive Codex
-subscription and quota before claiming or sending a turn. After the decision
-cutoff, read back the ledger first. Record a missed decision only for an
-eligible date without a sealed plan. Run collection and settlement, then
-mark once the completed close and its source receipts are available.
+For a supervised run, use the original book and verify the subscription and
+quota before claiming or sending a turn. After the decision cutoff, read back
+the ledger first. Report a missed decision only for an eligible date without
+a sealed plan. Run collection and settlement, then mark once the completed
+close and its source receipts are available.
 
 After the current segment's settlement tail closes, verify outstanding legs
 and assemble the complete supervisor qualification list. Each qualifying

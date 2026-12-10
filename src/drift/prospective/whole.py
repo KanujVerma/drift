@@ -50,7 +50,7 @@ from drift.manager.service import (
     _whole_coverage_available,
 )
 from drift.memory.recorder import deterministic_memory_uuid7
-from drift.prospective import native_plan, whole_market
+from drift.prospective import native_plan, native_worker, whole_market
 from drift.prospective.config import CASH, MODELS, TRADING_SYMBOLS, pilot_mandate
 from drift.prospective.file_review import AuthorityRead
 from drift.prospective.window import NY, verify_current_window
@@ -228,7 +228,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
             qualification_path=args.qualification,
         )
     manager = PortfolioManager(ledger)
-    if live and operation in {"stage", "review-stage"}:
+    if live and operation in {"stage", "stage-worker", "review-stage"}:
         verify_current_window(args.state / whole_market.CALENDAR)
     now = clock()
     review = _latest(events, PROSPECTIVE_REVIEW)
@@ -289,9 +289,18 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
                 }
             raise ValueError("the plan was aborted")
         if live and seal is None:
-            _require_native_stage_claim(stage)
             verify_current_window(args.state / whole_market.CALENDAR)
-        return _resume(ledger, manager, events, stage, approval, intent, seal, clock)
+        return _resume(
+            ledger,
+            manager,
+            events,
+            stage,
+            approval,
+            intent,
+            seal,
+            clock,
+            live_state=args.state if live else None,
+        )
     if operation == "screen":
         context = _context(manager, events, now)
         context.update(whole_market.input_receipts(events, now))
@@ -394,15 +403,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
             raise ValueError("claim requires the current unstaged review")
         if now.astimezone(NY).time() >= NATIVE_START_CUTOFF_NY:
             raise ValueError("less than 15 minutes remain before the decision cutoff")
-        receipt = (
-            json.dumps(
-                _review_output(review, packet, live=True),
-                indent=2,
-                sort_keys=True,
-                default=str,
-            )
-            + "\n"
-        ).encode()
+        receipt = _frozen_review(review, packet)
         if operation == "claim-file-turn":
             authority = (
                 AuthorityRead(thread_id=args.authority[0], item_id=args.authority[1])
@@ -431,56 +432,92 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
             now,
             model_provider=args.model_provider,
         )
-    if operation == "stage":
-        body = args.plan.read_bytes()
-        plan = PortfolioPlan.model_validate_json(body)
-        _check_plan(plan, review, mandate.allowed_symbols, live=live)
-        payload = {"review_hash": review.event_hash, "plan": model_json(plan)}
+    if operation in {"stage", "stage-worker"}:
+        if operation == "stage-worker" and not live:
+            raise ValueError("worker staging requires a source-checked live book")
+        manual = operation == "stage"
+        if manual:
+            body = args.plan.read_bytes()
+            native_worker.require_unique_json(body)
+            plan = PortfolioPlan.model_validate_json(body)
+            if live:
+                if args.runtime is None:
+                    raise ValueError("stage requires the native runtime receipt")
+                runtime = whole_market.PlanRuntime.model_validate_json(
+                    args.runtime.read_bytes()
+                )
+                _check_runtime(runtime, plan, review, now)
+            elif args.runtime is not None:
+                raise ValueError("native runtime receipts are supported by live books")
         if live:
-            if args.runtime is None:
-                raise ValueError("stage requires the native runtime receipt")
-            runtime = whole_market.PlanRuntime.model_validate_json(
-                args.runtime.read_bytes()
-            )
-            _check_runtime(runtime, plan, review, now)
-            claim = native_plan.load_claim(args.state, day)
-            if stage is None and claim is None:
-                raise ValueError("stage requires a previously claimed native turn")
-            if claim is not None:
-                if claim.review_hash != review.event_hash or (
-                    claim.session_id is not None
-                    and runtime.session_id != str(claim.session_id)
-                ):
-                    raise ValueError(
-                        "stage requires the reply to the exact claimed turn"
-                    )
-                reply = native_plan.recover_reply(args.state, day, claim)
-                if reply.session_id is not None and (
-                    runtime.session_id != str(reply.session_id)
-                    or runtime.trace_sha256 != reply.trace_sha256
-                ):
-                    raise ValueError(
-                        "stage runtime differs from the recovered file plan"
-                    )
-                if (
-                    reply.answer.encode() != body
-                    or runtime.completed_at.replace(microsecond=0) != reply.completed_at
-                ):
+            claim, reply = _recover_stage_reply(args.state, day, review, packet)
+            if manual:
+                if body != reply.answer.encode():
                     raise ValueError(
                         "stage input differs from the original native reply"
                     )
-                if reply.started_at.astimezone(NY).time() >= NATIVE_START_CUTOFF_NY:
+            else:
+                if claim.worker is None:
                     raise ValueError(
-                        "the native turn started after its 10:10 Central deadline"
+                        "unattended staging requires the standalone worker claim"
                     )
-                now = clock()
-                _require_review_session(packet, now, review.timestamp)
-                payload["native_turn_id"] = str(reply.turn_id)
-                payload["native_started_at"] = reply.started_at.isoformat()
-                payload["native_reply_sha256"] = identity_hash(reply)
-            payload["native_runtime"] = model_json(runtime)
-        elif args.runtime is not None:
-            raise ValueError("native runtime receipts are supported by live books")
+                native_worker.require_unique_json(reply.answer.encode())
+                plan = PortfolioPlan.model_validate_json(reply.answer)
+                assert reply.trace_sha256 is not None and claim.session_id is not None
+                runtime = whole_market.PlanRuntime(
+                    engine="codex",
+                    model=native_worker.MODEL,
+                    reasoning_effort=native_worker.EFFORT,
+                    session_id=str(claim.session_id),
+                    completed_at=reply.completed_at,
+                    receipt_hash=review.event_hash,
+                    plan_sha256=identity_hash(plan),
+                    trace_sha256=reply.trace_sha256,
+                )
+            now = clock()
+            _require_review_session(packet, now, review.timestamp)
+            recorded = thaw(stage.payload) if stage is not None else {}
+            legacy_inline = _legacy_inline_reply(recorded, claim, reply)
+            legacy_runtime = (
+                whole_market.PlanRuntime.model_validate_json(
+                    json.dumps(recorded["native_runtime"])
+                )
+                if legacy_inline
+                else None
+            )
+            _check_runtime_reply(
+                runtime,
+                claim,
+                reply,
+                legacy_inline=(
+                    legacy_runtime is not None
+                    and runtime.trace_sha256 == legacy_runtime.trace_sha256
+                ),
+            )
+            _check_runtime(runtime, plan, review, now)
+            if legacy_runtime is not None:
+                runtime = runtime.model_copy(
+                    update={"trace_sha256": legacy_runtime.trace_sha256}
+                )
+        _check_plan(plan, review, mandate.allowed_symbols, live=live)
+        payload = {"review_hash": review.event_hash, "plan": model_json(plan)}
+        if live:
+            assert claim is not None
+            payload.update(
+                native_runtime=model_json(runtime),
+                native_turn_id=str(reply.turn_id),
+                native_started_at=reply.started_at.isoformat(),
+                native_reply_sha256=(
+                    recorded["native_reply_sha256"]
+                    if legacy_inline
+                    else identity_hash(reply)
+                ),
+            )
+            if claim.worker is not None:
+                payload.update(
+                    native_worker_request_id=str(claim.worker.request_id),
+                    native_worker_config_sha256=identity_hash(claim.worker),
+                )
         if stage is None:
             if events[-1] != review:
                 raise ValueError("review is stale; export a fresh context")
@@ -491,7 +528,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
     if stage is None or args.stage_hash != stage.event_hash:
         raise ValueError("approval must name the exact active stage hash")
     if live and args.decision == "approve":
-        _require_native_stage_claim(stage)
+        _recheck_native_stage(args.state, day, review, packet, stage)
     if not args.actor.strip() or not args.rationale.strip():
         raise ValueError("a supervisor actor and rationale are required")
     payload = {
@@ -587,9 +624,102 @@ def _open_live_decision_window(
     )
 
 
-def _require_native_stage_claim(stage: AuditEvent) -> None:
-    if "native_reply_sha256" not in thaw(stage.payload):
+def _frozen_review(review: AuditEvent, packet: ResearchPacket) -> bytes:
+    return (
+        json.dumps(
+            _review_output(review, packet, live=True),
+            indent=2,
+            sort_keys=True,
+            default=str,
+        )
+        + "\n"
+    ).encode()
+
+
+def _recover_stage_reply(
+    state: Path, day: date, review: AuditEvent, packet: ResearchPacket
+) -> tuple[native_plan.TurnClaim, native_plan.TurnReply]:
+    claim = native_plan.load_claim(state, day)
+    if claim is None:
+        raise ValueError("stage requires a previously claimed native turn")
+    if claim.review_hash != review.event_hash:
+        raise ValueError("stage requires the reply to the exact claimed turn")
+    if claim.worker is not None:
+        reply = native_plan.recover_reply(
+            state, day, claim, frozen=_frozen_review(review, packet)
+        )
+    else:
+        reply = native_plan.recover_reply(state, day, claim)
+    if reply.started_at.astimezone(NY).time() >= NATIVE_START_CUTOFF_NY:
+        raise ValueError("the native turn started after its 10:10 Central deadline")
+    return claim, reply
+
+
+def _check_runtime_reply(
+    runtime: whole_market.PlanRuntime,
+    claim: native_plan.TurnClaim,
+    reply: native_plan.TurnReply,
+    *,
+    legacy_inline: bool = False,
+) -> None:
+    if (
+        runtime.session_id != str(reply.session_id or claim.session_id)
+        or (not legacy_inline and runtime.trace_sha256 != reply.trace_sha256)
+        or runtime.completed_at.replace(microsecond=0) != reply.completed_at
+    ):
+        raise ValueError("stage runtime differs from the recovered native plan")
+
+
+def _legacy_inline_reply(
+    body: dict[str, Json], claim: native_plan.TurnClaim, reply: native_plan.TurnReply
+) -> bool:
+    return (
+        claim.worker is None
+        and claim.frozen_file is None
+        and body.get("native_reply_sha256")
+        == identity_hash(reply.model_copy(update={"trace_sha256": None}))
+    )
+
+
+def _recheck_native_stage(
+    state: Path,
+    day: date,
+    review: AuditEvent,
+    packet: ResearchPacket,
+    stage: AuditEvent,
+) -> None:
+    body = thaw(stage.payload)
+    if "native_reply_sha256" not in body:
         raise ValueError("an unsealed live stage requires its native turn claim")
+    claim, reply = _recover_stage_reply(state, day, review, packet)
+    native_worker.require_unique_json(reply.answer.encode())
+    plan = PortfolioPlan.model_validate_json(reply.answer)
+    runtime = whole_market.PlanRuntime.model_validate_json(
+        json.dumps(body["native_runtime"])
+    )
+    legacy_inline = _legacy_inline_reply(body, claim, reply)
+    _check_runtime_reply(runtime, claim, reply, legacy_inline=legacy_inline)
+    _check_runtime(runtime, plan, review, stage.timestamp)
+    worker_binding = (
+        (str(claim.worker.request_id), identity_hash(claim.worker))
+        if claim.worker is not None
+        else (None, None)
+    )
+    if (
+        model_json(plan) != body.get("plan")
+        or (
+            not legacy_inline
+            and body.get("native_reply_sha256") != identity_hash(reply)
+        )
+        or body.get("native_started_at") != reply.started_at.isoformat()
+        or body.get("native_turn_id") != str(reply.turn_id)
+        or worker_binding
+        != (
+            body.get("native_worker_request_id"),
+            body.get("native_worker_config_sha256"),
+        )
+    ):
+        raise ValueError("the stage no longer binds the exact verified native reply")
 
 
 def _require_unsealed_date(
@@ -743,6 +873,8 @@ def _resume(
     intent: AuditEvent | None,
     seal: AuditEvent | None,
     clock: Callable[[], datetime],
+    *,
+    live_state: Path | None,
 ) -> dict[str, object]:
     if thaw(approval.payload)["decision"] != "approve":
         raise ValueError("the supervisor rejected the plan")
@@ -756,6 +888,8 @@ def _resume(
     day = _require_review_session(packet, now, review.timestamp)
     if WHOLE_LIVE in packet.limitations:
         _require_unsealed_date(packet, events, day)
+    if live_state is not None:
+        _recheck_native_stage(live_state, day, review, packet, stage)
     if intent is None:
         if events[-1] != approval:
             raise ValueError("approval is stale; export a fresh context")
@@ -804,6 +938,10 @@ def _resume(
     if WHOLE_LIVE in packet.limitations:
         _require_unsealed_date(packet, events, day)
     decisions = _decisions_after_intent(events, intent, plan, complete=True)
+    if live_state is not None:
+        _recheck_native_stage(live_state, day, review, packet, stage)
+        now = clock()
+        _require_review_session(packet, now, review.timestamp)
     seal = _append(
         ledger,
         events,

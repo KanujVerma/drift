@@ -125,7 +125,7 @@ def managed_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         event("task_complete"),
     ]
 
-    items = [
+    items: list[dict[str, Any]] = [
         {
             "type": "userMessage",
             "content": [
@@ -144,7 +144,13 @@ def managed_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
     ]
 
     def write_history() -> None:
-        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+        prompt = response(
+            "message",
+            role="user",
+            content=[{"type": "input_text", "text": items[0]["content"][0]["text"]}],
+        )
+        delivered = [*rows[:2], prompt, *rows[2:]]
+        path.write_text("\n".join(json.dumps(row) for row in delivered) + "\n")
 
     write_history()
     thread = {
@@ -314,8 +320,13 @@ def test_exact_file_review_and_idempotent_claim(managed_review: dict[str, Any]) 
         ("changed_file", "differs from the claimed review"),
         ("extra_native_tool", "unrelated tool action"),
         ("full_access", "supervised read-only permissions"),
+        ("t3_auto", "supervised read-only permissions"),
+        ("missing_approval", "exact one-time T3 approval"),
         ("session_approval", "exact one-time T3 approval"),
         ("rewritten_cell", "unrelated tool action"),
+        ("extra_raw_request", "ambiguous raw request"),
+        ("extra_raw_instruction", "unexpected raw instruction"),
+        ("unbound_bootstrap", "unexpected raw instruction"),
         ("filtered_page", "complete exact frozen review"),
         ("duplicated_page", "missing, reordered or duplicated"),
         ("compaction", "compacted the frozen review"),
@@ -341,10 +352,39 @@ def test_file_recovery_rejects_uncertain_delivery(
                     "SET payload_json=json_set(payload_json,'$.decision',?)",
                     ("acceptForSession",),
                 )
+        case "missing_approval":
+            with sqlite3.connect(case["state"] / "userdata/statev2.sqlite") as db:
+                db.execute("DELETE FROM orchestration_v2_projection_runtime_requests")
         case "full_access":
             rows[1]["payload"]["sandbox_policy"]["type"] = "danger-full-access"
+        case "t3_auto":
+            rows[1]["payload"].update(
+                approval_policy="on-request",
+                approvals_reviewer="auto_review",
+                sandbox_policy={"type": "workspace-write"},
+                permission_profile={
+                    "network": "restricted",
+                    "file_system": {
+                        "type": "restricted",
+                        "entries": [{"access": "read"}, {"access": "write"}],
+                    },
+                },
+            )
         case "rewritten_cell":
             rows[2]["payload"]["input"] += " text('unrelated');"
+        case "extra_raw_request" | "extra_raw_instruction" | "unbound_bootstrap":
+            role = "user" if defect == "extra_raw_request" else "developer"
+            rows.insert(
+                1 if defect == "unbound_bootstrap" else 2,
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": role,
+                        "content": [{"type": "input_text", "text": "unexpected input"}],
+                    },
+                },
+            )
         case "filtered_page":
             rows[-3]["payload"]["output"] = "Page 2 read; summary only."
         case "duplicated_page":
@@ -405,6 +445,7 @@ def test_scheduled_envelope_requires_the_bound_timer_origin(
     )
     case["items"][0]["content"][0]["text"] = prompt
     case["listed"][0]["preview"] = file.native_prefix + file.marker
+    case["write_history"]()
 
     with sqlite3.connect(case["state"] / "userdata/statev2.sqlite") as db:
         db.executescript("""

@@ -34,6 +34,18 @@ _RUNNING_CELL = re.compile(
 _CELL_HEADER = re.compile(r"^Script completed\nWall time [^\n]+\nOutput:\n")
 _COMPLETE = "FROZEN REVIEW COMPLETE"
 _READ_TOOL = "t3_thread_read"
+_BOOTSTRAP_KINDS = {
+    "model.base_instructions": "harness",
+    "memories.instructions": "harness",
+    "host_skills.instructions": "skills",
+    "permissions.instructions": "harness",
+    "tools.deferred_namespaces": "tool",
+    "additional_content.t3_code_orchestration_01": "harness",
+    "additional_content.t3_code_orchestration_02": "harness",
+    "additional_content.t3_code_orchestration_03": "harness",
+    "additional_content.t3_code_runtime": "harness",
+    "additional_content.t3_code_tools": "harness",
+}
 _RUNNER = r"""
 from collections.abc import Iterable
 from hashlib import sha256
@@ -358,7 +370,10 @@ def _verify_history(
     waiting_cell = None
     reader_started = False
     authority_seen = False
-    started = completed = supervised = final_seen = False
+    started = completed = supervised = final_seen = request_seen = False
+    expected_prompt = review.native_prefix + review.prompt()
+    bootstrap: Counter[str] = Counter()
+    environment_seen = False
     for line in history:
         entry = json.loads(line)
         item = entry["payload"]
@@ -399,10 +414,78 @@ def _verify_history(
         if entry["type"] != "response_item":
             continue
         kind = item["type"]
+        if kind == "message":
+            role = item.get("role")
+            metadata = item.get("internal_chat_message_metadata_passthrough") or {}
+            kinds = metadata.get("content_item_kinds")
+            if role == "user":
+                if (
+                    not request_seen
+                    and kinds
+                    == ["agents_md.instructions", "environments.environment_context"]
+                    and metadata.get("turn_id") == turn["id"]
+                ):
+                    if environment_seen:
+                        raise ValueError(
+                            "file planning contains duplicate environment input"
+                        )
+                    environment_seen = True
+                    continue
+                if (
+                    request_seen
+                    or not started
+                    or completed
+                    or final_seen
+                    or item.get("content")
+                    != [{"type": "input_text", "text": expected_prompt}]
+                ):
+                    raise ValueError("file planning contains an ambiguous raw request")
+                request_seen = True
+            if role in {"developer", "system"} and not request_seen:
+                provenance = metadata.get("content_item_metadata") or []
+                if (
+                    role != "developer"
+                    or metadata.get("turn_id") != turn["id"]
+                    or not kinds
+                    or len(kinds) != len(provenance)
+                    or len(kinds) != len(item["content"])
+                    or any(
+                        name not in _BOOTSTRAP_KINDS
+                        or source["provenance"]["type"] != _BOOTSTRAP_KINDS[name]
+                        for name, source in zip(kinds, provenance, strict=True)
+                    )
+                ):
+                    raise ValueError(
+                        "file planning contains an unexpected raw instruction"
+                    )
+                bootstrap.update(kinds)
+                if any(
+                    count > (2 if name == "memories.instructions" else 1)
+                    for name, count in bootstrap.items()
+                ):
+                    raise ValueError(
+                        "file planning contains duplicate bootstrap instructions"
+                    )
+            if role in {"developer", "system"} and request_seen:
+                if (
+                    role != "developer"
+                    or final_seen
+                    or completed
+                    or kinds != ["exec.command_sessions"]
+                    or metadata.get("content_item_metadata")
+                    != [{"provenance": {"type": "harness", "hook": False}}]
+                    or len(parts := item["content"]) != 1
+                    or parts[0].get("type") != "input_text"
+                    or not parts[0]["text"].startswith("<command_sessions>\n")
+                    or not parts[0]["text"].endswith("</command_sessions>")
+                ):
+                    raise ValueError(
+                        "file planning contains an unexpected raw instruction"
+                    )
         if kind == "message" and item.get("phase") == "final_answer":
             if (
                 item.get("role") != "assistant"
-                or not started
+                or not request_seen
                 or completed
                 or final_seen
                 or calls
@@ -415,7 +498,7 @@ def _verify_history(
             continue
         if final_seen:
             raise ValueError("file planning used a tool after the final answer")
-        if not started or completed:
+        if not request_seen or completed:
             raise ValueError("file planning has tool actions outside its original turn")
         if kind in {"custom_tool_call", "function_call"}:
             if calls or item["status"] != "completed":
