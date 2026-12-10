@@ -192,3 +192,33 @@ These runs support targeted valuation questions as an offline diagnostic.
 Reject the broad entry gate as a default policy on this evidence. Test a
 narrower instruction on fresh dates with predeclared exposure bands before
 changing the investor. Keep the current prospective configuration fixed.
+
+The December 10 study tested a narrower instruction. It asked the investor
+to anchor valuation to the latest supplied post-release price and state
+which price would change the allocation. Both arms saw the same reconstructed
+opening prices and dated research. All four native Sol Extra High plans
+sealed. An independent review with arm labels withheld scored the baseline
+3/4 and the instruction 4/4 in each window. Both gains came from connecting
+the observed price to a business assumption. The valuation scenarios used
+illustrative earnings and multiples.
+
+| Held-out window | Baseline net P&L | Instruction net P&L | Cash | Fixed partial SPY | Baseline matched SPY | Instruction matched SPY |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| May 1–2, 2023 | -$74.42 | -$77.94 | $0.00 | -$16.86 | -$72.99 | -$35.27 |
+| November 4–5, 2024 | +$62.47 | +$84.12 | $0.00 | +$17.03 | +$62.74 | +$64.88 |
+
+May exposure dropped from 71.1% to 34.8% of starting capital. The instruction
+lost more dollars despite the lower exposure, and the exposure gap exceeded
+the predeclared comparability bound. November exposure was 63.4% and 65.4%.
+The instruction improved the residual above its own matched SPY by $19.51
+over the baseline residual. Baseline turnover was $13,450.62 across both
+windows with $9 in fill fees. The instruction turned over $10,021.13 with
+$6 in fees. The provider reported 57,687 and 57,443 tokens respectively.
+The replay uses one next-open fill window per scenario and excludes dividends
+and additional slippage.
+
+Retain the question as an offline review aid. The mixed price results and
+short windows do not support a change to the prospective investor. A future
+Friday candidate needs fresh held-out dates, the same accounting and reserved
+subscription capacity before inference. The closing report starts the evidence
+review. It does not launch historical model turns.

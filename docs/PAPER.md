@@ -157,9 +157,11 @@ position, sell and cancellation with consistent readback before considering
 standing paper authority. Use the offline tests to document the remaining
 failure paths if the broker does not produce them during necessary trades.
 
-The December 9 GET-only portfolio readback reconciled one XOM share,
-$99,837.58 broker cash and zero open orders. Both journal files retained
-their original hashes. The December 10 SPY preparation remains unsubmitted
-after reassessment. Continue with a newly justified decision and exact
-approval before the next paper order. The simulation standing authorization
-does not grant paper dispatch authority.
+The December 10 GET-only portfolio readback reconciled one XOM share at
+$162.42 basis, $2,837.58 sleeve cash and $99,837.58 broker cash. It found
+zero open orders or unresolved outcomes. Both journal files retained their
+original hashes. The existing evening review identified the changed thesis
+for the staged SPY order before its dispatch window. That preparation
+remains unsubmitted. Continue with a newly justified decision and exact
+approval before the next paper order. Standing paper authority requires a
+separate owner decision after the validation above.

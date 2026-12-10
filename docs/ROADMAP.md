@@ -45,11 +45,11 @@ fixed. Keep study changes in isolated runs with separate evidence.
 
 | Work | Next evidence |
 | --- | --- |
-| Prospective simulation | The December 9 readback retained two sealed decisions and three missed dates. Standing simulation authorization is in place. Before unattended activation, qualify the restricted T3 command and standalone worker under the [operating gate](WHOLE_PORTFOLIO.md#t3-code-operation-and-calendar-continuation). Reconcile the original settlement tail before extending the same book. |
+| Prospective simulation | The existing T3 tasks are enabled. Verify the first unattended market decision, exact worker recovery, deterministic checks, simulated settlement and owner-visible close under the [operating gate](WHOLE_PORTFOLIO.md#t3-code-operation-and-calendar-continuation). Reconcile the original settlement tail before extending the same book. |
 | Whole-portfolio historical backtesting | Keep the scripted and native replays. Compare with cash, fixed SPY, exposure-matched SPY and relevant quantitative controls. Record the limits of reconstructed availability and bar-open fills. |
-| Learning and improvement | The catalyst lesson improved explanations with mixed returns. The later valuation lesson held cash in both windows and lagged the baseline. Keep the prospective investor fixed. Use fresh dates and an exposure constraint when testing a narrower valuation lesson. Follow the retention criteria in [the historical guide](HISTORICAL.md#whole-portfolio-learning). |
-| Supervised Alpaca paper | The December 9 trial filled one XOM share at $162.42 and reconciled after restart. The staged December 10 SPY buy remains unsubmitted after its thesis triggered reassessment. Continue the [bounded portfolio rehearsal](PAPER.md#bounded-portfolio-rehearsal) with justified, exact approvals and terminal broker reconciliation. |
-| Research and opportunity discovery | Continue screening and source verification. Keep the funnel grounded in dated primary evidence and record material counter-theses, missing coverage and mandate escalations. |
+| Learning and improvement | Friday close checks for material entry repricing. The entry-price instruction improved reasoning in both held-out cases and had mixed returns. Retain it for offline review. Use fresh cases and verify the subscription reserve for the next warranted study. See the [learning results](HISTORICAL.md#whole-portfolio-learning). |
+| Supervised Alpaca paper | The sleeve reconciles. The next evidence is a justified second holding, sale and cancellation with terminal broker reconciliation. Use exact owner approvals under the [bounded portfolio rehearsal](PAPER.md#bounded-portfolio-rehearsal). |
+| Research and opportunity discovery | Keep screening and thesis review grounded in dated primary evidence. Add an event-driven check when a documented event outruns the morning and closing routines. |
 | Repository and documentation | Keep the existing CLI and ledger as the operating path. Maintain the [whole-portfolio guide](WHOLE_PORTFOLIO.md) and record study evidence in its own run artifacts. |
 
 ## Operational phases are separate decisions
@@ -64,9 +64,9 @@ fixed. Keep study changes in isolated runs with separate evidence.
   explicit real-money authorization. The figure is not permission to fund an
   account, connect, place orders or spend money.
 - **Unattended simulation:** The standing authorization applies to the existing
-  mandate and included usage. Independently verify the unattended lifecycle
-  before activation. Standing broker-paper authority remains a separate
-  decision after operational qualification.
+  mandate and included usage. Verify the first regular-market cycle on the live
+  simulation book. Standing paper authority is a separate decision after
+  supervised qualification.
 
 The exact risk thresholds, provider rights and budgets remain unset where not
 approved. The old D04 and D10 weekly-review cadence and ETF-first experimental

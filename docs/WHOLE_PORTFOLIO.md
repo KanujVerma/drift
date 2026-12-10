@@ -194,7 +194,17 @@ and skips early closes. The December 24, 2026 one-time task covers the noon
 Central close at 12:45 p.m. Central. Drift checks the retained book and the
 current NYSE calendar at dispatch. Settlement-only sessions still get settlement
 and valuation. The Friday result also reports the week's eligible sessions,
-seals, missed dates and simulated fills.
+seals, missed dates and simulated fills. Its `learning_review` checks sealed
+buy decisions against their simulated fills. It uses only price evidence cited
+in the frozen review. A fill at least 5% above the most recent cited price
+with at least $25 in additional position cost yields a replay candidate. The
+report identifies the largest such entry and links it to its ledger events.
+Missing price citations count as missing evidence. An unmarked close or
+unresolved settlement defers the review.
+
+Use a candidate to start the [isolated historical review](HISTORICAL.md#whole-portfolio-learning).
+The close checks for evidence automatically. Historical inference requires
+fresh scenarios, a frozen protocol and a subscription reserve check.
 
 Standing authorization covers routine research, included-usage inference,
 portfolio decisions, simulated execution, settlement and reporting inside the
@@ -239,8 +249,10 @@ line gives the dated closing NAV or explains why it is unavailable. Copy that
 line verbatim and report the ledger results, missing observations, unresolved
 legs, benchmark and costs. Before changing the three live tasks, independently
 qualify the restricted T3 command, production stage and seal, failure handling,
-simulated settlement, and the NAV in the owner-visible output. Check the next
-real decision and close against the same book after activation.
+simulated settlement, and the NAV in the owner-visible output. The December 9
+cutover qualified the command and enabled the existing tasks. The first
+unattended regular-market decision and close on the original book remain the
+live acceptance check. [Operating record](https://github.com/KanujVerma/drift/issues/693)
 
 ### Subscription and supervised recovery
 

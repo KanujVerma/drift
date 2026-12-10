@@ -14,9 +14,11 @@ See [architecture](ARCHITECTURE.md) for current capabilities and boundaries and
 - Combine fundamental, quantitative and thesis-driven analysis. Primary inputs
   are market data, filings, earnings, news, X and official announcements; Reddit
   is secondary. Source availability and rights are not implied by this list.
-- Use lightweight continuous monitoring, daily research and event-driven
-  reviews. Learn from outcomes and adopt validated improvements. A review is not
-  automatically a trade.
+- Use daily research and closing reconciliation. Add event-driven reviews
+  when a material development requires a faster response. Use Friday closing
+  evidence to identify hypotheses for isolated historical replay. Adopt changes
+  to the investor only after separate validation. Reviews do not grant trade
+  authority.
 - Operate with bounded autonomy. Escalate opportunities outside the mandate to
   the user with evidence and reasoning rather than expanding authority.
 - Aim for risk-adjusted outperformance of the S&P 500. This is a target, not a
@@ -31,9 +33,9 @@ See [architecture](ARCHITECTURE.md) for current capabilities and boundaries and
   A standing paper mandate and autonomous dispatch are separate owner decisions.
 - Prospective simulation uses GPT-6.2 Sol Extra High with one $10,000 simulated
   portfolio. Standing authorization covers routine operations within the
-  existing mandate and included subscription usage. Unattended activation
-  requires independent verification of the
-  [operating boundary](WHOLE_PORTFOLIO.md#t3-code-operation-and-calendar-continuation).
+  existing mandate and included subscription usage. The
+  [unattended operating boundary](WHOLE_PORTFOLIO.md#t3-code-operation-and-calendar-continuation)
+  governs scheduled decision and settlement.
   Continuous Terra/Sol comparisons are deferred.
 
 ## Not yet approved

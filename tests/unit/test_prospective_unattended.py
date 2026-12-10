@@ -14,12 +14,21 @@ from typing import Any
 from uuid import uuid7
 
 import pytest
-from test_prospective_whole import START, call, plan_document, refuse
+from test_prospective_whole import (
+    START,
+    call,
+    clock,
+    evidence,
+    ingest,
+    open_book,
+    plan_document,
+    refuse,
+)
 from test_prospective_whole_live import PRIOR, market, write_inline_trace
 from test_prospective_window import _nyse_html
 
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import identity_hash
+from drift.manager.book import FILL, identity_hash
 from drift.prospective import (
     __main__,
     native_plan,
@@ -386,6 +395,103 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     assert report["owner_summary"] == f"Closing NAV for {now.date()} is $10,000.00."
     events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
     assert report["ledger_head"] == events[-1].event_hash
+
+
+def test_weekly_learning_checks_only_decision_time_citations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = open_book(tmp_path, capsys)
+    observed = START + timedelta(seconds=10)
+    reference = evidence("XOM", "trade", observed, price="100")
+    pg_reference = evidence("PG", "trade", observed, price="100")
+    ingest(state, capsys, items=(reference, pg_reference))
+    decision_time = START + timedelta(minutes=1)
+    review = call(state, capsys, "context", *clock(decision_time))
+    decision = plan_document(
+        review, [("XOM", "buy", 5), ("PG", "buy", 5), ("CAT", "buy", 5)]
+    )
+    decision["actions"][0]["proposal"]["evidence_ids"].append(reference.evidence_id)
+    decision["actions"][1]["proposal"]["evidence_ids"].append(pg_reference.evidence_id)
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(decision))
+    stage = call(state, capsys, "stage", str(path), *clock(decision_time))
+    call(
+        state,
+        capsys,
+        "review-stage",
+        stage["stage_hash"],
+        "--actor",
+        "fixture",
+        "--decision",
+        "approve",
+        "--rationale",
+        "Replay the complete plan.",
+        *clock(decision_time),
+    )
+    sealed = call(
+        state, capsys, "resume-stage", stage["stage_hash"], *clock(decision_time)
+    )
+
+    next_open = START + timedelta(days=1)
+    ingest(
+        state,
+        capsys,
+        items=(
+            evidence("XOM", "trade", next_open, price="106"),
+            evidence("PG", "trade", next_open, price="104"),
+            evidence("CAT", "trade", next_open, price="150"),
+        ),
+    )
+    call(state, capsys, "settle", *clock(next_open))
+    events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
+    fills = [event for event in events if event.event_type == FILL]
+    assert len(fills) == 3
+
+    report = scheduled._weekly_learning(events, fills, next_open)
+    assert report["buy_fills"] == 3
+    assert report["entries_with_cited_prices"] == 2
+    assert report["material_repricing_candidates"] == 1
+    assert report["status"] == "held_out_replay_candidate"
+    entry = report["largest_entry"]
+    assert isinstance(entry, dict)
+    assert entry["seal_hash"] == sealed["seal_hash"]
+    assert entry["price_evidence_id"] == reference.evidence_id
+    assert entry["difference_usd"] == "30"
+    assert scheduled._weekly_learning(events, [], next_open)["status"] == (
+        "insufficient_evidence"
+    )
+
+    friday = (START + timedelta(days=3)).replace(hour=21, minute=0)
+    report_time = friday + timedelta(minutes=45)
+
+    def no_live_collection(
+        path: Path, get_time: scheduled.DecisionClock, operation: str
+    ) -> dict[str, object]:
+        if operation == "collect-live":
+            return {"market": {"status": "retained synthetic prices"}}
+        result: dict[str, object] = call(path, capsys, operation, *clock(get_time()))
+        return result
+
+    monkeypatch.setattr(scheduled, "_operation", no_live_collection)
+    pending = scheduled._close(
+        state, lambda: report_time, friday.date(), (START.date(),)
+    )
+    assert pending["status"] == "escalate_closing_valuation"
+    assert pending["learning_review"] == {"status": "awaiting_complete_close"}
+
+    ingest(
+        state,
+        capsys,
+        items=tuple(
+            evidence(symbol, "close", friday, price=price)
+            for symbol, price in (("XOM", "106"), ("PG", "104"), ("CAT", "150"))
+        ),
+    )
+    closed = scheduled._close(
+        state, lambda: report_time, friday.date(), (START.date(),)
+    )
+    assert closed["owner_summary"] == f"Closing NAV for {friday.date()} is $9,997.00."
+    assert closed["learning_review"] == report
 
 
 def test_t3_origin_rejects_manual_approvals_and_full_access(tmp_path: Path) -> None:
