@@ -28,6 +28,7 @@ VERSION = "0.175.0"
 BINARY_SHA256: Final = (
     "6cfdeff82cf52e5495ccb87d4a319c212f8e1f547c80eb085fba5845598a28b8"
 )
+BOOTSTRAP_SHA256 = "9ed805cc8a5272c83babb5db6176435bc6a880d73f1ab685e32be58ab27f3a0a"
 FEATURES_DISABLED = (
     "code_mode_host",
     "shell_tool",
@@ -60,6 +61,7 @@ class WorkerConfiguration(FrozenModel):
     ] = BINARY_SHA256
     review_sha256: SHA256Hash
     instructions_sha256: SHA256Hash
+    bootstrap_sha256: SHA256Hash
     disabled_mcp_servers: tuple[str, ...]
 
     def prompt(self, frozen: bytes) -> bytes:
@@ -121,6 +123,7 @@ def configuration(cwd: Path, request_id: UUID, frozen: bytes) -> WorkerConfigura
         instructions_sha256=hashlib.sha256(
             (folder / "AGENTS.md").read_bytes().strip()
         ).hexdigest(),
+        bootstrap_sha256=BOOTSTRAP_SHA256,
         disabled_mcp_servers=names,
     )
 
@@ -423,6 +426,7 @@ def _verify_trace(
 ) -> None:
     phase = "before"
     contexts = settings_count = requests = instructions = 0
+    bootstrap: list[dict[str, Any]] = []
     session_meta: dict[str, Any] | None = None
     for row in rows:
         kind, item = row["type"], row["payload"]
@@ -506,11 +510,24 @@ def _verify_trace(
                 raise ValueError(f"unexpected native planner event: {event}")
         elif kind == "response_item":
             message = item["type"]
-            if message in {"reasoning", "additional_tools"}:
+            role = item.get("role")
+            if message == "additional_tools" or (
+                message == "message" and role in {"developer", "system"}
+            ):
+                if requests or phase not in {"before", "running"}:
+                    raise ValueError("native trace contains a late planner instruction")
+                bootstrap.append(
+                    {
+                        key: item[key]
+                        for key in ("type", "role", "content", "tools")
+                        if key in item
+                    }
+                )
+                continue
+            if message == "reasoning":
                 continue
             if message != "message" or phase != "running":
                 raise ValueError("native trace contains an unexpected planner action")
-            role = item.get("role")
             if role == "user":
                 meta = item.get("internal_chat_message_metadata_passthrough") or {}
                 kinds = meta.get("content_item_kinds")
@@ -566,5 +583,14 @@ def _verify_trace(
             raise ValueError(f"unexpected native planner trace record: {kind}")
     if session_meta is None or phase != "complete" or requests != 1 or contexts != 1:
         raise ValueError("native planner trace is incomplete")
-    if config is not None and (settings_count != 1 or instructions != 1):
-        raise ValueError("native planner settings are missing or ambiguous")
+    if config is not None:
+        if settings_count != 1 or instructions != 1:
+            raise ValueError("native planner settings are missing or ambiguous")
+        canonical = json.dumps(
+            bootstrap, sort_keys=True, separators=(",", ":")
+        ).encode()
+        if (
+            config.bootstrap_sha256 != BOOTSTRAP_SHA256
+            or hashlib.sha256(canonical).hexdigest() != config.bootstrap_sha256
+        ):
+            raise ValueError("native planner bootstrap instructions changed")

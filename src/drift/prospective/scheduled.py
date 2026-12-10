@@ -16,9 +16,10 @@ from typing import Any, Literal, cast
 from uuid import uuid7
 
 from drift.domain.common import UUID7, FrozenModel, NonBlankStr, SHA256Hash
+from drift.domain.events import AuditEvent
 from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import FILL, PROSPECTIVE_REVIEW, PROSPECTIVE_SEAL, replay
+from drift.manager.book import FILL, MARK, PROSPECTIVE_REVIEW, PROSPECTIVE_SEAL, replay
 from drift.manager.service import ManagerError, _pending_executions
 from drift.prospective import native_plan, native_worker, whole, whole_market
 from drift.prospective.locking import pilot_lock
@@ -213,15 +214,27 @@ def _morning(
     return {**sealed, "settlement": settlement["execution"]}
 
 
-def _close_summary(report: dict[str, Any], day: date) -> str:
-    nav = report["net_asset_value"]
-    marked = (
+def _closing_nav(
+    report: dict[str, Any], day: date, events: tuple[AuditEvent, ...]
+) -> Decimal | None:
+    if (
         report["valuation"] in {"marked", "cash_only"}
         and report["book_session"] == day.isoformat()
-    )
-    if marked and nav is not None:
-        return f"Closing NAV for {day} is ${Decimal(nav):,.2f}."
-    return f"Closing NAV for {day} is unavailable. {report['valuation_reason']}."
+        and report["net_asset_value"] is not None
+        and any(
+            event.event_type == MARK
+            and (event.deduplication_key or "").startswith(f"mark:{day}:")
+            for event in events
+        )
+    ):
+        return Decimal(report["net_asset_value"])
+    return None
+
+
+def _close_summary(day: date, nav: Decimal | None, reason: str) -> str:
+    if nav is not None:
+        return f"Closing NAV for {day} is ${nav:,.2f}."
+    return f"Closing NAV for {day} is unavailable. {reason.rstrip('.')}."
 
 
 def _close(
@@ -247,14 +260,17 @@ def _close(
         if event.event_type == FILL
         and monday <= event.timestamp.astimezone(NY).date() <= day
     ]
-    summary = _close_summary(report, day)
+    nav = None
+    reason = "A verified mark for this session is unavailable"
+    if mark["status"] in {"marked", "duplicate"}:
+        nav = _closing_nav(report, day, events)
+    else:
+        reasons = cast(list[str], mark["reasons"])
+        if reasons:
+            reason = reasons[0]
     return {
-        "status": "reported"
-        if mark["status"] in {"marked", "duplicate"}
-        and report["net_asset_value"] is not None
-        and report["book_session"] == day.isoformat()
-        else "escalate_closing_valuation",
-        "owner_summary": summary,
+        "status": "reported" if nav is not None else "escalate_closing_valuation",
+        "owner_summary": _close_summary(day, nav, reason),
         "session": day.isoformat(),
         "seal_hash": seals.get(day),
         "missed_decision": day in decision_dates and day not in seals,
@@ -300,9 +316,14 @@ def run(
         if phase == "readback":
             report = cast(dict[str, Any], _operation(state, clock, "status")["report"])
             day = date.fromisoformat(report["book_session"])
+            nav = _closing_nav(report, day, events)
             return {
-                "status": "readback",
-                "owner_summary": _close_summary(report, day),
+                "status": "readback"
+                if nav is not None
+                else "escalate_closing_valuation",
+                "owner_summary": _close_summary(
+                    day, nav, "A verified mark for this session is unavailable"
+                ),
                 "report": report,
                 "ledger_head": events[-1].event_hash,
                 "origin": origin,

@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -169,12 +170,15 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     assert native_plan.load_claim(state, now.date()) is None
 
     frozen = (json.dumps(review, indent=2, sort_keys=True) + "\n").encode()
+    bootstrap = hashlib.sha256(b"[]").hexdigest()
+    monkeypatch.setattr(native_worker, "BOOTSTRAP_SHA256", bootstrap)
     config = native_worker.WorkerConfiguration(
         request_id=uuid7(),
         cwd=tmp_path / "planner",
         binary=tmp_path / "codex",
         review_sha256=hashlib.sha256(frozen).hexdigest(),
         instructions_sha256=hashlib.sha256(b"fixture instructions").hexdigest(),
+        bootstrap_sha256=bootstrap,
         disabled_mcp_servers=(),
     )
     prompt = config.prompt(frozen)
@@ -300,6 +304,21 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     with pytest.raises(ValueError, match="inconsistent final answer"):
         stage()
 
+    instruction = {
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "fixture extra instruction"}],
+        },
+    }
+    _write_trace(trace, rows[:6] + [instruction] + rows[6:])
+    with pytest.raises(ValueError, match="late planner instruction"):
+        stage()
+    _write_trace(trace, rows[:5] + [instruction] + rows[5:])
+    with pytest.raises(ValueError, match="bootstrap instructions changed"):
+        stage()
+
     _write_trace(trace, rows)
     stage_hash = str(stage()["stage_hash"])
     assert call(state, capsys, *command)["stage_hash"] == stage_hash
@@ -336,6 +355,21 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     assert call(state, capsys, "resume-stage", stage_hash) == sealed
 
     now = START.replace(hour=21, minute=45)
+    monkeypatch.setattr(
+        whole_market,
+        "collect_live",
+        lambda **_: replace(
+            market(now, closed=True),
+            corporate_actions_complete=False,
+            corporate_actions_received_at=None,
+        ),
+    )
+    with pilot_lock(state):
+        refused = scheduled._close(state, lambda: now, now.date(), (now.date(),))
+    assert refused["status"] == "escalate_closing_valuation"
+    assert "is unavailable" in str(refused["owner_summary"])
+    now += timedelta(seconds=10)
+
     monkeypatch.setattr(
         whole_market, "collect_live", lambda **_: market(now, closed=True)
     )
