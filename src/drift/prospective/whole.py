@@ -634,10 +634,12 @@ def _check_runtime_reply(
     runtime: whole_market.PlanRuntime,
     claim: native_plan.TurnClaim,
     reply: native_plan.TurnReply,
+    *,
+    legacy_inline: bool = False,
 ) -> None:
     if (
         runtime.session_id != str(reply.session_id or claim.session_id)
-        or runtime.trace_sha256 != reply.trace_sha256
+        or (not legacy_inline and runtime.trace_sha256 != reply.trace_sha256)
         or runtime.completed_at.replace(microsecond=0) != reply.completed_at
     ):
         raise ValueError("stage runtime differs from the recovered native plan")
@@ -659,12 +661,14 @@ def _recheck_native_stage(
     runtime = whole_market.PlanRuntime.model_validate_json(
         json.dumps(body["native_runtime"])
     )
-    _check_runtime_reply(runtime, claim, reply)
+    legacy_inline = (
+        claim.worker is None
+        and claim.frozen_file is None
+        and body.get("native_reply_sha256")
+        == identity_hash(reply.model_copy(update={"trace_sha256": None}))
+    )
+    _check_runtime_reply(runtime, claim, reply, legacy_inline=legacy_inline)
     _check_runtime(runtime, plan, review, stage.timestamp)
-    hashes = {identity_hash(reply)}
-    if claim.worker is None and claim.frozen_file is None:
-        # Existing supervised stages bound the native reply before it carried a trace.
-        hashes.add(identity_hash(reply.model_copy(update={"trace_sha256": None})))
     worker_binding = (
         (str(claim.worker.request_id), identity_hash(claim.worker))
         if claim.worker is not None
@@ -672,7 +676,10 @@ def _recheck_native_stage(
     )
     if (
         model_json(plan) != body.get("plan")
-        or body.get("native_reply_sha256") not in hashes
+        or (
+            not legacy_inline
+            and body.get("native_reply_sha256") != identity_hash(reply)
+        )
         or body.get("native_started_at") != reply.started_at.isoformat()
         or body.get("native_turn_id") != str(reply.turn_id)
         or worker_binding

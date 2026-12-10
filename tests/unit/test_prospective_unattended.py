@@ -146,6 +146,26 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     now += timedelta(seconds=1)
     call(state, capsys, "collect-live")
     review = call(state, capsys, "context")
+    saved_head = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()[-1]
+    with monkeypatch.context() as before_claim:
+
+        def blocked_config(*args: Any) -> Any:
+            raise ValueError("fixture preflight refusal")
+
+        before_claim.setattr(native_worker, "configuration", blocked_config)
+        with (
+            pilot_lock(state),
+            pytest.raises(ValueError, match="fixture preflight refusal"),
+        ):
+            scheduled._morning(
+                state, lambda: now, now.date(), {"message_id": MESSAGE_ID}
+            )
+    assert (
+        SQLiteLedger.open_existing(state / whole.BOOK).verified_events()[-1]
+        == saved_head
+    )
+    assert native_plan.load_claim(state, now.date()) is None
+
     frozen = (json.dumps(review, indent=2, sort_keys=True) + "\n").encode()
     config = native_worker.WorkerConfiguration(
         request_id=uuid7(),

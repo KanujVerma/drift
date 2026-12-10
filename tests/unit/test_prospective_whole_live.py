@@ -18,6 +18,7 @@ from drift.historical.sources import TimedPriceBar
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     PROSPECTIVE_SEAL,
+    PROSPECTIVE_STAGE,
     WHOLE_MARKET,
     identity_hash,
     packet_through,
@@ -405,15 +406,34 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
         str(runtime_file),
     )
     plan_file.write_text(answer)
-    stage = call(
-        state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file)
-    )["stage_hash"]
+    with monkeypatch.context() as prior_release:
+        if model_provider == "openai":
+            original_append = whole._append
+
+            def record_legacy_stage(*args: Any) -> Any:
+                if args[2] == PROSPECTIVE_STAGE:
+                    body = args[4]
+                    body["native_reply_sha256"] = identity_hash(
+                        native_plan.TurnReply.model_validate_json(
+                            json.dumps(recovered)
+                        ).model_copy(update={"trace_sha256": None})
+                    )
+                    body["native_runtime"]["trace_sha256"] = "a" * 64
+                return original_append(*args)
+
+            prior_release.setattr(whole, "_append", record_legacy_stage)
+        stage = call(
+            state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file)
+        )["stage_hash"]
     inspected = call(state, capsys, "inspect-stage")["stage"]
-    assert inspected["native_runtime"]["trace_sha256"] == trace
-    assert inspected["native_turn_id"] == turn_id
-    assert inspected["native_reply_sha256"] == identity_hash(
-        native_plan.TurnReply.model_validate_json(json.dumps(recovered))
+    assert inspected["native_runtime"]["trace_sha256"] == (
+        "a" * 64 if model_provider == "openai" else trace
     )
+    assert inspected["native_turn_id"] == turn_id
+    expected_reply = native_plan.TurnReply.model_validate_json(json.dumps(recovered))
+    if model_provider == "openai":
+        expected_reply = expected_reply.model_copy(update={"trace_sha256": None})
+    assert inspected["native_reply_sha256"] == identity_hash(expected_reply)
     now += timedelta(seconds=1)
     call(
         state,

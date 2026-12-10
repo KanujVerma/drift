@@ -298,8 +298,11 @@ sandbox and model. Missing local approval evidence fails recovery. It verifies
 all original pages in model-visible history, including order and SHA-256,
 and refuses unrelated tools, changed files, incomplete output and ambiguous
 sessions or replies. Unrelated tools remain blocked for an inline plan.
-Use the native session and trace hash returned by recovery when preparing the
-stage runtime receipt. Stage and supervise the exact recovered JSON.
+Use the native session and raw trace hash returned by recovery when preparing
+the stage runtime receipt. For an unstaged inline turn with a previously
+prepared notification-log receipt, refresh the trace hash from recovery. Drift
+rechecks the raw trace for a stage already recorded with the earlier receipt.
+Stage and supervise the exact recovered JSON.
 
 The installed T3 Supervised planner route uses a read-only sandbox and the
 exact one-time reader approval. Keep this route for supervised recovery.

@@ -18,7 +18,7 @@ from uuid import uuid7
 from drift.domain.common import UUID7, FrozenModel, NonBlankStr, SHA256Hash
 from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import FILL, PROSPECTIVE_SEAL, replay
+from drift.manager.book import FILL, PROSPECTIVE_REVIEW, PROSPECTIVE_SEAL, replay
 from drift.manager.service import ManagerError, _pending_executions
 from drift.prospective import native_plan, native_worker, whole, whole_market
 from drift.prospective.locking import pilot_lock
@@ -128,13 +128,24 @@ def _morning(
         None,
     )
     if current_seal is not None:
-        return {"status": "already_sealed", "seal_hash": current_seal.event_hash}
+        _operation(state, clock, "collect-live")
+        settlement = _operation(state, clock, "settle")
+        return {
+            "status": "already_sealed",
+            "seal_hash": current_seal.event_hash,
+            "settlement": settlement["execution"],
+        }
     claim = native_plan.load_claim(state, day)
     if claim is None:
         if clock().astimezone(NY).time() >= whole.NATIVE_START_CUTOFF_NY:
             raise ValueError("less than 15 minutes remain before the decision cutoff")
-        _operation(state, clock, "collect-live")
-        _operation(state, clock, "settle")
+        current_review = whole._latest(events, PROSPECTIVE_REVIEW)
+        if (
+            current_review is None
+            or current_review.timestamp.astimezone(NY).date() != day
+        ):
+            _operation(state, clock, "collect-live")
+            _operation(state, clock, "settle")
         review = _operation(state, clock, "context")
         with whole_market.live_scope(state):
             events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
@@ -168,7 +179,6 @@ def _morning(
     elif inspected["abort"] is not None:
         raise ValueError("this date's planning attempt was aborted")
 
-    # Recover the stage from the original request on retries, without dispatching again.
     if inspected["stage_hash"] is None or claim is None:
         staged = _operation(state, clock, "stage-worker")
         stage_hash = staged["stage_hash"]
@@ -190,6 +200,7 @@ def _morning(
     sealed = _operation(state, clock, "resume-stage", stage_hash=stage_hash)
     if sealed["status"] != "sealed":
         return sealed
+    _operation(state, clock, "collect-live")
     settlement = _operation(state, clock, "settle")
     return {**sealed, "settlement": settlement["execution"]}
 
@@ -314,7 +325,12 @@ def run(
             )
         if phase == "morning":
             if day in packet.settlement_only_dates:
-                result: dict[str, object] = {"status": "settlement_only"}
+                _operation(state, clock, "collect-live")
+                settlement = _operation(state, clock, "settle")
+                result: dict[str, object] = {
+                    "status": "settlement_only",
+                    "settlement": settlement["execution"],
+                }
             else:
                 earliest = datetime.combine(day, time(10, 10), tzinfo=NY)
                 if now < earliest:
