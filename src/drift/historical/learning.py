@@ -752,6 +752,132 @@ def _rules(lesson: Lesson) -> dict[str, Any]:
     }
 
 
+def _experiment_description(trigger: dict[str, Any]) -> tuple[str, str]:
+    if "symbol" in trigger:
+        weakness = (
+            f"{trigger['symbol']} filled at ${trigger['simulated_fill_price']} "
+            "in simulation "
+            f"against a cited ${trigger['reference_price']}. "
+            f"The entry cost ${trigger['difference_usd']} more at the sealed size."
+        )
+        change = (
+            "The experiment asks the investor to compare the best feasible alternative "
+            "on equal dollars and identify what would reverse the choice."
+        )
+    else:
+        weakness = (
+            f"{trigger['missing_material_bridges']} of {trigger['reviewed_baselines']} "
+            "reviewed decisions lacked a quantified link from news to operating "
+            "profit or cash flow."
+        )
+        change = (
+            "The experiment asks for that calculation, the largest offset, and what "
+            "would change the allocation."
+        )
+    return weakness, change
+
+
+def _owner_summary(
+    directory: Path,
+    protocol_sha256: str,
+    protocol: dict[str, Any],
+    result: dict[str, Any],
+) -> str:
+    status = result["status"]
+    disposition = {
+        "retain": "Retained for offline research.",
+        "reject": "Rejected for offline research.",
+        "revise": "Deferred for revision.",
+        "inconclusive": "Inconclusive. The experiment ended before a usable result.",
+    }
+    verdict = (
+        "Deferred to preserve subscription headroom."
+        if status == "quota_deferred"
+        else disposition[result["disposition"]]
+    )
+    lines = [verdict, *_experiment_description(protocol["trigger"])]
+    if result.get("reason"):
+        lines.append(result["reason"])
+    grades = result.get("grades", [])
+    for index, row in enumerate(result.get("cases", [])):
+        baseline, lesson = row["baseline"], row["lesson"]
+        if baseline["refusal"] or lesson["refusal"]:
+            lines.append(f"{row['day']} ({row['category']}). A plan failed validation.")
+            continue
+        original_residual = Decimal(baseline["residual"])
+        tested_residual = Decimal(lesson["residual"])
+        line = (
+            f"{row['day']} ({row['category']}). Simulated P&L moved "
+            f"from ${Decimal(baseline['pnl']):,.2f} to ${Decimal(lesson['pnl']):,.2f}. "
+            "P&L relative to exposure-matched SPY moved "
+            f"from ${original_residual or Decimal(0):,.2f} "
+            f"to ${tested_residual or Decimal(0):,.2f} "
+            f"at exposures of ${Decimal(baseline['exposure']):,.2f} and "
+            f"${Decimal(lesson['exposure']):,.2f}."
+        )
+        if index < len(grades):
+            original = Grade.model_validate(grades[index]["baseline"])
+            tested = Grade.model_validate(grades[index]["lesson"])
+            line += f" Reasoning score {original.quality}/3 to {tested.quality}/3."
+            if not original.accurate or not tested.accurate:
+                line += (
+                    f" Factual check {'passed' if original.accurate else 'failed'} "
+                    f"for baseline and {'passed' if tested.accurate else 'failed'} "
+                    "for the lesson."
+                )
+        lines.append(line)
+    claims = []
+    completions = []
+    dates = [
+        date.fromisoformat(name.removeprefix("case-").removesuffix(".json"))
+        for name in sorted(protocol["cases"])
+    ]
+    slots = [
+        (directory / day.isoformat() / arm, day)
+        for day in dates
+        for arm in ("baseline", "lesson")
+    ]
+    slots.append((directory / "judge", dates[-1]))
+    for slot, day in slots:
+        path = native_plan.claim_path(slot, day)
+        _require_local(path)
+        claim = native_plan.load_claim(slot, day)
+        if claim is None:
+            continue
+        if claim.worker is None or claim.experiment_sha256 != protocol_sha256:
+            raise ValueError("learning usage claim differs from the frozen protocol")
+        claims.append(claim)
+        path = slot / f"plan-worker-completion-{day}.json"
+        _require_local(path)
+        if path.exists():
+            completion = native_plan.WorkerCompletion.model_validate_json(
+                path.read_bytes()
+            )
+            if completion.session_id != claim.session_id:
+                raise ValueError(
+                    "learning usage receipt differs from the claimed session"
+                )
+            completions.append(completion)
+    lines.append(
+        f"Subscription recorded {len(completions)} completed worker turns and "
+        f"{len(claims)} claimed of {len(slots)} permitted."
+    )
+    if claims and completions:
+        before = claims[0].usage_before
+        assert before is not None
+        first = ", ".join(f"{used:g}%" for used in before.used_percent)
+        last = ", ".join(
+            f"{used:g}%" for used in completions[-1].usage_after.used_percent
+        )
+        lines.append(
+            f"Reported account usage was {first} at the first claim and {last} "
+            "at the last completion, in provider window order. Usage is account-wide."
+        )
+    if result.get("limitations"):
+        lines.append(result["limitations"])
+    return "\n".join(lines)
+
+
 def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
     lesson = LESSONS.get(diagnostic.get("status", ""))
     if lesson is None:
@@ -765,7 +891,17 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
             None,
         )
     if lesson is None:
-        return {"status": diagnostic.get("status", "insufficient_evidence")}
+        status = diagnostic.get("status", "insufficient_evidence")
+        summary = (
+            "None of the simulated buys with usable cited prices crossed "
+            "the material repricing threshold."
+            if status == "no_candidate"
+            else "There were too few simulated entries with usable cited prices."
+        )
+        return {
+            "status": status,
+            "owner_summary": f"{summary} No experiment inference was requested.",
+        }
     directory = state / lesson.name
     report = directory / "report.json"
     protocol = directory / "protocol.json"
@@ -773,11 +909,19 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
     _require_local(protocol)
     if report.exists():
         finished = json.loads(report.read_bytes())
+        frozen_bytes = protocol.read_bytes()
+        protocol_hash = _digest(frozen_bytes)
+        if finished["protocol_sha256"] != protocol_hash:
+            raise ValueError("learning result differs from the frozen protocol")
         return {
             "status": "already_evaluated",
             "report": str(report),
             "outcome": finished["status"],
             "disposition": finished.get("disposition"),
+            "owner_summary": "This experiment already ran.\n"
+            + _owner_summary(
+                directory, protocol_hash, json.loads(frozen_bytes), finished
+            ),
         }
     rules = _rules(lesson)
     if not protocol.exists():
@@ -802,6 +946,11 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
             return {
                 "status": "insufficient_fresh_cases",
                 "eligible_cases": len(eligible),
+                "owner_summary": (
+                    f"Deferred the experiment. Found {len(eligible)} of 2 required "
+                    "fresh historical cases. No experiment inference was requested."
+                    "\n" + "\n".join(_experiment_description(trigger.model_dump()))
+                ),
             }
         directory.mkdir(mode=0o700, exist_ok=True)
         inputs = {}
@@ -829,10 +978,14 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
     try:
         result = _study(directory, cases, protocol_hash, lesson)
     except QuotaDeferred as error:
-        return {
+        result = {
             "status": "quota_deferred",
             "reason": str(error),
             "protocol": str(protocol),
+        }
+        return {
+            **result,
+            "owner_summary": _owner_summary(directory, protocol_hash, frozen, result),
         }
     except (OSError, ValueError, ManagerError, LedgerIntegrityError) as error:
         result = {
@@ -842,7 +995,10 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
         }
     result.update(protocol_sha256=protocol_hash, report=str(report))
     _save(report, result)
-    return result
+    return {
+        **result,
+        "owner_summary": _owner_summary(directory, protocol_hash, frozen, result),
+    }
 
 
 def main() -> int:

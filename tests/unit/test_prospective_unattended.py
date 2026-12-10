@@ -398,9 +398,109 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     )
     with pilot_lock(state):
         report = scheduled._close(state, lambda: now, now.date(), (now.date(),))
-    assert report["owner_summary"] == f"Closing NAV for {now.date()} is $10,000.00."
+    assert str(report["owner_summary"]).splitlines()[0] == (
+        f"Closing NAV for {now.date()} is $10,000.00."
+    )
+    assert report["session_simulation_fees"] == "0"
+    assert report["pending_settlement"] == []
     events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
     assert report["ledger_head"] == events[-1].event_hash
+    now += timedelta(days=1)
+    monkeypatch.setattr(
+        whole_market,
+        "collect_live",
+        lambda **_: replace(
+            market(now, closed=True),
+            benchmark_level="102",
+            benchmark_session_date=now.date(),
+        ),
+    )
+    with pilot_lock(state):
+        second_close = scheduled._close(state, lambda: now, now.date(), (now.date(),))
+    returns = cast(dict[str, Any], second_close["returns"])
+    assert returns["daily_portfolio"] == "0"
+    assert returns["daily_benchmark"] == "0.009900990099"
+    assert str(returns["daily_relative"]) == "-0.009900990099"
+    assert returns["cumulative_benchmark"] == "0.02"
+    assert "SPY companyfacts unavailable" in str(second_close["owner_summary"])
+
+    def price_only_close(at: datetime, level: str) -> None:
+        snapshot = replace(
+            market(at, closed=True),
+            benchmark_kind="price_only_substitute",
+            benchmark_level=level,
+            benchmark_session_date=at.date(),
+        )
+        monkeypatch.setattr(whole_market, "collect_live", lambda **_: snapshot)
+        with pilot_lock(state):
+            scheduled._close(state, lambda: at, at.date(), (at.date(),))
+
+    for level in ("1100", "1210"):
+        now += timedelta(days=1)
+        price_only_close(now, level)
+    now += timedelta(seconds=1)
+    monkeypatch.setattr(
+        whole_market,
+        "collect_live",
+        lambda **_: replace(
+            market(now, closed=True),
+            benchmark_level="103",
+            benchmark_session_date=now.date(),
+        ),
+    )
+    with pilot_lock(state):
+        mixed = scheduled._close(state, lambda: now, now.date(), (now.date(),))
+    returns = cast(dict[str, Any], mixed["returns"])
+    assert returns["daily_benchmark"] == "0.1"
+    assert returns["cumulative_benchmark"] == "0.03"
+    assert "price-only substitute" in returns["daily_benchmark_label"]
+    assert "S&P 500 total return" in returns["cumulative_benchmark_label"]
+
+
+def test_report_keeps_booked_fill_and_flags_later_invalidation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = open_book(tmp_path, capsys)
+    decided = START + timedelta(minutes=1)
+    stage = approve(state, capsys, decided, [("XOM", "buy", 5)])
+    seal = call(state, capsys, "resume-stage", stage, *clock(decided))
+    fill_at = decided + timedelta(minutes=1)
+    trade = alpaca_evidence("XOM", fill_at.isoformat(), fill_at, price="106")
+    ingest(state, capsys, items=(trade,))
+    call(state, capsys, "settle", *clock(fill_at))
+    corrected_at = fill_at + timedelta(minutes=1)
+    notice = evidence("XOM", "research", corrected_at).model_copy(
+        update={
+            "kind": "news",
+            "source_label": "alpaca-trade-invalidation",
+            "evidence_id": f"alpaca:trade-invalid:{trade.evidence_id}:canceled",
+        }
+    )
+    ingest(state, capsys, items=(notice,))
+    morning = scheduled._morning_report(
+        state, START.date(), corrected_at, seal["seal_hash"]
+    )
+
+    def retained_market(
+        path: Path, get_time: scheduled.DecisionClock, operation: str
+    ) -> dict[str, object]:
+        if operation == "collect-live":
+            return {"market": {}}
+        result: dict[str, object] = call(path, capsys, operation, *clock(get_time()))
+        return result
+
+    monkeypatch.setattr(scheduled, "_operation", retained_market)
+    close_at = START.replace(hour=21, minute=45)
+    close = scheduled._close(state, lambda: close_at, START.date(), (START.date(),))
+    for report in (morning, close):
+        (fill,) = cast(list[dict[str, Any]], report["invalidated_simulated_fills"])
+        assert fill["status"] == "filled"
+        assert fill["price_invalidated"] is True
+        assert (fill["quantity"], fill["price"], fill["fee"]) == (5, "106", "1")
+        message = str(report["owner_summary"])
+        assert message.count("source trade was later invalidated") == 1
+    assert close["status"] == "escalate_closing_valuation"
+    assert close["session_simulation_fees"] == "1"
 
 
 @pytest.mark.parametrize("case", ("valid", "canceled", "pre_split", "aborted_plan"))
@@ -455,6 +555,21 @@ def test_weekly_learning_checks_only_decision_time_citations(
     sealed = call(
         state, capsys, "resume-stage", stage["stage_hash"], *clock(decision_time)
     )
+    morning = cast(
+        dict[str, Any],
+        scheduled._morning_report(
+            state, START.date(), decision_time, sealed["seal_hash"]
+        ),
+    )
+    assert morning["allocation"] == {"cash": "10000", "positions": []}
+    xom = next(row for row in morning["decisions"] if row["symbol"] == "XOM")
+    assert xom["action"] == "buy"
+    assert xom["quantity"] == xom["target_shares_if_filled"] == 5
+    assert xom["settlement"]["status"] == "pending"
+    assert any(
+        row.get("price") == reference.price for row in xom["supporting_evidence"]
+    )
+    assert len(morning["pending_settlement"]) == 4
 
     next_open = START + timedelta(days=1)
     ingest(
@@ -469,6 +584,18 @@ def test_weekly_learning_checks_only_decision_time_citations(
     )
     call(state, capsys, "settle", *clock(next_open))
     after = next_open + timedelta(seconds=1)
+    morning = cast(
+        dict[str, Any],
+        scheduled._morning_report(state, next_open.date(), after, sealed["seal_hash"]),
+    )
+    xom = next(row for row in morning["decisions"] if row["symbol"] == "XOM")
+    assert xom["settlement"]["price"] == "106"
+    assert xom["settlement"]["fee"] == "1"
+    assert not morning["pending_settlement"]
+    assert {row["status"] for row in morning["settlement_recorded_today"]} == {
+        "filled",
+        "rejected",
+    }
     if case == "canceled":
         notice = evidence("XOM", "research", after).model_copy(
             update={
@@ -569,7 +696,11 @@ def test_weekly_learning_checks_only_decision_time_citations(
     closed = scheduled._close(
         state, lambda: report_time, friday.date(), (START.date(),)
     )
-    assert closed["owner_summary"] == f"Closing NAV for {friday.date()} is $9,997.00."
+    assert str(closed["owner_summary"]).splitlines()[0] == (
+        f"Closing NAV for {friday.date()} is $9,997.00."
+    )
+    assert closed["session_simulation_fees"] == "0"
+    assert closed["settlement_recorded_today"] == []
     assert closed["unresolved_legs"] == []
     assert isinstance(closed["weekly"], dict)
     assert closed["weekly"]["simulation_fill_events"] == 3
