@@ -39,9 +39,10 @@ from drift.manager.service import (
 from drift.prospective import native_plan, native_worker, whole, whole_market
 from drift.prospective.locking import pilot_lock
 from drift.prospective.trade_identity import normalize_trade_id
-from drift.prospective.window import NY, verify_current_window
+from drift.prospective.window import NY, active_window, verify_current_window
 
-type Phase = Literal["morning", "close", "early-close", "readback", "learning"]
+type CommandPhase = Literal["morning", "close", "early-close", "readback"]
+type Phase = CommandPhase | Literal["learning"]
 DecisionClock = Callable[[], datetime]
 
 
@@ -61,7 +62,7 @@ class Deployment(FrozenModel):
 
 
 def _timer_origin(
-    database: Path, deployment: Deployment, phase: Phase, now: datetime
+    database: Path, deployment: Deployment, phase: CommandPhase, now: datetime
 ) -> dict[str, str]:
     if len({binding.task_id for binding in deployment.tasks.values()}) != len(
         deployment.tasks
@@ -378,7 +379,10 @@ def _learn_after_close(
     if research.is_relative_to(state) or state.is_relative_to(research):
         raise ValueError("the periodic learning state overlaps the production book")
     with whole_market.live_scope(state):
-        calendar, _, _ = verify_current_window(state / whole_market.CALENDAR)
+        retained_window = active_window()
+        if retained_window is None:
+            raise ValueError("the retained NYSE calendar is unavailable")
+        calendar = retained_window.calendar
         if not calendar.is_session(day):
             return {"status": "exchange_closed", "session": day.isoformat()}
         if now < calendar.close(day) + timedelta(minutes=60):
@@ -482,8 +486,10 @@ def _close(
 
 
 def run(
-    deployment: Deployment, phase: Phase, database: Path, clock: DecisionClock
+    deployment: Deployment, phase: CommandPhase, database: Path, clock: DecisionClock
 ) -> dict[str, object]:
+    if phase not in {"morning", "close", "early-close", "readback"}:
+        raise ValueError("learning requires the authorized close command")
     now = clock()
     origin = _timer_origin(database, deployment, phase, now)
     state = deployment.state.resolve(strict=True)

@@ -253,7 +253,13 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _require_local(path: Path) -> None:
+    if path.resolve() != path or path.is_symlink():
+        raise ValueError("study evidence must be local to its research directory")
+
+
 def _save(path: Path, value: Any) -> Path:
+    _require_local(path)
     _immutable_write(
         path, json.dumps(value, sort_keys=True, default=str).encode() + b"\n"
     )
@@ -272,6 +278,7 @@ def _trend_prices(case: Scenario, symbol: str) -> list[tuple[datetime, Decimal]]
 def _select(cases: Path, previously_assigned: set[date]) -> list[Scenario]:
     selected: list[Scenario] = []
     for path in sorted(cases.glob("????-??-??.json")):
+        _require_local(path)
         case = Scenario.model_validate_json(path.read_bytes())
         if path.stem != case.day.isoformat():
             raise ValueError("historical case filename must match its decision date")
@@ -330,8 +337,11 @@ def _quota(worker: native_worker.WorkerSession, now: datetime) -> dict[str, Any]
 
 
 def _generate(directory: Path, day: date, protocol_hash: str, prompt: bytes) -> str:
+    _require_local(directory)
     directory.mkdir(mode=0o700, exist_ok=True)
-    _immutable_write(directory / "prompt.txt", prompt)
+    prompt_path = directory / "prompt.txt"
+    _require_local(prompt_path)
+    _immutable_write(prompt_path, prompt)
     claim = native_plan.load_claim(directory, day)
     if claim is None:
         request = uuid7()
@@ -381,8 +391,10 @@ def _whole(state: Path, at: datetime, operation: str, **kwargs: Any) -> dict[str
 
 def _review(directory: Path, case: Scenario) -> dict[str, Any]:
     path = directory / "review.json"
+    _require_local(path)
+    base = directory / "base"
+    _require_local(base / whole.BOOK)
     if not path.exists():
-        base = directory / "base"
         base.mkdir(mode=0o700, exist_ok=True)
         if not (base / whole.BOOK).exists():
             packet = _save(
@@ -457,6 +469,7 @@ def _control(case: Scenario, review: dict[str, Any], arm: str) -> dict[str, Any]
 
 def _replay(directory: Path, case: Scenario, arm: str, answer: str) -> dict[str, Any]:
     result_path = directory / f"{arm}-result.json"
+    _require_local(result_path)
     if result_path.exists():
         return cast(dict[str, Any], json.loads(result_path.read_bytes()))
     state = Path(tempfile.mkdtemp(prefix=f"{arm}-replay-", dir=directory))
@@ -592,6 +605,7 @@ def _study(
     keys: list[dict[str, str]] = []
     for case in cases:
         root = directory / case.day.isoformat()
+        _require_local(root)
         root.mkdir(mode=0o700, exist_ok=True)
         review = _review(root, case)
         evidence = review["context"]["evidence"]
@@ -697,6 +711,7 @@ def run(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if state.stat().st_mode & 0o077:
         raise ValueError("learning state must be a private local directory")
+    _require_local(state / ".pilot.lock")
     with pilot_lock(state):
         return _coordinate(state, diagnostic)
 
@@ -748,6 +763,8 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
     directory = state / lesson.name
     report = directory / "report.json"
     protocol = directory / "protocol.json"
+    _require_local(report)
+    _require_local(protocol)
     if report.exists():
         finished = json.loads(report.read_bytes())
         return {

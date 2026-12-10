@@ -10,7 +10,8 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid7
 
 import pytest
@@ -588,8 +589,13 @@ def test_weekly_learning_checks_only_decision_time_citations(
                 return friday
 
         research = tmp_path / "research"
-        production = state / whole.BOOK
-        before = production.read_bytes()
+
+        def retained_files() -> dict[Path, bytes]:
+            return {
+                path: path.read_bytes() for path in state.rglob("*") if path.is_file()
+            }
+
+        before = retained_files()
         deployment = scheduled.Deployment(
             state=state,
             book_id=events[0].entity_id,
@@ -608,14 +614,19 @@ def test_weekly_learning_checks_only_decision_time_citations(
         monkeypatch.setattr(whole_market, "is_live_open", lambda _: True)
         monkeypatch.setattr(scheduled, "_weekly_learning", lambda *_: report)
         monkeypatch.setattr(
-            scheduled, "verify_current_window", lambda _: (Calendar(), None, None)
+            scheduled, "active_window", lambda: SimpleNamespace(calendar=Calendar())
+        )
+        monkeypatch.setattr(
+            scheduled,
+            "verify_current_window",
+            lambda _: pytest.fail("the learning timer must use the retained calendar"),
         )
         monkeypatch.setattr(learning, "run", evaluate)
         result = scheduled._learn_after_close(
             deployment, state, friday + timedelta(hours=1)
         )
         assert result["status"] == "quota_deferred"
-        assert production.read_bytes() == before
+        assert retained_files() == before
 
 
 @pytest.mark.parametrize(
@@ -623,7 +634,7 @@ def test_weekly_learning_checks_only_decision_time_citations(
     (("morning", "morning"), ("close", "close"), ("learning", "close")),
 )
 def test_t3_origin_rejects_manual_approvals_and_full_access(
-    tmp_path: Path, bound_phase: scheduled.Phase, command_phase: scheduled.Phase
+    tmp_path: Path, bound_phase: scheduled.Phase, command_phase: scheduled.CommandPhase
 ) -> None:
     database = tmp_path / "t3-projection.sqlite"
     deployment = scheduled.Deployment(
@@ -711,6 +722,13 @@ def test_t3_origin_rejects_manual_approvals_and_full_access(
         == "run"
     )
     if bound_phase == "learning":
+        with pytest.raises(ValueError, match="authorized close command"):
+            scheduled.run(
+                deployment,
+                cast(scheduled.CommandPhase, "learning"),
+                database,
+                lambda: START,
+            )
         with sqlite3.connect(database) as db:
             db.execute(
                 "UPDATE orchestration_v2_projection_messages SET payload_json = ?",

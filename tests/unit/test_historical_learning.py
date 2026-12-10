@@ -110,6 +110,19 @@ def test_learning_refuses_an_existing_whole_book(tmp_path: Path) -> None:
     assert not (tmp_path / ".pilot.lock").exists()
 
 
+def test_learning_refuses_a_study_symlink_into_another_book(tmp_path: Path) -> None:
+    research = _state(tmp_path)
+    prospective = tmp_path / "prospective"
+    prospective.mkdir()
+    (prospective / whole.BOOK).write_bytes(b"original book")
+    (research / "marginal-allocation-v1").symlink_to(
+        prospective, target_is_directory=True
+    )
+    with pytest.raises(ValueError, match="study evidence must be local"):
+        learning.run(research, CANDIDATE)
+    assert list(prospective.iterdir()) == [prospective / whole.BOOK]
+
+
 def test_learning_freezes_before_inference_and_never_retests_terminal_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
