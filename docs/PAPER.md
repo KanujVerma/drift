@@ -165,3 +165,35 @@ for the staged SPY order before its dispatch window. That preparation
 remains unsubmitted. Continue with a newly justified decision and exact
 approval before the next paper order. Standing paper authority requires a
 separate owner decision after the validation above.
+
+### Proposed first standing mandate
+
+Authorize a 30-calendar-day Alpaca paper trial for the existing $3,000 USD
+sleeve. Allow one buy order per regular session in AAPL, MSFT, SPY or XOM,
+using a whole-share quantity and a DAY limit. At most one order may be working. Keep
+the existing $900 per-order and per-position caps, $1,800 gross cap, and $2,850
+equity floor. Reserve pending buy notional and check both sleeve cash and
+broker buying power. Sales and cancellations continue through exact supervised
+approval. The parked SPY preparation does not carry into this mandate.
+
+Limit a standing order to the latest same-session native seal from the
+authorized prospective book and the accepted simulated quantity. At dispatch,
+verify that the seal and cited price still apply. Limit price may not exceed the
+latest valid, cited decision-time price rounded down to a broker-valid tick.
+Escalate a changed thesis, newer seal, invalidated price, incomplete source
+coverage, trading halt, reconciliation mismatch, loss limit or unknown broker
+outcome. Use the existing prelogged attempt and client order ID for
+reconciliation. Resume only when full account activity, cash, positions and
+orders agree. Include an owner stop that blocks new submissions immediately.
+
+For this narrower authority, the relevant live check is the next justified,
+exactly approved buy through the sleeve route and its consistent terminal
+readback from a fresh process. A second symbol is necessary to claim live
+multi-position coverage. Require it only if the first standing mandate is to
+rely on that capability. Keep the offline partial-fill, sell, cancellation and
+lost-response proofs. A live sale or cancellation becomes a prerequisite if
+the owner grants standing authority for that action.
+
+Activation requires explicit approval of this narrower mandate and a verified
+dispatch gate for current seal, qualifying price and owner stop. The approved
+supervised route continues to require the operator to recheck the thesis.

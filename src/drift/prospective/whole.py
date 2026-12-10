@@ -642,7 +642,7 @@ def _recover_stage_reply(
     claim = native_plan.load_claim(state, day)
     if claim is None:
         raise ValueError("stage requires a previously claimed native turn")
-    if claim.review_hash != review.event_hash:
+    if claim.review_hash != review.event_hash or claim.experiment_sha256 is not None:
         raise ValueError("stage requires the reply to the exact claimed turn")
     if claim.worker is not None:
         reply = native_plan.recover_reply(

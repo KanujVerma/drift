@@ -52,9 +52,16 @@ class TurnClaim(FrozenModel):
         pattern=r"^scheduled-task-message:scheduled-task:[0-9a-f-]{36}:\d+:scheduled$",
         exclude_if=lambda value: value is None,
     )
+    experiment_sha256: SHA256Hash | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def check_identity(self) -> TurnClaim:
+        worker_origins = sum(
+            value is not None
+            for value in (self.timer_message_id, self.experiment_sha256)
+        )
         if (
             (self.session_id is None) == (self.frozen_file is None)
             or (
@@ -62,7 +69,7 @@ class TurnClaim(FrozenModel):
                 and self.model_provider != "openai_token_sharing"
             )
             or (self.worker is None) != (self.usage_before is None)
-            or (self.worker is None) != (self.timer_message_id is None)
+            or worker_origins != int(self.worker is not None)
             or (
                 self.worker is not None
                 and (self.session_id is None or self.model_provider != "openai")
@@ -113,6 +120,7 @@ def claim_turn(
     worker: WorkerConfiguration | None = None,
     usage_before: WorkerUsage | None = None,
     timer_message_id: str | None = None,
+    experiment_sha256: str | None = None,
 ) -> dict[str, Any]:
     path = claim_path(state, day)
     prior = load_claim(state, day)
@@ -126,6 +134,7 @@ def claim_turn(
             prior.worker,
             prior.usage_before,
             prior.timer_message_id,
+            prior.experiment_sha256,
         ) != (
             review_hash,
             session_id,
@@ -134,6 +143,7 @@ def claim_turn(
             worker,
             usage_before,
             timer_message_id,
+            experiment_sha256,
         ):
             raise ValueError("a different native turn is already claimed for this date")
         return {"status": "already_claimed", "claim": prior.model_dump(mode="json")}
@@ -146,6 +156,7 @@ def claim_turn(
         worker=worker,
         usage_before=usage_before,
         timer_message_id=timer_message_id,
+        experiment_sha256=experiment_sha256,
     )
     created = _immutable_write(path, claim.model_dump_json().encode())
     if created:

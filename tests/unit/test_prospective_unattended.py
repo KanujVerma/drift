@@ -579,7 +579,13 @@ def test_weekly_learning_checks_only_decision_time_citations(
     assert repeated["learning_review"] == report
 
 
-def test_t3_origin_rejects_manual_approvals_and_full_access(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("bound_phase", "command_phase"),
+    (("morning", "morning"), ("close", "close"), ("learning", "close")),
+)
+def test_t3_origin_rejects_manual_approvals_and_full_access(
+    tmp_path: Path, bound_phase: scheduled.Phase, command_phase: scheduled.Phase
+) -> None:
     database = tmp_path / "t3-projection.sqlite"
     deployment = scheduled.Deployment(
         state=tmp_path,
@@ -588,12 +594,17 @@ def test_t3_origin_rejects_manual_approvals_and_full_access(tmp_path: Path) -> N
         project_id="drift",
         coordinator_provider="managed",
         tasks={
-            "morning": scheduled.TaskBinding(
+            bound_phase: scheduled.TaskBinding(
                 task_id=TASK_ID,
                 prompt_sha256=hashlib.sha256(b"approved prompt").hexdigest(),
             )
         },
     )
+    if bound_phase == "learning":
+        deployment.tasks["close"] = scheduled.TaskBinding(
+            task_id="unrelated-close-timer",
+            prompt_sha256=hashlib.sha256(b"regular closing prompt").hexdigest(),
+        )
     with sqlite3.connect(database) as db:
         db.executescript("""
             CREATE TABLE scheduled_tasks (
@@ -657,16 +668,16 @@ def test_t3_origin_rejects_manual_approvals_and_full_access(tmp_path: Path) -> N
             ),
         )
     assert (
-        scheduled._timer_origin(database, deployment, "morning", START)["run_id"]
+        scheduled._timer_origin(database, deployment, command_phase, START)["run_id"]
         == "run"
     )
     with pytest.raises(ValueError, match="authorized dispatch"):
         scheduled._timer_origin(
-            database, deployment, "morning", START + timedelta(minutes=16)
+            database, deployment, command_phase, START + timedelta(minutes=16)
         )
     with sqlite3.connect(database) as db:
         db.execute(
             "UPDATE orchestration_v2_projection_threads SET runtime_mode='full-access'"
         )
     with pytest.raises(ValueError, match="one authorized, supervised T3"):
-        scheduled._timer_origin(database, deployment, "morning", START)
+        scheduled._timer_origin(database, deployment, command_phase, START)

@@ -79,6 +79,7 @@ class Order:
 class Account:
     snapshot: dict[str, Json]
     cash: Decimal
+    buying_power: Decimal
     sleeve_cash: Decimal
     lots: dict[str, int]
     bases: dict[str, Decimal]
@@ -578,6 +579,7 @@ def _snapshot(
             "last_broker_status": last_status,
         },
         cash,
+        parse_money(paper._money(account, "buying_power")),
         sleeve_cash,
         lots,
         bases,
@@ -607,6 +609,8 @@ def _risk(
             raise ValueError("paper instrument is outside the sleeve")
         if notional > MAX_ORDER:
             raise ValueError("paper sleeve order cap exceeded")
+        if intent.side == "buy" and notional > account.buying_power:
+            raise ValueError("paper account buying power is below the order limit")
         if intent.side == "buy" and (
             account.sleeve_equity <= CAPITAL - MAX_LOSS
             or sum(account.exposures.values()) + notional > MAX_GROSS

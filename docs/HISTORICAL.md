@@ -222,3 +222,69 @@ short windows do not support a change to the prospective investor. A future
 Friday candidate needs fresh held-out dates, the same accounting and reserved
 subscription capacity before inference. The closing report starts the evidence
 review. It does not launch historical model turns.
+
+### Bounded coordinator
+
+The coordinator can consume a completed Friday repricing diagnostic and
+choose two unused cases from a private pool of dated, source-checked inputs.
+It selects by date, coverage and distinct event categories before inspecting
+outcomes. A second hypothesis can be opened offline from a retained diagnosis
+of repeated catalyst materiality failures. Case preparation uses the existing
+historical prices and primary research. Bring two eligible cases before
+attempting inference.
+
+Each run freezes its trigger, case hashes, comparison instructions and
+decision rules. Both arms use the same cash book, dated context, model,
+costs and run of the existing whole-portfolio stage and settlement gates.
+The restricted native worker gets four planning slots and one separate,
+blinded grading slot. Cash, fixed partial SPY, a 22-close trend rule and
+exposure-matched SPY are the controls. Retain, revise and reject refer to
+offline research. A frozen hypothesis has one evaluation and zero automatic
+retests. A quota deferral can resume the original protocol. Completed native
+turns are recovered from their claims and receipts. An ambiguous or
+unqualified turn ends the study.
+
+The coordinator checks included ChatGPT usage before every turn. The weekly
+ceiling is 88% used and the short-window ceiling is 85% used where reported,
+with two percentage points of headroom below each ceiling. The account must
+show zero credits and ordinary usage available. The private study directory
+retains quota observations, native replies and the evaluation report.
+
+The periodic entry point uses an additional Friday timer after the regular
+close report. Bind it to the existing Supervised owner conversation using a
+fresh session and the same approved `scripts/drift-simulation close` command.
+The separate `learning` task binding in `scheduled.json` selects the
+read-only path for that timer. Set `learning_state` to the private research
+directory. The regular close binding continues to run settlement and
+reporting. A missing Friday mark or unresolved execution defers learning.
+
+### December 10 bounded experiments
+
+The equal-dollar alternative test froze JNJ April 5–6, 2023 and CAT
+October 30–31, 2024. The first baseline turn attempted a tool call. The
+restricted worker blocked it and trace validation terminated the study.
+The two assigned dates remain excluded. There is no investment comparison
+from this hypothesis.
+
+The catalyst materiality test used four native whole-book decisions and a
+separate blind review. The instruction asked for a quantified bridge to a
+comparable operating or cash-flow baseline and an observable reason to change
+the allocation. The quality score rose from 1/3 to 3/3 on the XOM case and
+from 2/3 to 3/3 on the PG case. All four passed the separate factual check.
+The XOM analysis quantified a per-barrel cash-flow sensitivity. The PG
+analysis reconciled reported and core operating income and the noncash
+impairment.
+
+| Held-out session pair | Baseline net P&L | Lesson net P&L | Cash | Partial SPY | 22-close trend | Baseline matched SPY | Lesson matched SPY |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| October 12–13, 2023 | +$11.53 | -$15.54 | $0.00 | -$15.54 | $0.00 | -$7.32 | -$15.54 |
+| January 24–25, 2024 | +$19.34 | +$17.11 | $0.00 | +$1.16 | -$9.32 | +$0.01 | +$1.00 |
+
+On the XOM window the baseline bought XOM and the lesson chose SPY.
+The lesson reduced the return above matched SPY by $18.85, beyond the
+frozen $10 loss threshold in the exposure-comparable window. In the PG
+window, the lesson held PG and added SPY. Its $1,797.65 exposure increase
+exceeded the $1,500 comparison bound. Turnover totaled $1,670.25 against
+$4,452.31 and fees totaled $2 against $3. Reject the lesson as an allocation
+instruction. Keep the reasoning observations for offline analysis, with
+one next-open-to-close observation per case and no prospective adoption.

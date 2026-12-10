@@ -41,6 +41,7 @@ class PortfolioBroker(FakePaper):
         super().__init__()
         self.trial = base
         self.cash = "99849.70"
+        self.buying_power: str | None = None
         self.portfolio_order: dict[str, Json] | None = None
         self.fills: list[dict[str, Json]] = []
         self.portfolio_positions: list[dict[str, Json]] = []
@@ -93,8 +94,12 @@ class PortfolioBroker(FakePaper):
                 | {"timestamp": BROKER_CLOCK.isoformat()},
             )
         if path == "/v2/account":
+            limits = (
+                {} if self.buying_power is None else {"buying_power": self.buying_power}
+            )
             return httpx.Response(
-                200, json=self.trial.request(request).json() | {"cash": self.cash}
+                200,
+                json=self.trial.request(request).json() | {"cash": self.cash} | limits,
             )
         if path == "/v2/positions":
             return httpx.Response(
@@ -335,6 +340,12 @@ def test_portfolio_recovers_partial_buy_cancel_and_resumes_with_sell(
         assert isinstance(digest, str)
         assert operate("portfolio-status")["prepared_order"] == prepared
         approved = approve_order(digest)
+        broker.buying_power = "0"
+        with pytest.raises(ValueError, match="paper account buying power"):
+            operate("portfolio-dispatch", approval=approved)
+        assert broker.posts == 0
+        assert operate("portfolio-status")["prepared_order"] == prepared
+        broker.buying_power = None
         with pytest.raises(ValueError, match="outcome unconfirmed"):
             operate("portfolio-dispatch", approval=approved)
         assert operate("portfolio-status")["status"] == "submission_unknown"
