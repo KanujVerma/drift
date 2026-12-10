@@ -252,13 +252,16 @@ with two percentage points of headroom below each ceiling. The account must
 show zero credits and ordinary usage available. The private study directory
 retains quota observations, native replies and the evaluation report.
 
-The periodic entry point uses an additional Friday timer after the regular
-close report. Bind it to the existing Supervised owner conversation using a
+The Friday timer runs at 5 p.m. Central after the regular close report.
+It uses the existing Supervised owner conversation with a
 fresh session and the same approved `scripts/drift-simulation close` command.
 The separate `learning` task binding in `scheduled.json` selects the
 read-only path for that timer. Set `learning_state` to the private research
 directory. The regular close binding continues to run settlement and
 reporting. A missing Friday mark or unresolved execution defers learning.
+The owner summary gives the trigger, the tested change, paired replay results,
+the research disposition, and the limits of the evidence. It reports recorded
+worker turns and account-wide subscription observations when available.
 
 ### December 10 bounded experiments
 

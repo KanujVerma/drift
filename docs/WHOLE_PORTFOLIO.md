@@ -245,15 +245,22 @@ unresolved turns stop before a seal can authorize simulated fills. Existing
 sealed events remain available for replay. The recorded standing authorization
 lets Drift apply the same deterministic risk checks to the exact staged plan.
 
-The close command collects, settles and marks in that order. The first output
-line gives the dated closing NAV or explains why it is unavailable. Copy that
-line verbatim and report the ledger results, missing observations, unresolved
-legs, benchmark and costs. Before changing the three live tasks, independently
-qualify the restricted T3 command, production stage and seal, failure handling,
-simulated settlement, and the NAV in the owner-visible output. The December 9
-cutover qualified the command and enabled the existing tasks. The first
-unattended regular-market decision and close on the original book remain the
-live acceptance check. [Operating record](https://github.com/KanujVerma/drift/issues/693)
+Relay the morning report's investment conclusion, holdings and cash, reasoning,
+cited evidence, risks and reassessment conditions. Targets describe what changes
+if a sealed trade fills. Report recorded fills and unresolved trades separately.
+Morning allocation weights use cash plus recorded cost basis.
+
+The close command collects, settles and marks in that order. Copy the first
+output line verbatim. It gives the dated closing NAV or the reason it is
+unavailable. Relay cash, holdings, returns, recorded fills and fees, unresolved
+trades, and material data gaps. Daily return requires consecutive verified
+closing marks. The benchmark comparison uses the same dates and series.
+
+The first unattended morning run on December 10 recovered the original native
+worker reply and sealed holds in SPY, MDY, MSFT and XOM. The owner report arrived
+in the bound conversation. Ledger readback confirmed zero fills and zero pending
+trades that morning. Qualify the first unattended close and Friday learning
+report from their natural timer runs. [Operating record](https://github.com/KanujVerma/drift/issues/693)
 
 ### Subscription and supervised recovery
 

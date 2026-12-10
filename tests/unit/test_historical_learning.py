@@ -98,13 +98,13 @@ def _state(root: Path) -> Path:
 
 def test_insufficient_evidence_and_fresh_cases_spend_nothing(tmp_path: Path) -> None:
     state = tmp_path / "learning"
-    assert learning.run(state, {"status": "insufficient_evidence"}) == {
-        "status": "insufficient_evidence"
-    }
-    assert learning.run(state, CANDIDATE) == {
-        "status": "insufficient_fresh_cases",
-        "eligible_cases": 0,
-    }
+    missing = learning.run(state, {"status": "insufficient_evidence"})
+    assert missing["status"] == "insufficient_evidence"
+    assert "No experiment inference was requested" in missing["owner_summary"]
+    deferred = learning.run(state, CANDIDATE)
+    assert deferred["status"] == "insufficient_fresh_cases"
+    assert deferred["eligible_cases"] == 0
+    assert "0 of 2 required fresh historical cases" in deferred["owner_summary"]
     assert not list(state.glob("*/protocol.json"))
 
 
@@ -173,7 +173,10 @@ def test_learning_freezes_before_inference_and_never_retests_terminal_result(
         )
 
     monkeypatch.setattr(learning, "_generate", fake_generate)
-    assert learning.run(state, CANDIDATE)["status"] == "quota_deferred"
+    deferred = learning.run(state, CANDIDATE)
+    assert deferred["status"] == "quota_deferred"
+    assert "allowance refused" in deferred["owner_summary"]
+    assert "0 completed worker turns" in deferred["owner_summary"]
     assert received == []
     with monkeypatch.context() as changed_gate:
         changed_gate.setattr(learning, "DOWNSIDE_TOLERANCE", Decimal("50"))
@@ -188,7 +191,10 @@ def test_learning_freezes_before_inference_and_never_retests_terminal_result(
         assert row["baseline"]["pnl"] == row["lesson"]["pnl"] == "0"
         assert row["spy"]["pnl"] == "18"
         assert row["spy"]["fees"] == "1"
-    assert learning.run(state, CANDIDATE)["status"] == "already_evaluated"
+    repeated = learning.run(state, CANDIDATE)
+    assert repeated["status"] == "already_evaluated"
+    assert result["owner_summary"] in repeated["owner_summary"]
+    assert "Reasoning score 0/3 to 0/3" in result["owner_summary"]
     assert len(received) == 5
 
 

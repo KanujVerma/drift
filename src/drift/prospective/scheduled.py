@@ -35,6 +35,7 @@ from drift.manager.service import (
     PortfolioManager,
     _invalidated_trade_ids,
     _pending_executions,
+    _return_ratio,
 )
 from drift.prospective import native_plan, native_worker, whole, whole_market
 from drift.prospective.locking import pilot_lock
@@ -174,6 +175,7 @@ def _morning(
             "status": "already_sealed",
             "seal_hash": current_seal.event_hash,
             "settlement": settlement["execution"],
+            **_morning_report(state, day, clock(), current_seal.event_hash),
         }
     claim = native_plan.load_claim(state, day)
     if claim is None:
@@ -241,10 +243,205 @@ def _morning(
         )
     sealed = _operation(state, clock, "resume-stage", stage_hash=stage_hash)
     if sealed["status"] != "sealed":
+        rejected = cast(dict[str, Any], sealed["action"])
+        reasons = ", ".join(rejected["reasons"])
+        sealed["owner_summary"] = (
+            f"Drift could not seal the {day} plan. Review required. {reasons}"
+        )
         return sealed
     _operation(state, clock, "collect-live")
     settlement = _operation(state, clock, "settle")
-    return {**sealed, "settlement": settlement["execution"]}
+    return {
+        **sealed,
+        "settlement": settlement["execution"],
+        **_morning_report(state, day, clock(), str(sealed["seal_hash"])),
+    }
+
+
+def _execution_details(
+    events: tuple[AuditEvent, ...], as_of: datetime
+) -> dict[str, dict[str, Any]]:
+    actions = whole.sealed_actions(events, as_of)
+    pending, _ = _pending_executions(events, as_of)
+    details = {
+        leg.proposal_id: {
+            "symbol": leg.symbol,
+            "action": leg.action,
+            "quantity": leg.quantity,
+            "status": "pending",
+        }
+        for leg in pending
+        if leg.proposal_id in actions
+    }
+    for event in events:
+        if event.event_type != FILL or event.timestamp > as_of:
+            continue
+        body = thaw(event.payload)
+        proposal_id = str(body["proposal_id"])
+        if proposal_id not in actions:
+            continue
+        _, leg_action = actions[proposal_id]
+        proposal = leg_action.proposal
+        fill = cast(dict[str, Any] | None, body["fill"])
+        details[proposal_id] = {
+            "symbol": proposal.symbol,
+            "action": proposal.action,
+            "quantity": proposal.quantity,
+            "status": body["status"],
+            "recorded_session": event.timestamp.astimezone(NY).date().isoformat(),
+            **(
+                {
+                    "price": fill["fill_price"],
+                    "fee": fill["transaction_costs"],
+                    "quantity": fill["quantity"],
+                }
+                if fill is not None
+                else {"reasons": body["reasons"]}
+            ),
+        }
+    return details
+
+
+def _execution_summary(row: dict[str, Any]) -> str:
+    action = f"{row['action']} {row['quantity']} {row['symbol']}"
+    if row["status"] == "filled":
+        return f"Filled {action} at ${row['price']} per share with a ${row['fee']} fee."
+    if row["status"] == "pending":
+        return f"Pending simulated {action}."
+    return f"Unfilled {action}. {' '.join(row['reasons'])}"
+
+
+def _morning_report(
+    state: Path, day: date, as_of: datetime, seal_hash: str | None = None
+) -> dict[str, object]:
+    ledger = SQLiteLedger.open_existing(state / whole.BOOK)
+    events = ledger.verified_events()
+    report = whole._object(PortfolioManager(ledger)._report_from_events(events, as_of))
+    positions = sorted(
+        cast(list[dict[str, Any]], report["positions"]),
+        key=lambda row: row["symbol"],
+    )
+    allocation = {
+        "cash": report["cash"],
+        "positions": positions,
+    }
+    cash = Decimal(str(report["cash"]))
+    basis = (
+        cash + sum(Decimal(row["cost_basis"]) for row in positions)
+        if all(row["cost_basis"] is not None for row in positions)
+        else None
+    )
+    book = [("cash", cash), *((row["symbol"], row["cost_basis"]) for row in positions)]
+    holding_text = ", ".join(f"{row['quantity']} {row['symbol']}" for row in positions)
+    lines = [f"Cash ${cash:,.2f}. Holdings {holding_text or 'none'}."]
+    if basis is not None and basis > 0:
+        weights = ", ".join(
+            f"{label} {Decimal(value) / basis:.2%}" for label, value in book
+        )
+        lines.append(f"Weights by cash plus cost basis are {weights}.")
+    details = _execution_details(events, as_of)
+    decisions: list[dict[str, Any]] = []
+    reasoning = None
+    if seal_hash is None:
+        lead = f"{day} is a settlement-only session."
+    else:
+        plan = next(
+            plan
+            for seal, plan in whole._sealed_plans(events, as_of)
+            if seal.event_hash == seal_hash
+        )
+        reasoning = plan.thesis
+        review = next(
+            event for event in events if event.event_hash == plan.receipt_hash
+        )
+        context = whole._object(thaw(review.payload)["context"])
+        reviewed_book = whole._object(context["book"])
+        before = {
+            row["symbol"]: row["quantity"]
+            for row in cast(list[dict[str, Any]], reviewed_book["holdings"])
+        }
+        citations = {
+            row.get("evidence_id", row.get("outcome_id")): row
+            for row in cast(list[dict[str, Any]], context["evidence"])
+            + cast(list[dict[str, Any]], context["decisions"])
+        }
+        for leg in whole._ordered(plan):
+            proposal = leg.proposal
+            start = before.get(proposal.symbol, 0)
+            target = start + (
+                -proposal.quantity if proposal.action == "sell" else proposal.quantity
+            )
+            outcome = details.get(str(proposal.proposal_id))
+            conditions = [
+                condition.text
+                or (
+                    f"{proposal.symbol} trades {condition.kind.removeprefix('price_')} "
+                    f"${condition.threshold}."
+                )
+                for condition in proposal.exit_conditions
+            ]
+            decisions.append(
+                {
+                    "action": proposal.action,
+                    "symbol": proposal.symbol,
+                    "quantity": proposal.quantity,
+                    "target_shares_if_filled": target,
+                    "thesis": proposal.thesis,
+                    "allocation_reasoning": proposal.allocation_reasoning,
+                    "risk": proposal.uncertainty,
+                    "reassess_when": conditions,
+                    "horizon": leg.horizon,
+                    "settlement": outcome,
+                    "supporting_evidence": [
+                        {
+                            key: citations[citation][key]
+                            for key in (
+                                "kind",
+                                "summary",
+                                "source_label",
+                                "source_url",
+                                "observed_at",
+                                "price",
+                                "price_role",
+                                "thesis",
+                                "status",
+                            )
+                            if key in citations[citation]
+                        }
+                        for citation in proposal.evidence_ids
+                    ],
+                }
+            )
+            if proposal.action == "hold":
+                label = f"Hold {start} {proposal.symbol}."
+            else:
+                label = (
+                    f"Sealed {proposal.action} of {proposal.quantity} "
+                    f"{proposal.symbol} shares. Target {target} shares if filled."
+                )
+            lines.append(f"{label} {proposal.thesis} {' '.join(conditions)}")
+        lead = (
+            f"Drift sealed the {day} simulation plan."
+            if any(row["action"] != "hold" for row in decisions)
+            else f"Drift sealed a hold for {day}. The plan calls for no trades."
+        )
+    recorded = [
+        row
+        for row in details.values()
+        if row.get("recorded_session") == day.isoformat()
+    ]
+    pending = [row for row in details.values() if row["status"] == "pending"]
+    lines.extend(_execution_summary(row) for row in recorded + pending)
+    if not pending:
+        lines.append("No simulated trades await settlement.")
+    return {
+        "owner_summary": "\n".join([lead, *lines]),
+        "allocation": allocation,
+        "decisions": decisions,
+        "portfolio_reasoning": reasoning,
+        "settlement_recorded_today": recorded,
+        "pending_settlement": pending,
+    }
 
 
 def _closing_nav(
@@ -268,6 +465,66 @@ def _close_summary(day: date, nav: Decimal | None, reason: str) -> str:
     if nav is not None:
         return f"Closing NAV for {day} is ${nav:,.2f}."
     return f"Closing NAV for {day} is unavailable. {reason.rstrip('.')}."
+
+
+def _closing_returns(
+    manager: PortfolioManager,
+    events: tuple[AuditEvent, ...],
+    day: date,
+    as_of: datetime,
+    nav: Decimal | None,
+    report: dict[str, Any],
+) -> dict[str, Any]:
+    packet = packet_through(events, until=as_of)
+    sessions = [session for session in packet.sessions if session.local_date <= day]
+    benchmark = report["benchmark_relative"]
+    cumulative = report["portfolio_return"] if nav is not None else None
+    series = (
+        benchmark["series_change"]
+        if benchmark["status"] == "available" and nav is not None
+        else None
+    )
+    returns = {
+        "daily_portfolio": None,
+        "daily_benchmark": None,
+        "daily_relative": None,
+        "cumulative_portfolio": cumulative,
+        "cumulative_benchmark": series,
+        "cumulative_relative": None,
+        "benchmark_label": benchmark.get("series_label"),
+        "benchmark_limitations": benchmark.get("limitations", []),
+        "benchmark_reason": benchmark["reason"] if series is None else None,
+        "daily_reason": "The daily return needs consecutive verified closing marks.",
+    }
+    if series is not None and cumulative is not None:
+        returns["cumulative_relative"] = Decimal(cumulative) - Decimal(series)
+    if nav is None or len(sessions) < 2 or sessions[-1].local_date != day:
+        return returns
+    previous_day = sessions[-2].local_date
+    before_open = sessions[-1].opened_at - timedelta(microseconds=1)
+    prior_events = tuple(event for event in events if event.timestamp <= before_open)
+    prior = cast(dict[str, Any], manager._report_from_events(prior_events, before_open))
+    previous_nav = _closing_nav(prior, previous_day, prior_events)
+    if previous_nav is None:
+        return returns
+    daily = _return_ratio(nav - previous_nav, previous_nav)
+    if daily is None:
+        return returns
+    returns["daily_portfolio"] = daily[0]
+    returns["daily_reason"] = None
+    prior_benchmark = prior["benchmark_relative"]
+    if (
+        series is not None
+        and prior_benchmark["status"] == "available"
+        and prior_benchmark["end_session"] == previous_day.isoformat()
+        and prior_benchmark["series_kind"] == benchmark["series_kind"]
+    ):
+        start = Decimal(prior_benchmark["end_level"])
+        matched = _return_ratio(Decimal(benchmark["end_level"]) - start, start)
+        if matched is not None:
+            returns["daily_benchmark"] = matched[0]
+            returns["daily_relative"] = Decimal(daily[0]) - Decimal(matched[0])
+    return returns
 
 
 def _weekly_learning(
@@ -384,7 +641,11 @@ def _learn_after_close(
             raise ValueError("the retained NYSE calendar is unavailable")
         calendar = retained_window.calendar
         if not calendar.is_session(day):
-            return {"status": "exchange_closed", "session": day.isoformat()}
+            return {
+                "status": "exchange_closed",
+                "session": day.isoformat(),
+                "owner_summary": f"The exchange closed on {day}. No Friday study ran.",
+            }
         if now < calendar.close(day) + timedelta(minutes=60):
             raise ValueError("learning starts after the Friday reporting window")
         ledger = SQLiteLedger.open_existing(state / whole.BOOK)
@@ -402,7 +663,15 @@ def _learn_after_close(
             or pending
             or ledger.verified_events()[-1] != events[-1]
         ):
-            return {"status": "awaiting_complete_close", "session": day.isoformat()}
+            return {
+                "status": "awaiting_complete_close",
+                "session": day.isoformat(),
+                "owner_summary": (
+                    f"Friday learning deferred for {day}. The close requires a current "
+                    "verified mark, resolved settlements and a stable ledger. "
+                    "No experiment inference was requested."
+                ),
+            }
     monday = day - timedelta(days=4)
     fills = [
         event
@@ -421,21 +690,21 @@ def _close(
     collection = _operation(state, clock, "collect-live")
     settlement = _operation(state, clock, "settle")
     mark = _operation(state, clock, "mark")
-    status = _operation(state, clock, "status")
-    report = cast(dict[str, Any], status["report"])
-    events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
+    ledger = SQLiteLedger.open_existing(state / whole.BOOK)
+    events = ledger.verified_events()
     seals = {
         event.timestamp.astimezone(NY).date(): event.event_hash
         for event in events
         if event.event_type == PROSPECTIVE_SEAL
     }
     as_of = clock()
-    pending, _ = _pending_executions(events, as_of)
-    sealed_actions = whole.sealed_actions(events, as_of) if pending else {}
+    manager = PortfolioManager(ledger)
+    report = cast(dict[str, Any], manager._report_from_events(events, as_of))
+    execution = _execution_details(events, as_of)
     unresolved = [
-        str(leg.proposal_id)
-        for leg in pending
-        if str(leg.proposal_id) in sealed_actions
+        proposal_id
+        for proposal_id, row in execution.items()
+        if row["status"] == "pending"
     ]
     monday = day - timedelta(days=day.weekday())
     week = [d for d in decision_dates if monday <= d <= day]
@@ -453,6 +722,64 @@ def _close(
         reasons = cast(list[str], mark["reasons"])
         if reasons:
             reason = reasons[0]
+    returns = _closing_returns(manager, events, day, as_of, nav, report)
+    recorded = [
+        row
+        for row in execution.values()
+        if row.get("recorded_session") == day.isoformat()
+    ]
+    pending = [execution[proposal_id] for proposal_id in unresolved]
+    fees = sum((Decimal(row["fee"]) for row in recorded if "fee" in row), Decimal(0))
+    positions = ", ".join(
+        f"{row['quantity']} {row['symbol']}" for row in report["positions"]
+    )
+    lines = [
+        _close_summary(day, nav, reason),
+        f"Cash ${Decimal(report['cash']):,.2f}. Holdings {positions or 'none'}.",
+    ]
+    for period, title in (("daily", "Daily"), ("cumulative", "Since inception")):
+        portfolio = returns[f"{period}_portfolio"]
+        benchmark = returns[f"{period}_benchmark"]
+        relative = returns[f"{period}_relative"]
+        result = (
+            f"{Decimal(portfolio):+.2%}" if portfolio is not None else "unavailable"
+        )
+        line = f"{title} return {result}."
+        if benchmark is not None and relative is not None:
+            line += (
+                f" {returns['benchmark_label']} {Decimal(benchmark):+.2%}. "
+                f"Relative return {100 * relative:+.2f} percentage points."
+            )
+        else:
+            line += " Matched benchmark comparison unavailable."
+        lines.append(line)
+    lines.extend(_execution_summary(row) for row in recorded + pending)
+    if not any(row["status"] == "filled" for row in recorded):
+        lines.append("No simulated fills were recorded this session.")
+    if not pending:
+        lines.append("No simulated trades await settlement.")
+    total_fees = Decimal(report["cumulative_simulation_transaction_costs"])
+    lines.append(
+        f"Simulated fees ${fees:,.2f} today and ${total_fees:,.2f} since inception."
+    )
+    missed = day in decision_dates and day not in seals
+    if missed:
+        lines.append("No decision sealed for this eligible session.")
+    market = cast(dict[str, Any], collection["market"])
+    gaps = []
+    if nav is None:
+        gaps.append(reason)
+    if market.get("corporate_actions_status") == "unavailable":
+        gaps.append("Corporate action coverage is unavailable.")
+    if returns["daily_reason"]:
+        gaps.append(returns["daily_reason"])
+    if returns["benchmark_reason"]:
+        gaps.append(returns["benchmark_reason"])
+    if report["system_costs"]["status"] == "unknown":
+        gaps.append("System costs are unknown.")
+    if gaps:
+        lines.append(" ".join(gap.rstrip(".") + "." for gap in gaps))
+    gaps.extend(market.get("gaps", []))
     weekly = {}
     if day.weekday() == 4:
         weekly = {
@@ -472,13 +799,18 @@ def _close(
         }
     return {
         "status": "reported" if nav is not None else "escalate_closing_valuation",
-        "owner_summary": _close_summary(day, nav, reason),
+        "owner_summary": "\n".join(lines),
         "session": day.isoformat(),
         "seal_hash": seals.get(day),
-        "missed_decision": day in decision_dates and day not in seals,
-        "inputs": collection["market"],
+        "missed_decision": missed,
+        "inputs": market,
         "settlement": settlement["execution"],
         "unresolved_legs": unresolved,
+        "pending_settlement": pending,
+        "settlement_recorded_today": recorded,
+        "session_simulation_fees": str(fees),
+        "returns": returns,
+        "data_gaps": gaps,
         "mark": mark["status"],
         "mark_reasons": mark.get("reasons"),
         "report": report,
@@ -559,6 +891,7 @@ def run(
                 result: dict[str, object] = {
                     "status": "settlement_only",
                     "settlement": settlement["execution"],
+                    **_morning_report(state, day, clock()),
                 }
             else:
                 earliest = datetime.combine(day, time(10, 10), tzinfo=NY)
