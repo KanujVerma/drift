@@ -358,7 +358,8 @@ def _verify_history(
     waiting_cell = None
     reader_started = False
     authority_seen = False
-    started = completed = supervised = final_seen = False
+    started = completed = supervised = final_seen = request_seen = False
+    expected_prompt = review.native_prefix + review.prompt()
     for line in history:
         entry = json.loads(line)
         item = entry["payload"]
@@ -399,10 +400,48 @@ def _verify_history(
         if entry["type"] != "response_item":
             continue
         kind = item["type"]
+        if kind == "message":
+            role = item.get("role")
+            metadata = item.get("internal_chat_message_metadata_passthrough") or {}
+            kinds = metadata.get("content_item_kinds")
+            if role == "user":
+                if (
+                    not request_seen
+                    and kinds
+                    == ["agents_md.instructions", "environments.environment_context"]
+                    and metadata.get("turn_id") == turn["id"]
+                ):
+                    continue
+                if (
+                    request_seen
+                    or not started
+                    or completed
+                    or final_seen
+                    or item.get("content")
+                    != [{"type": "input_text", "text": expected_prompt}]
+                ):
+                    raise ValueError("file planning contains an ambiguous raw request")
+                request_seen = True
+            if role in {"developer", "system"} and request_seen:
+                if (
+                    role != "developer"
+                    or final_seen
+                    or completed
+                    or kinds != ["exec.command_sessions"]
+                    or metadata.get("content_item_metadata")
+                    != [{"provenance": {"type": "harness", "hook": False}}]
+                    or len(parts := item["content"]) != 1
+                    or parts[0].get("type") != "input_text"
+                    or not parts[0]["text"].startswith("<command_sessions>\n")
+                    or not parts[0]["text"].endswith("</command_sessions>")
+                ):
+                    raise ValueError(
+                        "file planning contains an unexpected raw instruction"
+                    )
         if kind == "message" and item.get("phase") == "final_answer":
             if (
                 item.get("role") != "assistant"
-                or not started
+                or not request_seen
                 or completed
                 or final_seen
                 or calls
@@ -415,7 +454,7 @@ def _verify_history(
             continue
         if final_seen:
             raise ValueError("file planning used a tool after the final answer")
-        if not started or completed:
+        if not request_seen or completed:
             raise ValueError("file planning has tool actions outside its original turn")
         if kind in {"custom_tool_call", "function_call"}:
             if calls or item["status"] != "completed":
