@@ -219,27 +219,48 @@ Record a real refusal if one occurs during authorized usage. Preserve banked
 resets and avoid retries or paid fallback after refusal. Report documented
 enforcement, settings, simulated handling and live provider results separately.
 
-Keep the supervised CLI path while qualifying managed scheduling. Use the
-fresh scheduled turn to coordinate collection and freeze the review. Obtain
-the separate managed planning session's native ID, then record the exact
-prompt and provider with `claim-turn` before sending any investment input to
-that session. The scheduling turn must do no investment inference. Recover
-the original plan and verify the exact staged result in the owner conversation.
-The December 9 timer probe verified delivery. A managed idle T3 thread had
-no native session until its first turn. Codex App Server separates
-`thread/start` and `turn/start`, but the T3-managed connection does not
-expose those operations independently. A separate neutral probe recorded
-a unique request key before sending. Replaying the key in the same T3
-session located the original run, and Codex history returned its exact
-reply. The probe did not qualify a live planning turn.
+Keep the supervised CLI path while qualifying managed scheduling. A managed
+idle T3 thread allocates its native session when it first runs. For a review
+that exceeds T3's message limit, freeze the live context and durably claim a
+unique request before sending the shorter reader prompt to a dedicated,
+managed GPT-6.2 Sol Extra High thread. This path uses the installed T3 runtime.
 
-T3 thread messages are limited to 120,000 characters. The last sealed live
-review exceeded 341,000 characters even as compact JSON. T3 file attachments
-pass a path to Codex, so they do not carry the exact frozen review into native
-input. Leave recurrence paused until a supported managed handoff carries the
-full frozen review, preserves the pre-inference claim and returns the exact
-response for supervision. Verify the source revision and ledger records
-independently of task status.
+```sh
+if whole claim-file-turn --cwd "$project_root" > file-claim.json &&
+   message=$(jq -er 'select(.status == "claimed") | .message | strings | select(length > 0)' file-claim.json); then
+  printf '%s' "$message" | t3 thread send "$idle_t3_thread" -
+fi
+```
+
+The claim writes the exact frozen review to its private state directory.
+Only a new claim authorizes sending. If the send is lost or refused, inspect
+the original request and stop that date before considering later work.
+For a native timer, prepare a disabled one-time task first. Claim with
+`--timer-task-id "$scheduled_task_id"`, save the exact prompt to that task,
+check the destination and prompt, then arm it. The task ID binds T3's native
+timer envelope and the timer-originated run. The coordination turn does no
+investment inference.
+
+Approve only the claimed reader for that invocation in T3 Supervised mode.
+After the native turn completes, run
+`whole recover-turn "$decision_date" > recovered.json`.
+If a relayed planning request needs owner authorization, bind the exact source
+message with `--authority THREAD_ID ITEM_ID` when claiming. Recovery allows that
+single matching lookup and the fixed reader and its output polls. It checks
+the installed T3 host's one-time approval records and the native read-only
+sandbox and model. Missing local approval evidence fails recovery. It verifies
+all original pages in model-visible history, including order and SHA-256,
+and refuses unrelated tools, changed files, incomplete output and ambiguous
+sessions or replies. Unrelated tools remain blocked for an inline plan.
+Use the native session and trace hash returned by recovery when preparing the
+stage runtime receipt. Stage and supervise the exact recovered JSON.
+
+Recurrence requires a repeatable read authorization that stays inside the
+read-only sandbox and one complete timer-originated planning cycle against
+these checks. A session-wide approval covers additional commands and expires
+with the native session. Keep the existing supervised flow while that
+boundary remains open. The file route operates independently of any upstream
+T3 message-limit change.
 
 While recurrence is paused, resume the original book from an active T3
 conversation. At the next authorized start, verify the interactive Codex
