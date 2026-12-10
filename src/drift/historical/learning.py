@@ -91,6 +91,7 @@ LESSONS = {
     ),
 }
 ETF_SYMBOLS = ("MDY", "QQQ", "SPY")
+IEX_BAR_SOURCE = "retained raw Alpaca IEX daily bar"
 OPENING_CAPITAL = Decimal("10000")
 CONTROL_BUDGET = Decimal("1999")
 EXPOSURE_TOLERANCE = Decimal("1500")
@@ -187,7 +188,10 @@ class Scenario(FrozenModel):
                 or {row.symbol for row in batch.evidence} != symbols
                 or batch.available_at != observed + timedelta(seconds=1)
                 or any(
-                    row.price_role != role or row.observed_at != observed
+                    row.price_role != role
+                    or row.observed_at != observed
+                    or row.source_label != IEX_BAR_SOURCE
+                    or row.evidence_id != f"iex:{row.symbol}:{role}:{observed.date()}"
                     for row in batch.evidence
                 )
             ):
@@ -686,9 +690,10 @@ def _study(
         "grades": [
             {arm: grade.model_dump() for arm, grade in pair.items()} for pair in paired
         ],
-        "limitations": "Two public-history observations using next-open IEX proxies "
-        "and fees. Returns exclude dividends and extra slippage. Any retention is "
-        "for offline evaluation.",
+        "limitations": "Two public-history observations using the supplied settlement "
+        "session's IEX open and close and simulated fees. Source origin is attested "
+        "by the case preparer. Returns exclude dividends and extra slippage. Any "
+        "retention is for offline evaluation.",
     }
 
 
@@ -725,7 +730,8 @@ def _rules(lesson: Lesson) -> dict[str, Any]:
         "source-event categories, before inspecting future outcomes.",
         "controls": ["cash", "fixed_SPY", "ETF_22_close_trend", "matched_SPY"],
         "control_target_dollars_before_fee": str(CONTROL_BUDGET),
-        "fill": "Next-session raw IEX opening bar and close mark. $1 per fill.",
+        "fill": "Supplied settlement session's raw IEX opening bar and close mark. "
+        "$1 per fill. Source hash inventory is case-preparer evidence.",
         "weekly_ceiling_used_percent": WEEKLY_CEILING,
         "short_ceiling_used_percent": SHORT_CEILING,
         "per_turn_buffer_points": PER_TURN_BUFFER,

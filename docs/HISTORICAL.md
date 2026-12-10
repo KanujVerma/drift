@@ -230,8 +230,10 @@ choose two unused cases from a private pool of dated, source-checked inputs.
 It selects by date, coverage and distinct event categories before inspecting
 outcomes. A second hypothesis can be opened offline from a retained diagnosis
 of repeated catalyst materiality failures. Case preparation uses the existing
-historical prices and primary research. Bring two eligible cases before
-attempting inference.
+historical prices and primary research. The preparer attests to the source
+inventory and exchange-session sequence. The coordinator checks availability,
+timestamps and raw IEX labels for the supplied settlement session. Bring two
+eligible cases before attempting inference.
 
 Each run freezes its trigger, case hashes, comparison instructions and
 decision rules. Both arms use the same cash book, dated context, model,

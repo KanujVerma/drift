@@ -36,6 +36,7 @@ from drift.manager.book import FILL, PROSPECTIVE_SEAL, identity_hash, thaw
 from drift.manager.models import EvidenceItem
 from drift.prospective import (
     __main__,
+    locking,
     native_plan,
     native_worker,
     scheduled,
@@ -620,6 +621,11 @@ def test_weekly_learning_checks_only_decision_time_citations(
             scheduled,
             "verify_current_window",
             lambda _: pytest.fail("the learning timer must use the retained calendar"),
+        )
+        monkeypatch.setattr(
+            locking,
+            "pilot_lock",
+            lambda _: pytest.fail("the learning timer must read without a writer lock"),
         )
         monkeypatch.setattr(learning, "run", evaluate)
         result = scheduled._learn_after_close(

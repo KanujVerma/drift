@@ -393,7 +393,9 @@ def _learn_after_close(
             events
         ):
             raise ValueError("learning requires the authorized simulation book")
-        report = whole._object(PortfolioManager(ledger).report(now))
+        report = whole._object(
+            PortfolioManager(ledger)._report_from_events(events, now)
+        )
         pending, _ = _pending_executions(events, now)
         if (
             _closing_nav(report, day, events) is None

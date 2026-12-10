@@ -66,6 +66,11 @@ def _case(offset: int, category: str) -> learning.Scenario:
             evidence=tuple(
                 evidence(
                     symbol, role, at, price=price, available=at + timedelta(seconds=1)
+                ).model_copy(
+                    update={
+                        "evidence_id": f"iex:{symbol}:{role}:{at.date()}",
+                        "source_label": learning.IEX_BAR_SOURCE,
+                    }
                 )
                 for symbol in TRADING_SYMBOLS
             ),
@@ -108,6 +113,13 @@ def test_learning_refuses_an_existing_whole_book(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="separate research directory"):
         learning.run(tmp_path, CANDIDATE)
     assert not (tmp_path / ".pilot.lock").exists()
+
+
+def test_learning_refuses_prices_labeled_as_a_different_feed() -> None:
+    document = _case(0, "first").model_dump(mode="json")
+    document["execution"]["evidence"][0]["source_label"] = "alpaca-bars-v2-sip-raw"
+    with pytest.raises(ValueError, match="complete dated IEX price batch"):
+        learning.Scenario.model_validate_json(json.dumps(document))
 
 
 def test_learning_refuses_a_study_symlink_into_another_book(tmp_path: Path) -> None:
