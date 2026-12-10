@@ -404,14 +404,17 @@ def test_weekly_learning_checks_only_decision_time_citations(
     observed = START + timedelta(seconds=10)
     reference = evidence("XOM", "trade", observed, price="100")
     pg_reference = evidence("PG", "trade", observed, price="100")
-    ingest(state, capsys, items=(reference, pg_reference))
+    jnj_reference = evidence("JNJ", "trade", observed, price="100")
+    ingest(state, capsys, items=(reference, pg_reference, jnj_reference))
     decision_time = START + timedelta(minutes=1)
     review = call(state, capsys, "context", *clock(decision_time))
     decision = plan_document(
-        review, [("XOM", "buy", 5), ("PG", "buy", 5), ("CAT", "buy", 5)]
+        review,
+        [("XOM", "buy", 5), ("PG", "buy", 5), ("CAT", "buy", 5), ("JNJ", "buy", 5)],
     )
     decision["actions"][0]["proposal"]["evidence_ids"].append(reference.evidence_id)
     decision["actions"][1]["proposal"]["evidence_ids"].append(pg_reference.evidence_id)
+    decision["actions"][3]["proposal"]["evidence_ids"].append(jnj_reference.evidence_id)
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(decision))
     stage = call(state, capsys, "stage", str(path), *clock(decision_time))
@@ -440,12 +443,14 @@ def test_weekly_learning_checks_only_decision_time_citations(
             evidence("XOM", "trade", next_open, price="106"),
             evidence("PG", "trade", next_open, price="104"),
             evidence("CAT", "trade", next_open, price="150"),
+            evidence("JNJ", "trade", next_open, price="600"),
         ),
     )
     call(state, capsys, "settle", *clock(next_open))
     events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
     fills = [event for event in events if event.event_type == FILL]
-    assert len(fills) == 3
+    assert len(fills) == 4
+    assert sum(event.payload["fill"] is None for event in fills) == 1
 
     report = scheduled._weekly_learning(events, fills, next_open)
     assert report["buy_fills"] == 3
@@ -491,7 +496,15 @@ def test_weekly_learning_checks_only_decision_time_citations(
         state, lambda: report_time, friday.date(), (START.date(),)
     )
     assert closed["owner_summary"] == f"Closing NAV for {friday.date()} is $9,997.00."
+    assert isinstance(closed["weekly"], dict)
+    assert closed["weekly"]["simulation_fill_events"] == 3
     assert closed["learning_review"] == report
+    repeated = scheduled._close(
+        state, lambda: report_time, friday.date(), (START.date(),)
+    )
+    assert repeated["mark"] == "duplicate"
+    assert repeated["ledger_head"] == closed["ledger_head"]
+    assert repeated["learning_review"] == report
 
 
 def test_t3_origin_rejects_manual_approvals_and_full_access(tmp_path: Path) -> None:

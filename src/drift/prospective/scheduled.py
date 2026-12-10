@@ -256,6 +256,8 @@ def _weekly_learning(
     buys = {}
     for event in fills:
         body = thaw(event.payload)
+        if body["fill"] is None:
+            continue
         fill = whole._object(body["fill"])
         if fill["side"] == "buy":
             buys[str(body["proposal_id"])] = (event, fill)
@@ -360,7 +362,9 @@ def _close(
                 "eligible_sessions": len(week),
                 "sealed_sessions": sum(d in seals for d in week),
                 "missed_dates": [d.isoformat() for d in week if d not in seals],
-                "simulation_fill_events": len(fills),
+                "simulation_fill_events": sum(
+                    event.payload["fill"] is not None for event in fills
+                ),
             },
             "learning_review": (
                 _weekly_learning(events, fills, clock())
