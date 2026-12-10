@@ -138,13 +138,12 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
 
     opening_close = now
     prefix = ledger.verified_events()
+    original_runtime = call(state, capsys, "inspect-stage")["stage"]["native_runtime"]
     receipt = {
         "session": START.date().isoformat(),
         "seal_hash": original_seal["seal_hash"],
-        "native_session_id": call(state, capsys, "inspect-stage")["stage"][
-            "native_runtime"
-        ]["session_id"],
-        "native_trace_sha256": "a" * 64,
+        "native_session_id": original_runtime["session_id"],
+        "native_trace_sha256": original_runtime["trace_sha256"],
         "verified_by": "fixture supervisor",
         "included_chatgpt_only": True,
         "additional_charge": False,
@@ -195,13 +194,13 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
         call(state, capsys, "collect-live")
         assert call(state, capsys, "mark")["status"] == "marked"
         later_mark = ledger.verified_events()[-1]
+        later_runtime = call(state, capsys, "inspect-stage")["stage"]["native_runtime"]
         later_receipt = {
             **receipt,
             "session": session.local_date.isoformat(),
             "seal_hash": later_seal["seal_hash"],
-            "native_session_id": call(state, capsys, "inspect-stage")["stage"][
-                "native_runtime"
-            ]["session_id"],
+            "native_session_id": later_runtime["session_id"],
+            "native_trace_sha256": later_runtime["trace_sha256"],
         }
         later_body = json.dumps(later_receipt).encode()
         later_digest = hashlib.sha256(later_body).hexdigest()

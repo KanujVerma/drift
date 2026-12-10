@@ -211,6 +211,9 @@ The owner's private `~/.local/share/drift/scheduled.json` binds the original
 book path and UUID, the owner thread, project, managed coordinator provider,
 and exact T3 task IDs and prompt hashes. The command requires one recent,
 native timer run with an active attempt that started in Supervised mode.
+Apply a trusted project rule so unrelated user-level command grants still
+require approval in the Drift checkout. Qualify this rule on the native T3
+caller before enabling writes.
 Manual launches, edited prompts and other books fail that check. The coordinator
 issues the matching command and relays its result in the owner conversation.
 

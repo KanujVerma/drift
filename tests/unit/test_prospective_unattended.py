@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
@@ -178,6 +180,34 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     prompt = config.prompt(frozen)
     session, turn = uuid7(), uuid7()
     usage = native_worker.WorkerUsage(used_percent=(10,))
+
+    class SlowPreflight:
+        def start(self, _config: native_worker.WorkerConfiguration) -> tuple[Any, Any]:
+            nonlocal now
+            now += timedelta(seconds=2)
+            return session, usage
+
+        def plan(self, *_args: Any) -> Any:
+            raise AssertionError("a late preflight must never dispatch inference")
+
+    @contextmanager
+    def slow_worker(
+        _config: native_worker.WorkerConfiguration,
+    ) -> Iterator[SlowPreflight]:
+        yield SlowPreflight()
+
+    real_time = now
+    now = now.replace(hour=16, minute=9, second=59)
+    with monkeypatch.context() as late:
+        late.setattr(native_worker, "configuration", lambda *_: config)
+        late.setattr(native_worker, "open_worker", slow_worker)
+        with pilot_lock(state), pytest.raises(ValueError, match="less than 15 minutes"):
+            scheduled._morning(
+                state, lambda: now, now.date(), {"message_id": MESSAGE_ID}
+            )
+    assert native_plan.load_claim(state, now.date()) is None
+    now = real_time
+
     claim = native_plan.claim_turn(
         state,
         now.date(),

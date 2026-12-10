@@ -11,8 +11,8 @@ validation, evidence, portfolio accounting, risk building blocks, and a
 simulation-only supervised portfolio cycle (`python -m drift.manager`).
 `python -m drift.prospective` runs the
 [whole-portfolio simulation](docs/WHOLE_PORTFOLIO.md) and the
-[v0.6 pilot](docs/V02.md). The current whole-portfolio schedule is supervised
-pending production acceptance of the restricted T3 command and standalone worker.
+[v0.6 pilot](docs/V02.md). The operating guide covers T3 scheduling, the
+restricted subscription worker and supervised recovery.
 `python -m drift.historical` replays the same cycle on past prices without
 writing those books. See
 [docs/HISTORICAL.md](docs/HISTORICAL.md). The separate

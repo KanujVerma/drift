@@ -434,6 +434,11 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
     if model_provider == "openai":
         expected_reply = expected_reply.model_copy(update={"trace_sha256": None})
     assert inspected["native_reply_sha256"] == identity_hash(expected_reply)
+    if model_provider == "openai":
+        args = ("stage", str(plan_file), "--runtime", str(runtime_file))
+        assert call(state, capsys, *args)["stage_hash"] == stage
+        runtime_file.write_text(json.dumps({**runtime, "trace_sha256": "a" * 64}))
+        assert call(state, capsys, *args)["stage_hash"] == stage
     now += timedelta(seconds=1)
     call(
         state,

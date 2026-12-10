@@ -476,8 +476,29 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
                 )
             now = clock()
             _require_review_session(packet, now, review.timestamp)
-            _check_runtime_reply(runtime, claim, reply)
+            recorded = thaw(stage.payload) if stage is not None else {}
+            legacy_inline = _legacy_inline_reply(recorded, claim, reply)
+            legacy_runtime = (
+                whole_market.PlanRuntime.model_validate_json(
+                    json.dumps(recorded["native_runtime"])
+                )
+                if legacy_inline
+                else None
+            )
+            _check_runtime_reply(
+                runtime,
+                claim,
+                reply,
+                legacy_inline=(
+                    legacy_runtime is not None
+                    and runtime.trace_sha256 == legacy_runtime.trace_sha256
+                ),
+            )
             _check_runtime(runtime, plan, review, now)
+            if legacy_runtime is not None:
+                runtime = runtime.model_copy(
+                    update={"trace_sha256": legacy_runtime.trace_sha256}
+                )
         _check_plan(plan, review, mandate.allowed_symbols, live=live)
         payload = {"review_hash": review.event_hash, "plan": model_json(plan)}
         if live:
@@ -486,7 +507,11 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
                 native_runtime=model_json(runtime),
                 native_turn_id=str(reply.turn_id),
                 native_started_at=reply.started_at.isoformat(),
-                native_reply_sha256=identity_hash(reply),
+                native_reply_sha256=(
+                    recorded["native_reply_sha256"]
+                    if legacy_inline
+                    else identity_hash(reply)
+                ),
             )
             if claim.worker is not None:
                 payload.update(
@@ -645,6 +670,17 @@ def _check_runtime_reply(
         raise ValueError("stage runtime differs from the recovered native plan")
 
 
+def _legacy_inline_reply(
+    body: dict[str, Json], claim: native_plan.TurnClaim, reply: native_plan.TurnReply
+) -> bool:
+    return (
+        claim.worker is None
+        and claim.frozen_file is None
+        and body.get("native_reply_sha256")
+        == identity_hash(reply.model_copy(update={"trace_sha256": None}))
+    )
+
+
 def _recheck_native_stage(
     state: Path,
     day: date,
@@ -661,12 +697,7 @@ def _recheck_native_stage(
     runtime = whole_market.PlanRuntime.model_validate_json(
         json.dumps(body["native_runtime"])
     )
-    legacy_inline = (
-        claim.worker is None
-        and claim.frozen_file is None
-        and body.get("native_reply_sha256")
-        == identity_hash(reply.model_copy(update={"trace_sha256": None}))
-    )
+    legacy_inline = _legacy_inline_reply(body, claim, reply)
     _check_runtime_reply(runtime, claim, reply, legacy_inline=legacy_inline)
     _check_runtime(runtime, plan, review, stage.timestamp)
     worker_binding = (

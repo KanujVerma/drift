@@ -113,6 +113,12 @@ def _operation(
     )
 
 
+def _require_start_before_cutoff(at: datetime, day: date) -> None:
+    local = at.astimezone(NY)
+    if local.date() != day or local.time() >= whole.NATIVE_START_CUTOFF_NY:
+        raise ValueError("less than 15 minutes remain before the decision cutoff")
+
+
 def _morning(
     state: Path, clock: DecisionClock, day: date, origin: dict[str, str]
 ) -> dict[str, object]:
@@ -137,8 +143,7 @@ def _morning(
         }
     claim = native_plan.load_claim(state, day)
     if claim is None:
-        if clock().astimezone(NY).time() >= whole.NATIVE_START_CUTOFF_NY:
-            raise ValueError("less than 15 minutes remain before the decision cutoff")
+        _require_start_before_cutoff(clock(), day)
         current_review = whole._latest(events, PROSPECTIVE_REVIEW)
         if (
             current_review is None
@@ -159,19 +164,22 @@ def _morning(
         prompt = config.prompt(frozen)
         with native_worker.open_worker(config) as worker:
             session, usage = worker.start(config)
+            claimed_at = clock()
+            _require_start_before_cutoff(claimed_at, day)
             claimed = native_plan.claim_turn(
                 state,
                 day,
                 receipt["review_hash"],
                 session,
                 prompt,
-                clock(),
+                claimed_at,
                 worker=config,
                 usage_before=usage,
                 timer_message_id=origin["message_id"],
             )
             if claimed["status"] != "claimed":
                 raise ValueError("a native planner request is already claimed")
+            _require_start_before_cutoff(clock(), day)
             turn, usage_after = worker.plan(session, prompt)
             native_plan.record_worker_completion(state, day, session, turn, usage_after)
     elif claim.worker is None:
