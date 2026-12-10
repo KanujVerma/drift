@@ -551,10 +551,13 @@ def _closing_returns(
         level = Decimal(start.level)
         matched = _return_ratio(Decimal(end.level) - level, level)
         assert matched is not None
+        limitations = list(end.limitations)
+        if kind == "sp500_total_return":
+            limitations.append("The total-return benchmark includes dividends.")
         returns.update(
             daily_benchmark=matched[0],
             daily_benchmark_label=_SERIES_LABELS[kind],
-            daily_benchmark_limitations=end.limitations,
+            daily_benchmark_limitations=limitations,
             daily_relative=Decimal(daily[0]) - Decimal(matched[0]),
         )
         break
@@ -788,6 +791,14 @@ def _close(
         else:
             line += " Matched benchmark comparison unavailable."
         lines.append(line)
+    if _SERIES_LABELS["sp500_total_return"] in (
+        returns["daily_benchmark_label"],
+        returns["cumulative_benchmark_label"],
+    ):
+        lines.append(
+            "The total-return benchmark includes dividends. "
+            "The simulation excludes them."
+        )
     lines.extend(
         _execution_summary(row)
         for row in corrections
