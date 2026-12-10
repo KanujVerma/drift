@@ -379,6 +379,8 @@ def test_standing_buy_submits_once_and_blocks_second_buy_after_terminal(
         ("no-activation", "private owner mandate"),
         ("no-qualified-buy", "reconciled supervised sleeve buy"),
         ("expired", "mandate is inactive"),
+        ("expired-before-claim", "mandate is inactive"),
+        ("expired-after-claim", "mandate is inactive"),
         ("stale-thesis", "thesis is missing, stale or superseded"),
         ("changed-research", "requires review of changed evidence"),
         ("same-time-research", "requires review of changed evidence"),
@@ -458,7 +460,7 @@ def test_standing_refusals_send_no_post(
             return event
 
         monkeypatch.setattr(paper, "_record", stop_after_attempt)
-    if scenario == "expired-at-post":
+    if scenario in {"expired-at-post", "expired-before-claim", "expired-after-claim"}:
         read_mandate = paper_standing.load_mandate
         reads = 0
 
@@ -466,8 +468,13 @@ def test_standing_refusals_send_no_post(
             nonlocal reads
             mandate = read_mandate(*args)
             reads += 1
-            if reads == 3:
+            if reads == 3 and scenario == "expired-at-post":
                 broker.at += timedelta(seconds=30)
+            if (reads, scenario) in {
+                (2, "expired-before-claim"),
+                (3, "expired-after-claim"),
+            }:
+                broker.at = mandate.approved_at + timedelta(days=30)
             return mandate
 
         monkeypatch.setattr(paper_standing, "load_mandate", advance_after_final_read)
@@ -504,11 +511,15 @@ def test_standing_refusals_send_no_post(
         "late-drawdown",
         "late-position-cap",
         "expired-at-post",
+        "expired-after-claim",
     }:
         assert (
             rehearsal.journal.verified_events()[-1].event_type
             == paper.BLOCKED_BEFORE_POST
         )
+        assert rehearsal.run("portfolio-status")["status"] == "reconciled_idle"
+    if scenario == "expired-before-claim":
+        assert rehearsal.journal.verified_events()[-1].event_type == paper.PREPARED
         assert rehearsal.run("portfolio-status")["status"] == "reconciled_idle"
 
 

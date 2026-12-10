@@ -597,12 +597,12 @@ def _submit(
     recheck: Callable[[], None] | None = None,
 ) -> dict[str, Json]:
     session = intent.session
-    if isinstance(approval, StandingMandate) and (
-        standing_evidence is None or recheck is None
-    ):
-        raise ValueError(
-            "standing paper submission requires a dispatch evidence recheck"
-        )
+    if isinstance(approval, StandingMandate):
+        if standing_evidence is None or recheck is None:
+            raise ValueError(
+                "standing paper submission requires a dispatch evidence recheck"
+            )
+        approval.require_active(now)
     _require_owner_running(ledger.path.parent)
     payload: dict[str, Json] = {
         "approval": model_json(approval),
