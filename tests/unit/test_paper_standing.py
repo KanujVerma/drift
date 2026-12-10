@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid7
 
 import httpx
 import pytest
@@ -330,6 +330,7 @@ def rehearsal(
             client, trial, ledger, "portfolio-status", lambda: NOW
         )
         assert isinstance(proof := qualification["standing_qualifying_buy_sha256"], str)
+        assert qualification["standing_qualifying_book_id"] == str(book_id)
         broker.past = dict(broker.portfolio_order)
 
     now = ENTRY
@@ -378,6 +379,7 @@ def test_standing_buy_submits_once_and_blocks_second_buy_after_terminal(
     [
         ("no-activation", "private owner mandate"),
         ("no-qualified-buy", "reconciled supervised sleeve buy"),
+        ("different-book", "reconciled supervised sleeve buy for this book"),
         ("expired", "mandate is inactive"),
         ("expired-before-claim", "mandate is inactive"),
         ("expired-after-claim", "mandate is inactive"),
@@ -399,6 +401,7 @@ def test_standing_buy_submits_once_and_blocks_second_buy_after_terminal(
         ("late-position-cap", "loss, exposure"),
         ("stop", "owner stop"),
         ("late-stop", "owner stop"),
+        ("source-missing", "prospective ledger became unavailable"),
         ("revoked", "private owner mandate"),
     ],
 )
@@ -417,6 +420,8 @@ def test_standing_refusals_send_no_post(
             updates["approved_at"] = ENTRY - timedelta(days=30)
         if scenario == "no-qualified-buy":
             updates["qualifying_buy_sha256"] = "a" * 64
+        if scenario == "different-book":
+            updates["prospective_book_id"] = uuid7()
         rehearsal.set_mandate(rehearsal.mandate.model_copy(update=updates))
     broker = rehearsal.broker
     stop = rehearsal.state / paper.STOP_FILE
@@ -447,7 +452,8 @@ def test_standing_refusals_send_no_post(
         broker.on_quote = lambda: setattr(broker, "anchor_mark", "901")
     if scenario == "stop":
         stop.symlink_to(rehearsal.state / "absent-target")
-    if scenario in {"late-stop", "late-stale-quote"}:
+    moved_source = rehearsal.source.with_suffix(".parked-fixture")
+    if scenario in {"late-stop", "late-stale-quote", "source-missing"}:
         original = paper._record
 
         def stop_after_attempt(*args: Any) -> Any:
@@ -455,6 +461,8 @@ def test_standing_refusals_send_no_post(
             if event.event_type == paper.ATTEMPTED:
                 if scenario == "late-stop":
                     stop.touch()
+                elif scenario == "source-missing":
+                    rehearsal.source.rename(moved_source)
                 else:
                     broker.at += timedelta(seconds=31)
             return event
@@ -503,6 +511,8 @@ def test_standing_refusals_send_no_post(
         )
     with pytest.raises(ValueError, match=reason):
         rehearsal.run("portfolio-standing-buy")
+    if scenario == "source-missing":
+        moved_source.rename(rehearsal.source)
     assert broker.posts == 1
     if scenario in {
         "late-stop",
@@ -510,6 +520,7 @@ def test_standing_refusals_send_no_post(
         "late-stale-quote",
         "late-drawdown",
         "late-position-cap",
+        "source-missing",
         "expired-at-post",
         "expired-after-claim",
     }:

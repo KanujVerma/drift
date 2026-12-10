@@ -90,18 +90,33 @@ class Account:
     active: list[str]
 
 
-def _qualifying_buy(order: Order) -> AuditEvent | None:
+def _qualifying_buy(order: Order) -> tuple[AuditEvent, str] | None:
     body = thaw(order.attempt.payload) if order.attempt is not None else {}
+    receipt = body.get("standing_evidence")
+    book_id = receipt.get("prospective_book_id") if isinstance(receipt, dict) else None
     if (
         order.intent.side == "buy"
         and order.attempt is not None
         and order.terminal is not None
-        and isinstance(body.get("standing_evidence"), dict)
+        and isinstance(book_id, str)
         and paper._object(body["approval"]).get("decision") == "approve_one_order"
         and thaw(order.terminal.payload)["fills"]
     ):
-        return order.terminal
+        return order.terminal, book_id
     return None
+
+
+def _matches_qualification(orders: list[Order], mandate: paper.StandingMandate) -> bool:
+    for order in orders:
+        if (qualification := _qualifying_buy(order)) is not None:
+            event, book_id = qualification
+            if (
+                event.event_hash == mandate.qualifying_buy_sha256
+                and event.timestamp <= mandate.approved_at
+                and book_id == str(mandate.prospective_book_id)
+            ):
+                return True
+    return False
 
 
 def _buy_attempted_on(orders: list[Order], day: date) -> bool:
@@ -184,21 +199,19 @@ def _journal(
                         json.dumps(raw)
                     )
                     standing.require_active(event.timestamp)
+                    receipt = body.get("standing_evidence")
                     if (
                         order.intent.side != "buy"
                         or order.intent.account_fingerprint
                         != standing.account_fingerprint
                         or order.prepared.timestamp < standing.approved_at
-                        or not isinstance(body.get("standing_evidence"), dict)
+                        or not isinstance(receipt, dict)
+                        or receipt.get("prospective_book_id")
+                        != str(standing.prospective_book_id)
                         or _buy_attempted_on(
                             orders[:-1], order.intent.session.local_date
                         )
-                        or not any(
-                            (qualified := _qualifying_buy(prior)) is not None
-                            and qualified.event_hash == standing.qualifying_buy_sha256
-                            and qualified.timestamp <= standing.approved_at
-                            for prior in orders[:-1]
-                        )
+                        or not _matches_qualification(orders[:-1], standing)
                     ):
                         raise ValueError(
                             "paper attempt does not have standing buy authority"
@@ -737,9 +750,9 @@ def run(
     if operation == "portfolio-status":
         for order in reversed(orders):
             if (qualifying := _qualifying_buy(order)) is not None:
-                account.snapshot["standing_qualifying_buy_sha256"] = (
-                    qualifying.event_hash
-                )
+                terminal, book_id = qualifying
+                account.snapshot["standing_qualifying_buy_sha256"] = terminal.event_hash
+                account.snapshot["standing_qualifying_book_id"] = book_id
                 break
         return account.snapshot
     pending = orders[-1] if orders and orders[-1].attempt is None else None
@@ -805,14 +818,10 @@ def run(
             or pending.prepared.timestamp < standing.approved_at
         ):
             raise ValueError("the prepared order is outside standing buy authority")
-        if not any(
-            (qualified := _qualifying_buy(order)) is not None
-            and qualified.event_hash == standing.qualifying_buy_sha256
-            and qualified.timestamp <= standing.approved_at
-            for order in orders
-        ):
+        if not _matches_qualification(orders, standing):
             raise ValueError(
-                "standing authority needs a reconciled supervised sleeve buy"
+                "standing authority needs a reconciled supervised sleeve buy "
+                "for this book"
             )
         authority: paper.PaperApproval | paper.StandingMandate = standing
     else:

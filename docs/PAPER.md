@@ -182,8 +182,8 @@ uv run --locked python -m drift.paper portfolio-dispatch --approval-file "$appro
 Read back the terminal order and its fill activity through `portfolio-status`
 from a fresh process. Confirm that cash, positions and open orders reconcile.
 A terminal buy with a fill and recorded standing checks produces
-`standing_qualifying_buy_sha256`. A working order that expires without a fill
-leaves fill accounting unqualified.
+`standing_qualifying_buy_sha256` and the matching `standing_qualifying_book_id`.
+A working order that expires without a fill leaves fill accounting unqualified.
 
 After explicit owner activation, the trusted supervisor installs
 `standing-buy.json` in the private paper directory with mode `0600`. Use

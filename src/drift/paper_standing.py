@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
@@ -12,6 +13,7 @@ from typing import Any
 import httpx
 
 from drift import paper
+from drift.domain.events import AuditEvent
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     DECISION,
@@ -54,6 +56,15 @@ def _deployment() -> tuple[Path, str]:
     if state.resolve(strict=True) != state or (state / whole.BOOK).is_symlink():
         raise ValueError("the deployed prospective book path changed")
     return state, str(deployment.book_id)
+
+
+def _source_events(ledger: SQLiteLedger) -> tuple[AuditEvent, ...]:
+    try:
+        return ledger.verified_events()
+    except sqlite3.Error:
+        raise ValueError(
+            "standing paper prospective ledger became unavailable"
+        ) from None
 
 
 def _quote(
@@ -101,7 +112,7 @@ def check_dispatch(
     now = clock()
     state, book_id = _deployment()
     ledger = SQLiteLedger.open_existing(state / whole.BOOK)
-    events = ledger.verified_events()
+    events = _source_events(ledger)
     if (
         not events
         or str(events[0].entity_id) != book_id
@@ -255,7 +266,7 @@ def check_dispatch(
                 )
 
     def recheck() -> None:
-        current = ledger.verified_events()
+        current = _source_events(ledger)
         if (
             _deployment() != (state, book_id)
             or not current
@@ -277,6 +288,7 @@ def check_dispatch(
 
     recheck()
     return {
+        "prospective_book_id": book_id,
         "source_head": events[-1].event_hash,
         "reference_id": reference.evidence_id,
         "price_ceiling": money_text(ceiling),
