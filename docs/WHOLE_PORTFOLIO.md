@@ -199,8 +199,9 @@ buy decisions against their simulated fills. It uses only price evidence cited
 in the frozen review. A fill at least 5% above the most recent cited price
 with at least $25 in additional position cost yields a replay candidate. The
 report identifies the largest such entry and links it to its ledger events.
-Missing price citations count as missing evidence. An unmarked close or
-unresolved settlement defers the review.
+The comparison requires a price citation that remains valid and on the same
+share basis as the fill. An unmarked close or an unresolved sealed leg defers
+the review.
 
 Use a candidate to start the [isolated historical review](HISTORICAL.md#whole-portfolio-learning).
 The close checks for evidence automatically. Historical inference requires

@@ -24,12 +24,19 @@ from drift.manager.book import (
     MARK,
     PROSPECTIVE_REVIEW,
     PROSPECTIVE_SEAL,
+    packet_through,
     replay,
+    split_dates,
     thaw,
 )
-from drift.manager.service import ManagerError, _pending_executions
+from drift.manager.service import (
+    ManagerError,
+    _invalidated_trade_ids,
+    _pending_executions,
+)
 from drift.prospective import native_plan, native_worker, whole, whole_market
 from drift.prospective.locking import pilot_lock
+from drift.prospective.trade_identity import normalize_trade_id
 from drift.prospective.window import NY, verify_current_window
 
 type Phase = Literal["morning", "close", "early-close", "readback"]
@@ -262,6 +269,10 @@ def _weekly_learning(
         if fill["side"] == "buy":
             buys[str(body["proposal_id"])] = (event, fill)
 
+    packet = packet_through(events, until=now)
+    invalidated = _invalidated_trade_ids(packet, now)
+    splits = split_dates(packet, now)
+    observations = {item.evidence_id: item.observed_at for item in packet.evidence}
     reviewed = 0
     candidates: list[tuple[Decimal, dict[str, str]]] = []
     for seal, plan in whole._sealed_plans(events, now):
@@ -285,6 +296,19 @@ def _weekly_learning(
                 default=None,
             )
             if reference is None:
+                continue
+            reference_at = datetime.fromisoformat(reference["observed_at"])
+            fill_at = observations.get(str(fill["price_evidence_id"]))
+            if (
+                normalize_trade_id(reference["evidence_id"]) in invalidated
+                or fill_at is None
+                or any(
+                    reference_at.astimezone(NY).date()
+                    < split
+                    <= fill_at.astimezone(NY).date()
+                    for split in splits.get(leg.proposal.symbol, ())
+                )
+            ):
                 continue
             reviewed += 1
             price = Decimal(str(reference["price"]))
@@ -338,7 +362,14 @@ def _close(
         for event in events
         if event.event_type == PROSPECTIVE_SEAL
     }
-    pending, _ = _pending_executions(events, clock())
+    as_of = clock()
+    pending, _ = _pending_executions(events, as_of)
+    sealed_actions = whole.sealed_actions(events, as_of) if pending else {}
+    unresolved = [
+        str(leg.proposal_id)
+        for leg in pending
+        if str(leg.proposal_id) in sealed_actions
+    ]
     monday = day - timedelta(days=day.weekday())
     week = [d for d in decision_dates if monday <= d <= day]
     fills = [
@@ -367,8 +398,8 @@ def _close(
                 ),
             },
             "learning_review": (
-                _weekly_learning(events, fills, clock())
-                if nav is not None and not pending
+                _weekly_learning(events, fills, as_of)
+                if nav is not None and not unresolved
                 else {"status": "awaiting_complete_close"}
             ),
         }
@@ -380,7 +411,7 @@ def _close(
         "missed_decision": day in decision_dates and day not in seals,
         "inputs": collection["market"],
         "settlement": settlement["execution"],
-        "unresolved_legs": [str(leg.proposal_id) for leg in pending],
+        "unresolved_legs": unresolved,
         "mark": mark["status"],
         "mark_reasons": mark.get("reasons"),
         "report": report,
