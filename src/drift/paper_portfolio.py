@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -425,6 +425,30 @@ def _require_broker_identity(
     return broker_id
 
 
+def _position_marks(
+    http: httpx.Client, lots: dict[str, int], assets: dict[str, UUID]
+) -> tuple[dict[str, Decimal], dict[str, Json]]:
+    values: dict[str, Decimal] = {}
+    broker_bases: dict[str, Json] = {}
+    for row in paper._positions(http):
+        symbol = paper._text(row, "symbol")
+        if (
+            symbol in values
+            or symbol not in lots
+            or row.get("side") != "long"
+            or UUID(paper._text(row, "asset_id")) != assets[symbol]
+            or parse_money(paper._money(row, "qty")) != lots[symbol]
+        ):
+            raise ValueError("paper account positions differ from replayed activity")
+        values[symbol] = parse_money(paper._money(row, "market_value"))
+        broker_bases[symbol] = paper._money(row, "cost_basis")
+        if values[symbol] <= 0:
+            raise ValueError("paper account has an unavailable market value")
+    if values.keys() != lots.keys():
+        raise ValueError("paper account is missing a replayed position")
+    return values, broker_bases
+
+
 def _snapshot(
     http: httpx.Client,
     trial: tuple[AuditEvent, ...],
@@ -570,24 +594,7 @@ def _snapshot(
         lots[symbol] = holding.quantity
         bases[symbol] = holding.cost_basis
         assets[symbol] = intent.asset_id
-    values: dict[str, Decimal] = {}
-    broker_bases: dict[str, Json] = {}
-    for row in paper._positions(http):
-        symbol = paper._text(row, "symbol")
-        if (
-            symbol in values
-            or symbol not in lots
-            or row.get("side") != "long"
-            or UUID(paper._text(row, "asset_id")) != assets[symbol]
-            or parse_money(paper._money(row, "qty")) != lots[symbol]
-        ):
-            raise ValueError("paper account positions differ from replayed activity")
-        values[symbol] = parse_money(paper._money(row, "market_value"))
-        broker_bases[symbol] = paper._money(row, "cost_basis")
-        if values[symbol] <= 0:
-            raise ValueError("paper account has an unavailable market value")
-    if values.keys() != lots.keys():
-        raise ValueError("paper account is missing a replayed position")
+    values, broker_bases = _position_marks(http, lots, assets)
     if terminal_pending is not None:
         intent, evidence = terminal_pending
         paper._record(ledger, events, intent, SETTLED, now, evidence)
@@ -646,6 +653,8 @@ def _risk(
     http: httpx.Client,
     intent: paper.PaperIntent,
     account: Account,
+    *,
+    all_positions: bool = False,
 ) -> None:
     if account.unresolved or account.active:
         raise ValueError(
@@ -666,6 +675,10 @@ def _risk(
             account.sleeve_equity <= CAPITAL - MAX_LOSS
             or sum(account.exposures.values()) + notional > MAX_GROSS
             or account.exposures.get(symbol, Decimal(0)) + notional > MAX_POSITION
+            or (
+                all_positions
+                and any(value > MAX_POSITION for value in account.exposures.values())
+            )
             or notional > min(account.sleeve_cash, account.cash)
         ):
             raise ValueError(
@@ -817,7 +830,7 @@ def run(
         raise ValueError("the session already has a paper sleeve buy attempt")
     if paper._asset(http, intent.instrument.symbol) != intent.asset_id:
         raise ValueError("Alpaca paper asset differs from the approved asset")
-    _risk(http, intent, account)
+    _risk(http, intent, account, all_positions=gated)
     now, broker_clock_at = paper._verify_dispatch_window(http, intent, authority, clock)
     evidence, recheck_thesis = (
         paper_standing.check_dispatch(http, ledger.path.parent, intent, standing, clock)
@@ -834,12 +847,26 @@ def run(
             or paper._orders(http)
         ):
             raise ValueError("standing paper broker state changed before dispatch")
-        if parse_money(paper._money(current, "buying_power")) < (
-            parse_money(intent.limit_price) * intent.quantity
-        ):
-            raise ValueError("paper account buying power changed before dispatch")
+        assets = {
+            prior.instrument.symbol: prior.asset_id
+            for prior in account.instruments.values()
+        }
+        values, _ = _position_marks(http, account.lots, assets)
+        with decimal_context():
+            refreshed = replace(
+                account,
+                buying_power=parse_money(paper._money(current, "buying_power")),
+                sleeve_equity=account.sleeve_cash + sum(values.values()),
+                exposures={
+                    symbol: max(account.bases[symbol], value)
+                    for symbol, value in values.items()
+                },
+            )
+        _risk(http, intent, refreshed, all_positions=True)
         recheck_thesis()
 
+    if gated:
+        now = clock()
     return paper._submit(
         http,
         ledger,

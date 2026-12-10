@@ -172,11 +172,13 @@ def check_dispatch(
             raise ValueError(
                 "standing paper buy lacks current source or session coverage"
             )
+        reviewed = packet_through(events[: events.index(review)], until=proposal.as_of)
+        reviewed_ids = {row.evidence_id for row in reviewed.evidence}
         feed = whole_market._feed(packet_through(events[:1]))
         reference = max(
             (
                 row
-                for row in packet.evidence
+                for row in reviewed.evidence
                 if row.evidence_id in proposal.evidence_ids
                 and row.symbol == proposal.symbol
                 and row.price is not None
@@ -215,7 +217,7 @@ def check_dispatch(
         if any(
             row.symbol in {proposal.symbol, "SPY"}
             and row.price is None
-            and row.available_at > proposal.as_of
+            and row.evidence_id not in reviewed_ids
             for row in packet.evidence
         ):
             raise ValueError(

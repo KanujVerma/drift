@@ -378,6 +378,7 @@ def test_standing_buy_submits_once_and_blocks_second_buy_after_terminal(
         ("expired", "mandate is inactive"),
         ("stale-thesis", "thesis is missing, stale or superseded"),
         ("changed-research", "requires review of changed evidence"),
+        ("same-time-research", "requires review of changed evidence"),
         ("changed-price", "ask exceeds the prepared limit"),
         ("stale-quote", "quote is stale"),
         ("late-stale-quote", "quote is stale"),
@@ -385,8 +386,10 @@ def test_standing_buy_submits_once_and_blocks_second_buy_after_terminal(
         ("reassessment", "price reassessment condition"),
         ("over-reference", "exceeds the cited"),
         ("buying-power", "buying power is below"),
-        ("late-buying-power", "buying power changed"),
+        ("late-buying-power", "buying power is below"),
         ("drawdown", "loss, exposure"),
+        ("late-drawdown", "loss, exposure"),
+        ("late-position-cap", "loss, exposure"),
         ("stop", "owner stop"),
         ("late-stop", "owner stop"),
         ("revoked", "private owner mandate"),
@@ -422,9 +425,17 @@ def test_standing_refusals_send_no_post(
         broker.buying_power = "0"
     if scenario == "late-buying-power":
         broker.on_quote = lambda: setattr(broker, "buying_power", "0")
-    if scenario == "drawdown":
+
+    def reach_drawdown() -> None:
         broker.anchor_mark = "1"
         broker.portfolio_positions[0]["market_value"] = "98.3"
+
+    if scenario == "drawdown":
+        reach_drawdown()
+    if scenario == "late-drawdown":
+        broker.on_quote = reach_drawdown
+    if scenario == "late-position-cap":
+        broker.on_quote = lambda: setattr(broker, "anchor_mark", "901")
     if scenario == "stop":
         stop.symlink_to(rehearsal.state / "absent-target")
     if scenario in {"late-stop", "late-stale-quote"}:
@@ -442,14 +453,15 @@ def test_standing_refusals_send_no_post(
         monkeypatch.setattr(paper, "_record", stop_after_attempt)
     if scenario == "revoked":
         broker.on_quote = (rehearsal.state / paper_standing.MANDATE_FILE).unlink
-    if scenario == "changed-research":
+    if scenario in {"changed-research", "same-time-research"}:
         live = SQLiteLedger(rehearsal.source, create_schema=False)
+        available = ENTRY if scenario == "same-time-research" else broker.at
         evidence = EvidenceItem(
             evidence_id="fixture:changed:issuer",
             kind="news",
             symbol="AAPL",
-            observed_at=broker.at,
-            available_at=broker.at,
+            observed_at=available,
+            available_at=available,
             summary="New issuer news",
             limitations=("fixture only",),
             source_label="issuer fixture",
@@ -465,7 +477,13 @@ def test_standing_refusals_send_no_post(
     with pytest.raises(ValueError, match=reason):
         rehearsal.run("portfolio-standing-buy")
     assert broker.posts == 1
-    if scenario in {"late-stop", "late-buying-power", "late-stale-quote"}:
+    if scenario in {
+        "late-stop",
+        "late-buying-power",
+        "late-stale-quote",
+        "late-drawdown",
+        "late-position-cap",
+    }:
         assert (
             rehearsal.journal.verified_events()[-1].event_type
             == paper.BLOCKED_BEFORE_POST
