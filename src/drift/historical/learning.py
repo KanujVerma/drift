@@ -24,7 +24,7 @@ from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import FILL, identity_hash, thaw
 from drift.manager.models import IngestBatch, ResearchPacket
 from drift.manager.service import ManagerError, _pending_executions
-from drift.prospective import native_plan, native_worker, whole
+from drift.prospective import native_plan, native_worker, whole, whole_market
 from drift.prospective.config import TRADING_SYMBOLS
 from drift.prospective.locking import pilot_lock
 from drift.prospective.window import _immutable_write
@@ -683,14 +683,52 @@ def run(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
     if state.is_symlink():
         raise ValueError("learning state must be a private local directory")
     state = state.resolve()
-    whole.require_separate_state(
-        state, Path.home() / ".local/share/drift/prospective-single-sol"
-    )
+    local = Path.home() / ".local/share/drift"
+    if (
+        (state / whole.BOOK).exists()
+        or whole_market.configured(state)
+        or any(
+            state.is_relative_to(protected) or protected.is_relative_to(state)
+            for protected in (local / "prospective-single-sol", local / "paper-trial")
+        )
+    ):
+        raise ValueError("historical learning must use a separate research directory")
+    whole.require_separate_state(state, local / "prospective-single-sol")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if state.stat().st_mode & 0o077:
         raise ValueError("learning state must be a private local directory")
     with pilot_lock(state):
         return _coordinate(state, diagnostic)
+
+
+def _rules(lesson: Lesson) -> dict[str, Any]:
+    return {
+        "hypothesis": lesson.name,
+        "instruction": lesson.instruction,
+        "rubric": lesson.rubric,
+        "selection": "First two chronologically eligible distinct "
+        "source-event categories, before inspecting future outcomes.",
+        "controls": ["cash", "fixed_SPY", "ETF_22_close_trend", "matched_SPY"],
+        "control_target_dollars_before_fee": str(CONTROL_BUDGET),
+        "fill": "Next-session raw IEX opening bar and close mark. $1 per fill.",
+        "weekly_ceiling_used_percent": WEEKLY_CEILING,
+        "short_ceiling_used_percent": SHORT_CEILING,
+        "per_turn_buffer_points": PER_TURN_BUFFER,
+        "turns_maximum": 5,
+        "automatic_retests": 0,
+        "exposure_difference_dollars": str(EXPOSURE_TOLERANCE),
+        "comparable_residual_loss_threshold_dollars": str(DOWNSIDE_TOLERANCE),
+        "decision": "Reject invalid or inaccurate lesson replies or material "
+        "comparable residual loss. Retain offline only if quality improves in "
+        "both cases and at least one is exposure-comparable. Otherwise revise "
+        "only if quality improved in any case.",
+        "model": native_worker.MODEL,
+        "effort": native_worker.EFFORT,
+        "worker_binary_sha256": native_worker.BINARY_SHA256,
+        "worker_bootstrap_sha256": native_worker.BOOTSTRAP_SHA256,
+        "whole_mandate_sha256": identity_hash(whole._rules()),
+        "no_tools_instruction": NO_TOOLS,
+    }
 
 
 def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
@@ -718,6 +756,7 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
             "outcome": finished["status"],
             "disposition": finished.get("disposition"),
         }
+    rules = _rules(lesson)
     if not protocol.exists():
         trigger: Trigger | MaterialityTrigger
         if lesson.cases_dir == "cases":
@@ -749,36 +788,10 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
             inputs[name] = identity_hash(case)
         _save(
             protocol,
-            {
-                "hypothesis": lesson.name,
-                "instruction": lesson.instruction,
-                "rubric": lesson.rubric,
-                "trigger": trigger.model_dump(mode="json"),
-                "selection": "First two chronologically eligible distinct "
-                "source-event categories, before inspecting future outcomes.",
-                "cases": inputs,
-                "controls": ["cash", "fixed_SPY", "ETF_22_close_trend", "matched_SPY"],
-                "fill": "Next-session raw IEX opening bar and close mark. $1 per fill.",
-                "weekly_ceiling_used_percent": WEEKLY_CEILING,
-                "short_ceiling_used_percent": SHORT_CEILING,
-                "per_turn_buffer_points": PER_TURN_BUFFER,
-                "turns_maximum": 5,
-                "automatic_retests": 0,
-                "exposure_difference_dollars": str(EXPOSURE_TOLERANCE),
-                "comparable_residual_loss_threshold_dollars": str(DOWNSIDE_TOLERANCE),
-                "decision": "Reject invalid or inaccurate lesson replies or material "
-                "comparable residual loss. Retain offline only if quality improves in "
-                "both cases and at least one is exposure-comparable. Otherwise revise "
-                "only if quality improved in any case.",
-                "model": native_worker.MODEL,
-                "effort": native_worker.EFFORT,
-            },
+            {**rules, "trigger": trigger.model_dump(mode="json"), "cases": inputs},
         )
     frozen = json.loads(protocol.read_bytes())
-    if (
-        frozen.get("instruction") != lesson.instruction
-        or frozen.get("rubric") != lesson.rubric
-    ):
+    if any(frozen.get(key) != value for key, value in rules.items()):
         raise ValueError("existing study must finish under its frozen protocol")
     cases = [
         Scenario.model_validate_json((directory / name).read_bytes())

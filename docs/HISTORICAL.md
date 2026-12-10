@@ -283,7 +283,7 @@ impairment.
 On the XOM window the baseline bought XOM and the lesson chose SPY.
 The lesson reduced the return above matched SPY by $18.85, beyond the
 frozen $10 loss threshold in the exposure-comparable window. In the PG
-window, the lesson held PG and added SPY. Its $1,797.65 exposure increase
+window, the lesson bought five PG shares and four SPY shares. Its $1,797.65 exposure increase
 exceeded the $1,500 comparison bound. Turnover totaled $1,670.25 against
 $4,452.31 and fees totaled $2 against $3. Reject the lesson as an allocation
 instruction. Keep the reasoning observations for offline analysis, with

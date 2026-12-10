@@ -63,6 +63,10 @@ class Deployment(FrozenModel):
 def _timer_origin(
     database: Path, deployment: Deployment, phase: Phase, now: datetime
 ) -> dict[str, str]:
+    if len({binding.task_id for binding in deployment.tasks.values()}) != len(
+        deployment.tasks
+    ):
+        raise ValueError("each authorized T3 phase requires a distinct timer")
     candidates: tuple[Phase, ...] = (
         (phase, "learning") if phase == "close" else (phase,)
     )
@@ -80,7 +84,7 @@ def _timer_origin(
         ) as db:
             rows = db.execute(
                 """
-                SELECT r.run_id, r.requested_at, m.message_id,
+                SELECT s.task_id, r.run_id, r.requested_at, m.message_id,
                        json_extract(m.payload_json, '$.text'),
                        json_extract(m.payload_json, '$.scheduledTaskId')
                 FROM scheduled_tasks s
@@ -120,12 +124,13 @@ def _timer_origin(
         raise ValueError("native T3 scheduler evidence is unavailable") from error
     if len(rows) != 1:
         raise ValueError("exactly one authorized, supervised T3 timer run is required")
-    run_id, requested, message_id, prompt, task_id = rows[0]
+    task_id, run_id, requested, message_id, prompt, message_task_id = rows[0]
     binding = bindings.get(task_id)
     dispatch = datetime.fromisoformat(requested)
     if (
         not now - timedelta(minutes=15) <= dispatch <= now
         or binding is None
+        or task_id != message_task_id
         or not isinstance(prompt, str)
         or hashlib.sha256(prompt.encode()).hexdigest() != binding.prompt_sha256
     ):
@@ -369,6 +374,9 @@ def _learn_after_close(
         raise ValueError("the periodic learning task is restricted to Friday")
     if deployment.learning_state is None:
         raise ValueError("the periodic learning state is not configured")
+    research = deployment.learning_state.resolve()
+    if research.is_relative_to(state) or state.is_relative_to(research):
+        raise ValueError("the periodic learning state overlaps the production book")
     with whole_market.live_scope(state):
         calendar, _, _ = verify_current_window(state / whole_market.CALENDAR)
         if not calendar.is_session(day):

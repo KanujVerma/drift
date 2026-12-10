@@ -3,6 +3,7 @@
 import json
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid7
@@ -12,7 +13,8 @@ from test_prospective_whole import START, evidence, packet
 
 from drift.historical import learning
 from drift.manager.models import IngestBatch, SimulationSession
-from drift.prospective import native_plan, native_worker
+from drift.prospective import native_plan, native_worker, whole
+from drift.prospective.config import TRADING_SYMBOLS
 
 CANDIDATE = {
     "status": "held_out_replay_candidate",
@@ -65,7 +67,7 @@ def _case(offset: int, category: str) -> learning.Scenario:
                 evidence(
                     symbol, role, at, price=price, available=at + timedelta(seconds=1)
                 )
-                for symbol in learning.TRADING_SYMBOLS
+                for symbol in TRADING_SYMBOLS
             ),
         )
 
@@ -99,6 +101,13 @@ def test_insufficient_evidence_and_fresh_cases_spend_nothing(tmp_path: Path) -> 
         "eligible_cases": 0,
     }
     assert not list(state.glob("*/protocol.json"))
+
+
+def test_learning_refuses_an_existing_whole_book(tmp_path: Path) -> None:
+    (tmp_path / whole.BOOK).touch()
+    with pytest.raises(ValueError, match="separate research directory"):
+        learning.run(tmp_path, CANDIDATE)
+    assert not (tmp_path / ".pilot.lock").exists()
 
 
 def test_learning_freezes_before_inference_and_never_retests_terminal_result(
@@ -141,6 +150,10 @@ def test_learning_freezes_before_inference_and_never_retests_terminal_result(
     monkeypatch.setattr(learning, "_generate", fake_generate)
     assert learning.run(state, CANDIDATE)["status"] == "quota_deferred"
     assert received == []
+    with monkeypatch.context() as changed_gate:
+        changed_gate.setattr(learning, "DOWNSIDE_TOLERANCE", Decimal("50"))
+        with pytest.raises(ValueError, match="frozen protocol"):
+            learning.run(state, CANDIDATE)
     ready = True
     result = learning.run(state, {"status": "no_candidate"})
     assert result["status"] == "completed"

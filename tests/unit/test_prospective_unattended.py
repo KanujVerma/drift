@@ -5,10 +5,10 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid7
@@ -29,6 +29,7 @@ from test_prospective_whole import (
 from test_prospective_whole_live import PRIOR, market, write_inline_trace
 from test_prospective_window import _nyse_html
 
+from drift.historical import learning
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import FILL, PROSPECTIVE_SEAL, identity_hash, thaw
 from drift.manager.models import EvidenceItem
@@ -577,6 +578,44 @@ def test_weekly_learning_checks_only_decision_time_citations(
     assert repeated["mark"] == "duplicate"
     assert repeated["ledger_head"] == closed["ledger_head"]
     assert repeated["learning_review"] == report
+    if case == "valid":
+
+        class Calendar:
+            def is_session(self, candidate: date) -> bool:
+                return candidate == friday.date()
+
+            def close(self, _: date) -> datetime:
+                return friday
+
+        research = tmp_path / "research"
+        production = state / whole.BOOK
+        before = production.read_bytes()
+        deployment = scheduled.Deployment(
+            state=state,
+            book_id=events[0].entity_id,
+            owner_thread_id="owner",
+            project_id="drift",
+            coordinator_provider="managed",
+            tasks={},
+            learning_state=research,
+        )
+
+        def evaluate(path: Path, diagnostic: dict[str, object]) -> dict[str, str]:
+            assert path == research and diagnostic == report
+            return {"status": "quota_deferred"}
+
+        monkeypatch.setattr(whole_market, "live_scope", lambda _: nullcontext())
+        monkeypatch.setattr(whole_market, "is_live_open", lambda _: True)
+        monkeypatch.setattr(scheduled, "_weekly_learning", lambda *_: report)
+        monkeypatch.setattr(
+            scheduled, "verify_current_window", lambda _: (Calendar(), None, None)
+        )
+        monkeypatch.setattr(learning, "run", evaluate)
+        result = scheduled._learn_after_close(
+            deployment, state, friday + timedelta(hours=1)
+        )
+        assert result["status"] == "quota_deferred"
+        assert production.read_bytes() == before
 
 
 @pytest.mark.parametrize(
@@ -671,6 +710,26 @@ def test_t3_origin_rejects_manual_approvals_and_full_access(
         scheduled._timer_origin(database, deployment, command_phase, START)["run_id"]
         == "run"
     )
+    if bound_phase == "learning":
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "UPDATE orchestration_v2_projection_messages SET payload_json = ?",
+                (
+                    json.dumps(
+                        {
+                            "text": "regular closing prompt",
+                            "scheduledTaskId": deployment.tasks["close"].task_id,
+                        }
+                    ),
+                ),
+            )
+        with pytest.raises(ValueError, match="authorized dispatch"):
+            scheduled._timer_origin(database, deployment, command_phase, START)
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "UPDATE orchestration_v2_projection_messages SET payload_json = ?",
+                (json.dumps({"text": "approved prompt", "scheduledTaskId": TASK_ID}),),
+            )
     with pytest.raises(ValueError, match="authorized dispatch"):
         scheduled._timer_origin(
             database, deployment, command_phase, START + timedelta(minutes=16)
@@ -681,3 +740,20 @@ def test_t3_origin_rejects_manual_approvals_and_full_access(
         )
     with pytest.raises(ValueError, match="one authorized, supervised T3"):
         scheduled._timer_origin(database, deployment, command_phase, START)
+
+
+def test_periodic_learning_refuses_overlap_before_live_access(tmp_path: Path) -> None:
+    friday = START.replace(day=11, hour=23, minute=0)
+    live = tmp_path / "book"
+    deployment = scheduled.Deployment(
+        state=live,
+        book_id=uuid7(),
+        owner_thread_id="owner",
+        project_id="drift",
+        coordinator_provider="managed",
+        tasks={},
+        learning_state=live / "study",
+    )
+    with pytest.raises(ValueError, match="overlaps the production book"):
+        scheduled._learn_after_close(deployment, live, friday)
+    assert not live.exists()
