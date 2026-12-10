@@ -9,9 +9,12 @@ that product; they are not the product's final purpose.
 **Current boundary:** This repository contains offline research proposal
 validation, evidence, portfolio accounting, risk building blocks, and a
 simulation-only supervised portfolio cycle (`python -m drift.manager`).
-`python -m drift.prospective` provides the supervised prospective workflow described
-in [docs/V02.md](docs/V02.md). `python -m drift.historical` replays the same
-cycle on past prices without writing those books; see
+`python -m drift.prospective` runs the
+[whole-portfolio simulation](docs/WHOLE_PORTFOLIO.md) and the
+[v0.6 pilot](docs/V02.md). The current whole-portfolio schedule is supervised
+pending production acceptance of the restricted T3 command and standalone worker.
+`python -m drift.historical` replays the same cycle on past prices without
+writing those books. See
 [docs/HISTORICAL.md](docs/HISTORICAL.md). The separate
 [supervised paper trial](docs/PAPER.md) prepares and reconciles one explicitly
 approved Alpaca paper order. The December 9 trial filled and reconciled.

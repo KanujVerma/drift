@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+case "${1-}" in
+  morning|close|early-close|readback) ;;
+  *) exit 2 ;;
+esac
+[ "$#" -eq 1 ] || exit 2
+project="$(CDPATH='' cd -- "${0%/*}/.." && pwd -P)"
+owner="$(/usr/bin/id -un)"
+home="$(/usr/bin/dscacheutil -q user -a name "$owner" | /usr/bin/awk '$1 == "dir:" {print $2}')"
+[ -n "$home" ] || exit 2
+
+cd -- "$project"
+exec /usr/bin/env -i HOME="$home" USER="$owner" LOGNAME="$owner" \
+    PATH="$home/.local/bin:/usr/bin:/bin" LANG=en_US.UTF-8 \
+    "$project/.venv/bin/python" -I -m drift.prospective.scheduled "$1"

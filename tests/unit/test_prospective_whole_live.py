@@ -1,5 +1,6 @@
 """Drive the whole live CLI with controlled wall time and source responses."""
 
+import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -71,6 +72,51 @@ def market(now: datetime, *, closed: bool = False) -> Collection:
         corporate_actions_complete=True,
         corporate_actions_received_at=now - timedelta(seconds=1),
     )
+
+
+def write_inline_trace(
+    path: Path, thread: dict[str, Any], prompt: str, answer: str
+) -> str:
+    turn = thread["turns"][0]
+    turn_id = turn["id"]
+    rows = [
+        (
+            "session_meta",
+            {"id": thread["id"], "model_provider": thread["modelProvider"]},
+        ),
+        ("event_msg", {"type": "task_started", "turn_id": turn_id}),
+        (
+            "turn_context",
+            {"turn_id": turn_id, "model": thread["model"], "effort": "xhigh"},
+        ),
+        (
+            "response_item",
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": prompt}],
+            },
+        ),
+        (
+            "response_item",
+            {
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": answer}],
+            },
+        ),
+        (
+            "event_msg",
+            {"type": "task_complete", "turn_id": turn_id, "last_agent_message": answer},
+        ),
+    ]
+    raw = "".join(
+        json.dumps({"type": kind, "payload": payload}) + "\n" for kind, payload in rows
+    ).encode()
+    path.write_bytes(raw)
+    thread["path"] = str(path)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def test_identical_claim_race_does_not_grant_a_second_dispatch(
@@ -296,6 +342,11 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
             ],
         }
     ]
+    trace = write_inline_trace(
+        state / "test-trace.jsonl", thread, prompt.read_text(), answer
+    )
+    runtime["trace_sha256"] = trace
+    runtime_file.write_text(json.dumps(runtime))
     thread["modelProvider"] = other_provider
     refuse(state, capsys, "sole turn", "recover-turn", day)
     assert not retained_reply.exists()
@@ -358,7 +409,7 @@ def test_source_verified_live_cli_with_native_evidence_and_restart(
         state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file)
     )["stage_hash"]
     inspected = call(state, capsys, "inspect-stage")["stage"]
-    assert inspected["native_runtime"]["trace_sha256"] == "a" * 64
+    assert inspected["native_runtime"]["trace_sha256"] == trace
     assert inspected["native_turn_id"] == turn_id
     assert inspected["native_reply_sha256"] == identity_hash(
         native_plan.TurnReply.model_validate_json(json.dumps(recovered))
@@ -600,20 +651,6 @@ def stage_live_plan(
     plan_file = state.parent / "fixture-live-plan.json"
     plan_file.write_text(answer)
     runtime_file = state.parent / "fixture-live-runtime.json"
-    runtime_file.write_text(
-        json.dumps(
-            {
-                "engine": "codex",
-                "model": "gpt-6.2-sol",
-                "reasoning_effort": "xhigh",
-                "session_id": session_id,
-                "trace_sha256": "a" * 64,
-                "completed_at": now.isoformat(),
-                "receipt_hash": plan["receipt_hash"],
-                "plan_sha256": identity_hash(PortfolioPlan.model_validate_json(answer)),
-            }
-        )
-    )
     stamp = int(now.timestamp())
     transcript = {
         "id": session_id,
@@ -637,11 +674,25 @@ def stage_live_plan(
             }
         ],
     }
-    with monkeypatch.context() as native:
-        native.setattr(native_plan, "_thread_read", lambda _: transcript)
-        return call(
-            state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file)
+    trace = write_inline_trace(
+        state / f"test-trace-{session_id}.jsonl", transcript, prompt, answer
+    )
+    runtime_file.write_text(
+        json.dumps(
+            {
+                "engine": "codex",
+                "model": "gpt-6.2-sol",
+                "reasoning_effort": "xhigh",
+                "session_id": session_id,
+                "trace_sha256": trace,
+                "completed_at": now.isoformat(),
+                "receipt_hash": plan["receipt_hash"],
+                "plan_sha256": identity_hash(PortfolioPlan.model_validate_json(answer)),
+            }
         )
+    )
+    monkeypatch.setattr(native_plan, "_thread_read", lambda _: transcript)
+    return call(state, capsys, "stage", str(plan_file), "--runtime", str(runtime_file))
 
 
 def seal_live_buys(
@@ -1174,7 +1225,7 @@ def test_file_claim_binds_stage_to_recovered_native_trace(
         lambda *_: native_plan.TurnReply(
             claim=claim,
             session_id=session,
-            turn_id=uuid7(),
+            turn_id=session,
             started_at=completed,
             completed_at=completed,
             answer=answer,

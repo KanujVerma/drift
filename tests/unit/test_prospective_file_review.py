@@ -314,6 +314,8 @@ def test_exact_file_review_and_idempotent_claim(managed_review: dict[str, Any]) 
         ("changed_file", "differs from the claimed review"),
         ("extra_native_tool", "unrelated tool action"),
         ("full_access", "supervised read-only permissions"),
+        ("t3_auto", "supervised read-only permissions"),
+        ("missing_approval", "exact one-time T3 approval"),
         ("session_approval", "exact one-time T3 approval"),
         ("rewritten_cell", "unrelated tool action"),
         ("filtered_page", "complete exact frozen review"),
@@ -341,8 +343,24 @@ def test_file_recovery_rejects_uncertain_delivery(
                     "SET payload_json=json_set(payload_json,'$.decision',?)",
                     ("acceptForSession",),
                 )
+        case "missing_approval":
+            with sqlite3.connect(case["state"] / "userdata/statev2.sqlite") as db:
+                db.execute("DELETE FROM orchestration_v2_projection_runtime_requests")
         case "full_access":
             rows[1]["payload"]["sandbox_policy"]["type"] = "danger-full-access"
+        case "t3_auto":
+            rows[1]["payload"].update(
+                approval_policy="on-request",
+                approvals_reviewer="auto_review",
+                sandbox_policy={"type": "workspace-write"},
+                permission_profile={
+                    "network": "restricted",
+                    "file_system": {
+                        "type": "restricted",
+                        "entries": [{"access": "read"}, {"access": "write"}],
+                    },
+                },
+            )
         case "rewritten_cell":
             rows[2]["payload"]["input"] += " text('unrelated');"
         case "filtered_page":

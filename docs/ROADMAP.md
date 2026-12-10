@@ -31,7 +31,7 @@ work and evidence rather than a duplicated status board.
    prospective evidence, disclose data and cost gaps, and do not claim a proven
    edge from simulation alone. Source rights and any promotion-grade evidence
    remain subject to their applicable qualification requirements.
-4. **Use one supervised prospective model.** The new simulation uses GPT-6.2
+4. **Use one prospective model.** The simulation uses GPT-6.2
    Sol Extra High; continuous Terra/Sol comparisons are deferred. Preserve prior
    results, report usefulness and costs without assuming an edge, and verify
    operational identity and spending boundaries before launch.
@@ -45,7 +45,7 @@ fixed. Keep study changes in isolated runs with separate evidence.
 
 | Work | Next evidence |
 | --- | --- |
-| Supervised prospective simulation | The December 9 readback retained two sealed decisions and three missed dates. Use the verified full-review file format. Before recurrence, qualify a scheduler-originated plan with a supported read-only permission boundary under the [managed T3 operating gate](WHOLE_PORTFOLIO.md#t3-code-operation-and-calendar-continuation). Reconcile the original settlement tail before extending the same book. |
+| Prospective simulation | The December 9 readback retained two sealed decisions and three missed dates. Standing simulation authorization is in place. The current T3 schedules are supervised kickoffs. Qualify the restricted T3 command and standalone worker under the [operating gate](WHOLE_PORTFOLIO.md#t3-code-operation-and-calendar-continuation) before unattended activation. Reconcile the original settlement tail before extending the same book. |
 | Whole-portfolio historical backtesting | Keep the scripted and native replays. Compare with cash, fixed SPY, exposure-matched SPY and relevant quantitative controls. Record the limits of reconstructed availability and bar-open fills. |
 | Learning and improvement | The catalyst lesson improved explanations with mixed returns. The later valuation lesson held cash in both windows and lagged the baseline. Keep the prospective investor fixed. Use fresh dates and an exposure constraint when testing a narrower valuation lesson. Follow the retention criteria in [the historical guide](HISTORICAL.md#whole-portfolio-learning). |
 | Supervised Alpaca paper | The December 9 trial filled one XOM share at $162.42 and reconciled after restart. The staged December 10 SPY buy remains unsubmitted after its thesis triggered reassessment. Continue the [bounded portfolio rehearsal](PAPER.md#bounded-portfolio-rehearsal) with justified, exact approvals and terminal broker reconciliation. |
@@ -63,9 +63,10 @@ fixed. Keep study changes in isolated runs with separate evidence.
 - **$100 pilot:** Future intent only, after paper validation and a separate
   explicit real-money authorization. The figure is not permission to fund an
   account, connect, place orders or spend money.
-- **Further autonomy:** Consider only with validated evidence, an authorized
-  mandate and separate permission for the proposed operational scope. No phase
-  advances automatically because code exists or a previous check passed.
+- **Unattended simulation:** The standing authorization applies to the existing
+  mandate and included usage. Independently verify the unattended lifecycle
+  before activation. Standing broker-paper authority remains a separate
+  decision after operational qualification.
 
 The exact risk thresholds, provider rights and budgets remain unset where not
 approved. The old D04 and D10 weekly-review cadence and ETF-first experimental

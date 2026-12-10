@@ -1,0 +1,389 @@
+"""Exercise the production stage, resume and closing paths with native records."""
+
+import argparse
+import hashlib
+import json
+import sqlite3
+from copy import deepcopy
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid7
+
+import pytest
+from test_prospective_whole import START, call, plan_document, refuse
+from test_prospective_whole_live import PRIOR, market, write_inline_trace
+from test_prospective_window import _nyse_html
+
+from drift.ledger.sqlite import SQLiteLedger
+from drift.manager.book import identity_hash
+from drift.prospective import (
+    __main__,
+    native_plan,
+    native_worker,
+    scheduled,
+    whole,
+    whole_market,
+    window,
+)
+from drift.prospective.locking import pilot_lock
+
+TASK_ID = "scheduled-task:8766fb72-f42c-4b59-be18-279795faec5c"
+MESSAGE_ID = f"scheduled-task-message:{TASK_ID}:1796874401031:scheduled"
+
+
+def _fixture_worker_trace(
+    trace: Path, thread: dict[str, Any], config: native_worker.WorkerConfiguration
+) -> list[dict[str, Any]]:
+    rows = [json.loads(line) for line in trace.read_bytes().splitlines()]
+    rows[0]["payload"].update(
+        cli_version=native_worker.VERSION,
+        originator="drift_unattended",
+        cwd=str(config.cwd),
+    )
+    turn_id = thread["turns"][0]["id"]
+    rows.insert(
+        2,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "# AGENTS.md instructions\n\n<INSTRUCTIONS>\n"
+                        "fixture instructions\n</INSTRUCTIONS>",
+                    },
+                    {
+                        "type": "input_text",
+                        "text": "<environment_context>\n</environment_context>",
+                    },
+                ],
+                "internal_chat_message_metadata_passthrough": {
+                    "turn_id": turn_id,
+                    "content_item_kinds": [
+                        "agents_md.instructions",
+                        "environments.environment_context",
+                    ],
+                },
+            },
+        },
+    )
+    scoped: dict[str, Any] = {
+        "cwd": str(config.cwd),
+        "approval_policy": "never",
+        "approvals_reviewer": "user",
+        "active_permission_profile": {"id": "driftcycle"},
+        "permission_profile": {
+            "type": "managed",
+            "network": "restricted",
+            "file_system": {
+                "type": "restricted",
+                "entries": [
+                    {
+                        "path": {"type": "special", "value": {"kind": "minimal"}},
+                        "access": "read",
+                    },
+                    {
+                        "path": {"type": "path", "path": str(config.cwd)},
+                        "access": "read",
+                    },
+                    {
+                        "path": {"type": "path", "path": str(config.binary)},
+                        "access": "read",
+                    },
+                ],
+            },
+        },
+    }
+    rows[3]["payload"].update(
+        **scoped,
+        sandbox_policy={"type": "read-only"},
+        file_system_sandbox_policy={
+            "kind": "restricted",
+            "entries": scoped["permission_profile"]["file_system"]["entries"],
+        },
+    )
+    rows.insert(
+        4,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "thread_settings_applied",
+                "thread_id": thread["id"],
+                "thread_settings": {
+                    **scoped,
+                    "model": native_worker.MODEL,
+                    "reasoning_effort": native_worker.EFFORT,
+                    "model_provider_id": "openai",
+                    "service_tier": "default",
+                },
+            },
+        },
+    )
+    return rows
+
+
+def _write_trace(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def test_worker_trace_is_required_at_live_stage_approval_and_seal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = PRIOR.replace(hour=22)
+    monkeypatch.setattr(window, "_clock", lambda: now)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), now))
+    monkeypatch.setattr(whole_market, "_clock", lambda: now)
+    monkeypatch.setattr(whole_market, "collect_live", lambda **_: market(now))
+    monkeypatch.setattr(__main__, "_moment", lambda _: now)
+    state = tmp_path / "live"
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=2)
+    call(state, capsys, "open-live")
+    now += timedelta(seconds=1)
+    call(state, capsys, "collect-live")
+    review = call(state, capsys, "context")
+    frozen = (json.dumps(review, indent=2, sort_keys=True) + "\n").encode()
+    config = native_worker.WorkerConfiguration(
+        request_id=uuid7(),
+        cwd=tmp_path / "planner",
+        binary=tmp_path / "codex",
+        review_sha256=hashlib.sha256(frozen).hexdigest(),
+        instructions_sha256=hashlib.sha256(b"fixture instructions").hexdigest(),
+        disabled_mcp_servers=(),
+    )
+    prompt = config.prompt(frozen)
+    session, turn = uuid7(), uuid7()
+    usage = native_worker.WorkerUsage(used_percent=(10,))
+    claim = native_plan.claim_turn(
+        state,
+        now.date(),
+        review["receipt"]["review_hash"],
+        session,
+        prompt,
+        now,
+        worker=config,
+        usage_before=usage,
+        timer_message_id=MESSAGE_ID,
+    )
+    assert claim["status"] == "claimed"
+    answer = json.dumps(plan_document(review, []))
+    stamp = int(now.timestamp())
+    thread = {
+        "id": str(session),
+        "model": native_worker.MODEL,
+        "modelProvider": "openai",
+        "reasoningEffort": native_worker.EFFORT,
+        "turns": [
+            {
+                "id": str(turn),
+                "status": "completed",
+                "itemsView": "full",
+                "startedAt": stamp,
+                "completedAt": stamp,
+                "items": [
+                    {
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": prompt.decode()}],
+                    },
+                    {"type": "agentMessage", "phase": "final_answer", "text": answer},
+                ],
+            }
+        ],
+    }
+    trace = tmp_path / "native.jsonl"
+    write_inline_trace(trace, thread, prompt.decode(), answer)
+    rows = _fixture_worker_trace(trace, thread, config)
+    _write_trace(trace, rows)
+    monkeypatch.setattr(native_plan, "_thread_read", lambda _: thread)
+
+    def stage() -> dict[str, object]:
+        with pilot_lock(state):
+            return whole.run(
+                argparse.Namespace(state=state, operation="stage-worker"), lambda: now
+            )
+
+    with pytest.raises(OSError, match="plan-worker-completion"):
+        stage()
+    native_plan.record_worker_completion(state, now.date(), session, turn, usage)
+
+    final_path = tmp_path / "exact-plan.json"
+    final_path.write_text(answer)
+    runtime_path = tmp_path / "runtime.json"
+    runtime_path.write_text(
+        json.dumps(
+            {
+                "engine": "codex",
+                "model": "gpt-6.2-sol",
+                "reasoning_effort": "xhigh",
+                "session_id": str(session),
+                "completed_at": now.isoformat(),
+                "trace_sha256": hashlib.sha256(trace.read_bytes()).hexdigest(),
+                "receipt_hash": review["receipt"]["review_hash"],
+                "plan_sha256": identity_hash(
+                    whole.PortfolioPlan.model_validate_json(answer)
+                ),
+            }
+        )
+    )
+    command = ("stage", str(final_path), "--runtime", str(runtime_path))
+    hidden = {
+        "type": "response_item",
+        "payload": {"type": "custom_tool_call", "name": "exec"},
+    }
+    _write_trace(trace, rows[:5] + [hidden] + rows[5:])
+    with pytest.raises(ValueError, match="unexpected planner action"):
+        stage()
+    refuse(state, capsys, "unexpected planner action", *command)
+    assert call(state, capsys, "inspect-stage")["stage_hash"] is None
+
+    permissions = deepcopy(rows)
+    permissions[3]["payload"]["permission_profile"]["network"] = "enabled"
+    _write_trace(trace, permissions)
+    with pytest.raises(ValueError, match="unauthorized standalone planner permissions"):
+        stage()
+
+    _write_trace(trace, rows[:5] + [rows[5]] + rows[5:])
+    with pytest.raises(ValueError, match="inconsistent final answer"):
+        stage()
+
+    _write_trace(trace, rows)
+    stage_hash = str(stage()["stage_hash"])
+    assert call(state, capsys, *command)["stage_hash"] == stage_hash
+    recorded = call(state, capsys, "inspect-stage")["stage"]
+    assert recorded["native_worker_request_id"] == str(config.request_id)
+    assert recorded["native_worker_config_sha256"] == identity_hash(config)
+    assert (
+        recorded["native_runtime"]["trace_sha256"]
+        == hashlib.sha256(trace.read_bytes()).hexdigest()
+    )
+
+    approval = (
+        "review-stage",
+        stage_hash,
+        "--actor",
+        "fixture",
+        "--decision",
+        "approve",
+        "--rationale",
+        "verify exact worker response",
+    )
+    trace.unlink()
+    refuse(state, capsys, "trace is missing", *approval)
+    _write_trace(trace, rows)
+    call(state, capsys, *approval)
+
+    _write_trace(trace, rows[:-1])
+    refuse(state, capsys, "trace is incomplete", "resume-stage", stage_hash)
+    assert call(state, capsys, "settle")["execution"]["status"] == "idle"
+    _write_trace(trace, rows)
+    sealed = call(state, capsys, "resume-stage", stage_hash)
+    assert sealed["status"] == "sealed"
+    trace.unlink()
+    assert call(state, capsys, "resume-stage", stage_hash) == sealed
+
+    now = START.replace(hour=21, minute=45)
+    monkeypatch.setattr(
+        whole_market, "collect_live", lambda **_: market(now, closed=True)
+    )
+    with pilot_lock(state):
+        report = scheduled._close(state, lambda: now, now.date(), (now.date(),))
+    assert report["owner_summary"] == f"Closing NAV for {now.date()} is $10,000.00."
+    events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
+    assert report["ledger_head"] == events[-1].event_hash
+
+
+def test_t3_origin_rejects_manual_approvals_and_full_access(tmp_path: Path) -> None:
+    database = tmp_path / "t3-projection.sqlite"
+    deployment = scheduled.Deployment(
+        state=tmp_path,
+        book_id=uuid7(),
+        owner_thread_id="owner",
+        project_id="drift",
+        coordinator_provider="managed",
+        tasks={
+            "morning": scheduled.TaskBinding(
+                task_id=TASK_ID,
+                prompt_sha256=hashlib.sha256(b"approved prompt").hexdigest(),
+            )
+        },
+    )
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE scheduled_tasks (
+                task_id, thread_id, project_id, thread_mode, enabled, last_run_status,
+                pending_outcome_message_id
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id, project_id, runtime_mode
+            );
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id, thread_id, status, requested_at, payload_json
+            );
+            CREATE TABLE orchestration_v2_projection_run_attempts (
+                attempt_id, run_id, thread_id, payload_json
+            );
+            CREATE TABLE orchestration_v2_projection_messages (
+                thread_id, message_id, role, payload_json
+            );
+            INSERT INTO orchestration_v2_projection_threads
+            VALUES ('owner','drift','approval-required');
+        """)
+        db.execute(
+            "INSERT INTO scheduled_tasks VALUES (?, 'owner', 'drift', "
+            "'fresh_session', 1, 'succeeded', ?)",
+            (TASK_ID, MESSAGE_ID),
+        )
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs "
+            "VALUES ('run','owner','running',?,?)",
+            (
+                START.isoformat(),
+                json.dumps(
+                    {
+                        "userMessageId": MESSAGE_ID,
+                        "activeAttemptId": "attempt",
+                        "providerInstanceId": "managed",
+                    }
+                ),
+            ),
+        )
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts "
+            "VALUES ('attempt','run','owner',?)",
+            (
+                json.dumps(
+                    {
+                        "startedModes": {
+                            "runtimeMode": "approval-required",
+                            "interactionMode": "default",
+                        }
+                    }
+                ),
+            ),
+        )
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages "
+            "VALUES ('owner',?,'user',?)",
+            (
+                MESSAGE_ID,
+                json.dumps({"text": "approved prompt", "scheduledTaskId": TASK_ID}),
+            ),
+        )
+    assert (
+        scheduled._timer_origin(database, deployment, "morning", START)["run_id"]
+        == "run"
+    )
+    with pytest.raises(ValueError, match="authorized dispatch"):
+        scheduled._timer_origin(
+            database, deployment, "morning", START + timedelta(minutes=16)
+        )
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET runtime_mode='full-access'"
+        )
+    with pytest.raises(ValueError, match="one authorized, supervised T3"):
+        scheduled._timer_origin(database, deployment, "morning", START)

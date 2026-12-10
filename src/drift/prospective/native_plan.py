@@ -18,6 +18,11 @@ from pydantic import Field, model_validator
 
 from drift.domain.common import UUID7, FrozenModel, SHA256Hash, UTCDateTime
 from drift.prospective.file_review import AuthorityRead, FileReview, verify_delivery
+from drift.prospective.native_worker import (
+    WorkerConfiguration,
+    WorkerUsage,
+    verify_inline_trace,
+)
 from drift.prospective.window import _immutable_write
 
 type ModelProvider = Literal["openai", "openai_token_sharing"]
@@ -36,12 +41,32 @@ class TurnClaim(FrozenModel):
     model_provider: ModelProvider = Field(
         "openai", exclude_if=lambda value: value == "openai"
     )
+    worker: WorkerConfiguration | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    usage_before: WorkerUsage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    timer_message_id: str | None = Field(
+        default=None,
+        pattern=r"^scheduled-task-message:scheduled-task:[0-9a-f-]{36}:\d+:scheduled$",
+        exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def check_identity(self) -> TurnClaim:
-        if (self.session_id is None) == (self.frozen_file is None) or (
-            self.frozen_file is not None
-            and self.model_provider != "openai_token_sharing"
+        if (
+            (self.session_id is None) == (self.frozen_file is None)
+            or (
+                self.frozen_file is not None
+                and self.model_provider != "openai_token_sharing"
+            )
+            or (self.worker is None) != (self.usage_before is None)
+            or (self.worker is None) != (self.timer_message_id is None)
+            or (
+                self.worker is not None
+                and (self.session_id is None or self.model_provider != "openai")
+            )
         ):
             raise ValueError(
                 "claim requires a native session or a managed frozen review"
@@ -61,6 +86,15 @@ class TurnReply(FrozenModel):
     trace_sha256: SHA256Hash | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    usage_after: WorkerUsage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class WorkerCompletion(FrozenModel):
+    session_id: UUID7
+    turn_id: UUID7
+    usage_after: WorkerUsage
 
 
 def claim_path(state: Path, day: date) -> Path:
@@ -75,6 +109,10 @@ def claim_turn(
     prompt: bytes,
     now: datetime,
     model_provider: ModelProvider = "openai",
+    *,
+    worker: WorkerConfiguration | None = None,
+    usage_before: WorkerUsage | None = None,
+    timer_message_id: str | None = None,
 ) -> dict[str, Any]:
     path = claim_path(state, day)
     prior = load_claim(state, day)
@@ -85,11 +123,17 @@ def claim_turn(
             prior.session_id,
             prior.prompt_sha256,
             prior.model_provider,
+            prior.worker,
+            prior.usage_before,
+            prior.timer_message_id,
         ) != (
             review_hash,
             session_id,
             digest,
             model_provider,
+            worker,
+            usage_before,
+            timer_message_id,
         ):
             raise ValueError("a different native turn is already claimed for this date")
         return {"status": "already_claimed", "claim": prior.model_dump(mode="json")}
@@ -99,8 +143,13 @@ def claim_turn(
         prompt_sha256=digest,
         claimed_at=now,
         model_provider=model_provider,
+        worker=worker,
+        usage_before=usage_before,
+        timer_message_id=timer_message_id,
     )
     created = _immutable_write(path, claim.model_dump_json().encode())
+    if created:
+        _sync_state(state)
     status = "claimed" if created else "already_claimed"
     return {"status": status, "claim": claim.model_dump(mode="json")}
 
@@ -148,16 +197,31 @@ def claim_file_turn(
     )
     if not _immutable_write(claim_path(state, day), claim.model_dump_json().encode()):
         return {"status": "already_claimed", "claim": claim.model_dump(mode="json")}
-    directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    _sync_state(state)
     return {
         "status": "claimed",
         "claim": claim.model_dump(mode="json"),
         "message": message,
     }
+
+
+def _sync_state(state: Path) -> None:
+    directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def record_worker_completion(
+    state: Path, day: date, session: UUID, turn: UUID, usage: WorkerUsage
+) -> None:
+    completion = WorkerCompletion(session_id=session, turn_id=turn, usage_after=usage)
+    _immutable_write(
+        state / f"plan-worker-completion-{day}.json",
+        completion.model_dump_json().encode(),
+    )
+    _sync_state(state)
 
 
 def load_claim(state: Path, day: date) -> TurnClaim | None:
@@ -167,7 +231,9 @@ def load_claim(state: Path, day: date) -> TurnClaim | None:
     return TurnClaim.model_validate_json(path.read_bytes())
 
 
-def recover_reply(state: Path, day: date, claim: TurnClaim) -> TurnReply:
+def recover_reply(
+    state: Path, day: date, claim: TurnClaim, *, frozen: bytes | None = None
+) -> TurnReply:
     path = state / f"plan-reply-{day.isoformat()}.json"
     file = claim.frozen_file
     session = (
@@ -202,6 +268,12 @@ def recover_reply(state: Path, day: date, claim: TurnClaim) -> TurnReply:
         or hashlib.sha256(source["text"].encode()).hexdigest() != claim.prompt_sha256
     ):
         raise ValueError("native turn does not contain the exact claimed input")
+    if (
+        claim.worker is not None
+        and frozen is not None
+        and (claim.worker.prompt(frozen) != source["text"].encode())
+    ):
+        raise ValueError("the original worker input differs from the frozen review")
     if file is None and any(
         item["type"] not in {"userMessage", "reasoning", "agentMessage"}
         for item in turn["items"]
@@ -216,8 +288,20 @@ def recover_reply(state: Path, day: date, claim: TurnClaim) -> TurnReply:
         raise ValueError("native final answer is unavailable or ambiguous")
     (answer,) = finals
     trace_sha256 = (
-        verify_delivery(file, thread, turn, answer) if file is not None else None
+        verify_delivery(file, thread, turn, answer)
+        if file is not None
+        else verify_inline_trace(
+            thread, turn, claim.prompt_sha256, answer, claim.worker
+        )
     )
+    usage_after = None
+    if claim.worker is not None:
+        completion = WorkerCompletion.model_validate_json(
+            (state / f"plan-worker-completion-{day}.json").read_bytes()
+        )
+        if (completion.session_id, str(completion.turn_id)) != (session, turn["id"]):
+            raise ValueError("worker completion does not match the exact native turn")
+        usage_after = completion.usage_after
     reply = TurnReply(
         claim=claim,
         session_id=session if file is not None else None,
@@ -226,11 +310,21 @@ def recover_reply(state: Path, day: date, claim: TurnClaim) -> TurnReply:
         completed_at=completed,
         answer=answer,
         trace_sha256=trace_sha256,
+        usage_after=usage_after,
     )
-    if path.exists() and TurnReply.model_validate_json(path.read_bytes()) != reply:
-        raise ValueError("the retained reply differs from the original native reply")
-    if not path.exists():
+    if path.exists():
+        saved = TurnReply.model_validate_json(path.read_bytes())
+        if saved != reply and not (
+            file is None
+            and claim.worker is None
+            and saved == reply.model_copy(update={"trace_sha256": None})
+        ):
+            raise ValueError(
+                "the retained reply differs from the original native reply"
+            )
+    else:
         _immutable_write(path, reply.model_dump_json().encode())
+        _sync_state(state)
     return reply
 
 

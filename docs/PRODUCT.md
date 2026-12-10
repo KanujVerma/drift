@@ -29,10 +29,12 @@ See [architecture](ARCHITECTURE.md) for current capabilities and boundaries and
   connection, an order or use of capital today. The supervised Alpaca paper
   validation uses a separate paper account and exact supervised approvals.
   A standing paper mandate and autonomous dispatch are separate owner decisions.
-- The supervised prospective simulation uses GPT-6.2 Sol Extra High with one
-  $10,000 simulated portfolio. Continuous Terra/Sol comparisons are deferred;
-  prior evaluation results remain historical evidence. Provider calls and
-  spending remain subject to the separately verified operational boundary.
+- Prospective simulation uses GPT-6.2 Sol Extra High with one $10,000 simulated
+  portfolio. Standing authorization covers routine operations within the
+  existing mandate and included subscription usage. Unattended activation
+  requires independent verification of the
+  [operating boundary](WHOLE_PORTFOLIO.md#t3-code-operation-and-calendar-continuation).
+  Continuous Terra/Sol comparisons are deferred.
 
 ## Not yet approved
 
