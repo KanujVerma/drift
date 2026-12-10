@@ -28,7 +28,6 @@ from drift.prospective.trade_identity import normalize_trade_id
 from drift.prospective.window import NY, active_window
 
 MANDATE_FILE = "standing-buy.json"
-QUOTE_AGE = timedelta(seconds=30)
 
 
 def load_mandate(state: Path, now: datetime) -> paper.StandingMandate:
@@ -266,7 +265,10 @@ def check_dispatch(
                 "standing paper prospective evidence changed before dispatch"
             )
         at = clock()
-        if not max(session.opened_at, proposal.as_of, at - QUOTE_AGE) <= stamp <= at:
+        if (
+            stamp <= seal.timestamp
+            or not max(session.opened_at, at - paper.MAX_QUOTE_AGE) <= stamp <= at
+        ):
             raise ValueError(
                 "standing paper quote is stale or outside the decision session"
             )

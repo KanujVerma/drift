@@ -235,6 +235,7 @@ def rehearsal(
     )
 
     def seal(*symbols: str) -> dict[str, UUID]:
+        nonlocal now
         review = call(source, capsys, "context")
         actions = [(symbol, "buy", 1) for symbol in symbols]
         if now.date() == DAY.date():
@@ -248,6 +249,8 @@ def rehearsal(
         stage = stage_live_plan(source, capsys, now, monkeypatch, review, plan)[
             "stage_hash"
         ]
+        if now.date() == DAY.date():
+            now += timedelta(seconds=5)
         call(
             source,
             capsys,
@@ -381,7 +384,9 @@ def test_standing_buy_submits_once_and_blocks_second_buy_after_terminal(
         ("same-time-research", "requires review of changed evidence"),
         ("changed-price", "ask exceeds the prepared limit"),
         ("stale-quote", "quote is stale"),
+        ("pre-seal-quote", "quote is stale"),
         ("late-stale-quote", "quote is stale"),
+        ("expired-at-post", "quote expired before submission"),
         ("nonfirm-quote", "regular firm quote"),
         ("reassessment", "price reassessment condition"),
         ("over-reference", "exceeds the cited"),
@@ -417,6 +422,8 @@ def test_standing_refusals_send_no_post(
         broker.ask = 103
     if scenario == "stale-quote":
         broker.quote_age = timedelta(seconds=31)
+    if scenario == "pre-seal-quote":
+        broker.quote_age = timedelta(seconds=12)
     if scenario == "nonfirm-quote":
         broker.condition = "H"
     if scenario == "reassessment":
@@ -451,6 +458,19 @@ def test_standing_refusals_send_no_post(
             return event
 
         monkeypatch.setattr(paper, "_record", stop_after_attempt)
+    if scenario == "expired-at-post":
+        read_mandate = paper_standing.load_mandate
+        reads = 0
+
+        def advance_after_final_read(*args: Any) -> paper.StandingMandate:
+            nonlocal reads
+            mandate = read_mandate(*args)
+            reads += 1
+            if reads == 3:
+                broker.at += timedelta(seconds=30)
+            return mandate
+
+        monkeypatch.setattr(paper_standing, "load_mandate", advance_after_final_read)
     if scenario == "revoked":
         broker.on_quote = (rehearsal.state / paper_standing.MANDATE_FILE).unlink
     if scenario in {"changed-research", "same-time-research"}:
@@ -483,6 +503,7 @@ def test_standing_refusals_send_no_post(
         "late-stale-quote",
         "late-drawdown",
         "late-position-cap",
+        "expired-at-post",
     }:
         assert (
             rehearsal.journal.verified_events()[-1].event_type

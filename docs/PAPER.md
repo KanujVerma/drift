@@ -162,7 +162,7 @@ require operator judgment.
 The buy limit must be at or below the latest eligible cited price rounded down
 to cents. An eligible reference is a pinned-feed trade from the regular session
 or the preceding session's pinned raw close. Alpaca must return a regular
-two-sided quote on that feed, observed after the decision and no more than
+two-sided quote on that feed, observed after the seal and no more than
 30 seconds old, with its ask at or below the limit. An unavailable or non-firm
 quote blocks dispatch. Drift rechecks the source ledger, authority, cash,
 buying power, open orders, marked holdings and sleeve limits before the POST.

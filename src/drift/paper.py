@@ -58,6 +58,7 @@ ATTEMPTED = "paper.attempted"
 EXPIRED_BEFORE_POST = "paper.expired_before_post"
 BLOCKED_BEFORE_POST = "paper.blocked_before_post"
 STOP_FILE = "STOP"
+MAX_QUOTE_AGE = timedelta(seconds=30)
 SUBMISSION = "paper.submission_readback"
 RECONCILIATION = "paper.reconciliation"
 TERMINAL = frozenset(("filled", "expired", "canceled", "rejected"))
@@ -621,10 +622,16 @@ def _submit(
     try:
         if recheck is not None:
             recheck()
+        _require_owner_running(ledger.path.parent)
         before_post = clock()
         if isinstance(approval, StandingMandate):
             approval.require_active(before_post)
-        _require_owner_running(ledger.path.parent)
+        if standing_evidence is not None and not (
+            timedelta(0)
+            <= before_post - _timestamp(standing_evidence, "quote_at")
+            <= MAX_QUOTE_AGE
+        ):
+            raise ValueError("standing paper quote expired before submission")
     except (OSError, ValueError, LedgerIntegrityError) as error:
         _record(
             ledger,
