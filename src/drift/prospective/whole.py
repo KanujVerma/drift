@@ -52,6 +52,7 @@ from drift.manager.service import (
 from drift.memory.recorder import deterministic_memory_uuid7
 from drift.prospective import native_plan, whole_market
 from drift.prospective.config import CASH, MODELS, TRADING_SYMBOLS, pilot_mandate
+from drift.prospective.file_review import AuthorityRead
 from drift.prospective.window import NY, verify_current_window
 
 BOOK = WHOLE_PORTFOLIO_LEDGER
@@ -90,6 +91,10 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
     claim.add_argument(
         "--model-provider", choices=("openai", "openai_token_sharing"), default="openai"
     )
+    file_claim = commands.add_parser("claim-file-turn")
+    file_claim.add_argument("--timer-task-id")
+    file_claim.add_argument("--cwd", type=Path)
+    file_claim.add_argument("--authority", nargs=2, metavar=("THREAD_ID", "ITEM_ID"))
     recovery = commands.add_parser("recover-turn")
     recovery.add_argument("date", type=date.fromisoformat)
     stage = commands.add_parser("stage")
@@ -234,7 +239,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
     aborted = _abort_for_review(events, review, intent)
     applying = intent is not None and seal is None and aborted is None
 
-    if operation in {"claim-turn", "recover-turn"} and not live:
+    if operation in {"claim-turn", "claim-file-turn", "recover-turn"} and not live:
         raise ValueError("native turn claims require a source-checked live book")
     if operation == "recover-turn":
         claim = native_plan.load_claim(args.state, args.date)
@@ -383,13 +388,12 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
     if review is None or aborted is not None or seal is not None:
         raise ValueError("export an active whole-portfolio review first")
     _require_review_session(packet, now, review.timestamp)
-    if operation == "claim-turn":
+    if operation in {"claim-turn", "claim-file-turn"}:
         assert live
         if stage is not None or events[-1] != review:
             raise ValueError("claim requires the current unstaged review")
         if now.astimezone(NY).time() >= NATIVE_START_CUTOFF_NY:
             raise ValueError("less than 15 minutes remain before the decision cutoff")
-        prompt = args.prompt.read_bytes()
         receipt = (
             json.dumps(
                 _review_output(review, packet, live=True),
@@ -399,6 +403,23 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
             )
             + "\n"
         ).encode()
+        if operation == "claim-file-turn":
+            authority = (
+                AuthorityRead(thread_id=args.authority[0], item_id=args.authority[1])
+                if args.authority is not None
+                else None
+            )
+            return native_plan.claim_file_turn(
+                args.state,
+                day,
+                review.event_hash,
+                receipt,
+                now,
+                timer_task_id=args.timer_task_id,
+                authority=authority,
+                cwd=args.cwd,
+            )
+        prompt = args.prompt.read_bytes()
         if not prompt.endswith(receipt):
             raise ValueError("native prompt must end with the exact frozen review")
         return native_plan.claim_turn(
@@ -426,13 +447,21 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
             if stage is None and claim is None:
                 raise ValueError("stage requires a previously claimed native turn")
             if claim is not None:
-                if claim.review_hash != review.event_hash or runtime.session_id != str(
-                    claim.session_id
+                if claim.review_hash != review.event_hash or (
+                    claim.session_id is not None
+                    and runtime.session_id != str(claim.session_id)
                 ):
                     raise ValueError(
                         "stage requires the reply to the exact claimed turn"
                     )
                 reply = native_plan.recover_reply(args.state, day, claim)
+                if reply.session_id is not None and (
+                    runtime.session_id != str(reply.session_id)
+                    or runtime.trace_sha256 != reply.trace_sha256
+                ):
+                    raise ValueError(
+                        "stage runtime differs from the recovered file plan"
+                    )
                 if (
                     reply.answer.encode() != body
                     or runtime.completed_at.replace(microsecond=0) != reply.completed_at

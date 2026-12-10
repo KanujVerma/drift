@@ -1136,3 +1136,68 @@ def test_live_interrupted_seal_expires_and_collection_continues(
     assert not expired["applying"]
     assert expired["seal_hash"] is None
     assert call(state, capsys, "settle")["execution"]["status"] == "idle"
+
+
+def test_file_claim_binds_stage_to_recovered_native_trace(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = PRIOR.replace(hour=22)
+    monkeypatch.setattr(window, "_clock", lambda: now)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), now))
+    monkeypatch.setattr(whole_market, "_clock", lambda: now)
+    monkeypatch.setattr(whole_market, "collect_live", lambda **_: market(now))
+    monkeypatch.setattr(__main__, "_moment", lambda _: now)
+    state = tmp_path / "file-live"
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    now = START + timedelta(minutes=2)
+    call(state, capsys, "open-live")
+    now += timedelta(seconds=10)
+    call(state, capsys, "collect-live")
+    review = call(state, capsys, "context")
+    claimed = call(state, capsys, "claim-file-turn")
+    assert claimed["status"] == "claimed"
+    assert "message" not in call(state, capsys, "claim-file-turn")
+    claim = native_plan.load_claim(state, now.date())
+    assert claim is not None and claim.frozen_file is not None
+    assert json.loads(claim.frozen_file.path.read_bytes()) == review
+    answer = json.dumps(plan_document(review, []))
+    plan = tmp_path / "plan.json"
+    plan.write_text(answer)
+    session = uuid7()
+    trace = "a" * 64
+    now += timedelta(seconds=1)
+    completed = now.replace(microsecond=0)
+    monkeypatch.setattr(
+        native_plan,
+        "recover_reply",
+        lambda *_: native_plan.TurnReply(
+            claim=claim,
+            session_id=session,
+            turn_id=uuid7(),
+            started_at=completed,
+            completed_at=completed,
+            answer=answer,
+            trace_sha256=trace,
+        ),
+    )
+    receipt = tmp_path / "runtime.json"
+    runtime = {
+        "engine": "codex",
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "xhigh",
+        "session_id": str(session),
+        "completed_at": completed.isoformat(),
+        "receipt_hash": claim.review_hash,
+        "plan_sha256": identity_hash(PortfolioPlan.model_validate_json(answer)),
+        "trace_sha256": "b" * 64,
+    }
+    args = ("stage", str(plan), "--runtime", str(receipt))
+    receipt.write_text(json.dumps(runtime))
+    refuse(state, capsys, "runtime differs", *args)
+    receipt.write_text(
+        json.dumps({**runtime, "trace_sha256": trace, "session_id": str(uuid7())})
+    )
+    refuse(state, capsys, "runtime differs", *args)
+    receipt.write_text(json.dumps({**runtime, "trace_sha256": trace}))
+    assert call(state, capsys, *args)["stage_hash"]
