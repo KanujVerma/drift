@@ -422,6 +422,39 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     assert returns["daily_benchmark"] == "0.009900990099"
     assert str(returns["daily_relative"]) == "-0.009900990099"
     assert returns["cumulative_benchmark"] == "0.02"
+    assert "SPY companyfacts unavailable" in str(second_close["owner_summary"])
+
+    def price_only_close(at: datetime, level: str) -> None:
+        snapshot = replace(
+            market(at, closed=True),
+            benchmark_kind="price_only_substitute",
+            benchmark_level=level,
+            benchmark_session_date=at.date(),
+        )
+        monkeypatch.setattr(whole_market, "collect_live", lambda **_: snapshot)
+        with pilot_lock(state):
+            scheduled._close(state, lambda: at, at.date(), (at.date(),))
+
+    for level in ("1100", "1210"):
+        now += timedelta(days=1)
+        price_only_close(now, level)
+    now += timedelta(seconds=1)
+    monkeypatch.setattr(
+        whole_market,
+        "collect_live",
+        lambda **_: replace(
+            market(now, closed=True),
+            benchmark_level="103",
+            benchmark_session_date=now.date(),
+        ),
+    )
+    with pilot_lock(state):
+        mixed = scheduled._close(state, lambda: now, now.date(), (now.date(),))
+    returns = cast(dict[str, Any], mixed["returns"])
+    assert returns["daily_benchmark"] == "0.1"
+    assert returns["cumulative_benchmark"] == "0.03"
+    assert "price-only substitute" in returns["daily_benchmark_label"]
+    assert "S&P 500 total return" in returns["cumulative_benchmark_label"]
 
 
 def test_report_keeps_booked_fill_and_flags_later_invalidation(

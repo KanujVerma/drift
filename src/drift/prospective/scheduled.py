@@ -31,6 +31,7 @@ from drift.manager.book import (
     thaw,
 )
 from drift.manager.service import (
+    _SERIES_LABELS,
     ManagerError,
     PortfolioManager,
     _invalidated_execution_proposals,
@@ -508,12 +509,14 @@ def _closing_returns(
     returns = {
         "daily_portfolio": None,
         "daily_benchmark": None,
+        "daily_benchmark_label": None,
+        "daily_benchmark_limitations": [],
         "daily_relative": None,
         "cumulative_portfolio": cumulative,
         "cumulative_benchmark": series,
         "cumulative_relative": None,
-        "benchmark_label": benchmark.get("series_label"),
-        "benchmark_limitations": benchmark.get("limitations", []),
+        "cumulative_benchmark_label": benchmark.get("series_label"),
+        "cumulative_benchmark_limitations": benchmark.get("limitations", []),
         "benchmark_reason": benchmark["reason"] if series is None else None,
         "daily_reason": "The daily return needs consecutive verified closing marks.",
     }
@@ -533,18 +536,28 @@ def _closing_returns(
         return returns
     returns["daily_portfolio"] = daily[0]
     returns["daily_reason"] = None
-    prior_benchmark = prior["benchmark_relative"]
-    if (
-        series is not None
-        and prior_benchmark["status"] == "available"
-        and prior_benchmark["end_session"] == previous_day.isoformat()
-        and prior_benchmark["series_kind"] == benchmark["series_kind"]
-    ):
-        start = Decimal(prior_benchmark["end_level"])
-        matched = _return_ratio(Decimal(benchmark["end_level"]) - start, start)
-        if matched is not None:
-            returns["daily_benchmark"] = matched[0]
-            returns["daily_relative"] = Decimal(daily[0]) - Decimal(matched[0])
+    close_times = {session.local_date: session.closed_at for session in sessions[-2:]}
+    points = {
+        (point.series_kind, point.session_date): point
+        for point in packet.benchmark
+        if point.session_date in close_times
+        and close_times[point.session_date] <= point.available_at <= as_of
+    }
+    for kind in ("sp500_total_return", "price_only_substitute"):
+        start = points.get((kind, previous_day))
+        end = points.get((kind, day))
+        if start is None or end is None:
+            continue
+        level = Decimal(start.level)
+        matched = _return_ratio(Decimal(end.level) - level, level)
+        assert matched is not None
+        returns.update(
+            daily_benchmark=matched[0],
+            daily_benchmark_label=_SERIES_LABELS[kind],
+            daily_benchmark_limitations=end.limitations,
+            daily_relative=Decimal(daily[0]) - Decimal(matched[0]),
+        )
+        break
     return returns
 
 
@@ -769,7 +782,7 @@ def _close(
         line = f"{title} return {result}."
         if benchmark is not None and relative is not None:
             line += (
-                f" {returns['benchmark_label']} {Decimal(benchmark):+.2%}. "
+                f" {returns[f'{period}_benchmark_label']} {Decimal(benchmark):+.2%}. "
                 f"Relative return {100 * relative:+.2f} percentage points."
             )
         else:
@@ -800,13 +813,18 @@ def _close(
         gaps.append("Corporate action coverage is unavailable.")
     if returns["daily_reason"]:
         gaps.append(returns["daily_reason"])
+    elif returns["daily_benchmark"] is None:
+        gaps.append("Consecutive same-series benchmark closes are unavailable.")
     if returns["benchmark_reason"]:
         gaps.append(returns["benchmark_reason"])
     if report["system_costs"]["status"] == "unknown":
         gaps.append("System costs are unknown.")
     if gaps:
         lines.append(" ".join(gap.rstrip(".") + "." for gap in gaps))
-    gaps.extend(market.get("gaps", []))
+    market_gaps = market.get("gaps", [])
+    if market_gaps:
+        lines.append("Market data gaps include " + ", ".join(market_gaps[:2]) + ".")
+    gaps.extend(market_gaps)
     weekly = {}
     if day.weekday() == 4:
         weekly = {

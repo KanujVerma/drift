@@ -893,9 +893,7 @@ def _coordinate(state: Path, diagnostic: dict[str, Any]) -> dict[str, Any]:
     if lesson is None:
         status = diagnostic.get("status", "insufficient_evidence")
         summary = (
-            f"Reviewed {diagnostic['entries_with_cited_prices']} simulated "
-            "buy entries. "
-            "None crossed the material repricing threshold."
+            "No simulated buy entry crossed the material repricing threshold."
             if status == "no_candidate"
             else "There were too few simulated entries with usable cited prices."
         )

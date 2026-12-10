@@ -101,6 +101,9 @@ def test_insufficient_evidence_and_fresh_cases_spend_nothing(tmp_path: Path) -> 
     missing = learning.run(state, {"status": "insufficient_evidence"})
     assert missing["status"] == "insufficient_evidence"
     assert "No experiment inference was requested" in missing["owner_summary"]
+    no_candidate = learning.run(state, {"status": "no_candidate"})
+    assert no_candidate["status"] == "no_candidate"
+    assert "No experiment inference was requested" in no_candidate["owner_summary"]
     deferred = learning.run(state, CANDIDATE)
     assert deferred["status"] == "insufficient_fresh_cases"
     assert deferred["eligible_cases"] == 0
