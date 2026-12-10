@@ -170,7 +170,15 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     assert native_plan.load_claim(state, now.date()) is None
 
     frozen = (json.dumps(review, indent=2, sort_keys=True) + "\n").encode()
-    bootstrap = hashlib.sha256(b"[]").hexdigest()
+    fixture_environment = [
+        {
+            "type": "environment_context",
+            "text": "<environment_context>\n</environment_context>",
+        }
+    ]
+    bootstrap = hashlib.sha256(
+        json.dumps(fixture_environment, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     monkeypatch.setattr(native_worker, "BOOTSTRAP_SHA256", bootstrap)
     config = native_worker.WorkerConfiguration(
         request_id=uuid7(),

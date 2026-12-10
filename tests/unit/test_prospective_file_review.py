@@ -326,6 +326,7 @@ def test_exact_file_review_and_idempotent_claim(managed_review: dict[str, Any]) 
         ("rewritten_cell", "unrelated tool action"),
         ("extra_raw_request", "ambiguous raw request"),
         ("extra_raw_instruction", "unexpected raw instruction"),
+        ("unbound_bootstrap", "unexpected raw instruction"),
         ("filtered_page", "complete exact frozen review"),
         ("duplicated_page", "missing, reordered or duplicated"),
         ("compaction", "compacted the frozen review"),
@@ -371,10 +372,10 @@ def test_file_recovery_rejects_uncertain_delivery(
             )
         case "rewritten_cell":
             rows[2]["payload"]["input"] += " text('unrelated');"
-        case "extra_raw_request" | "extra_raw_instruction":
+        case "extra_raw_request" | "extra_raw_instruction" | "unbound_bootstrap":
             role = "user" if defect == "extra_raw_request" else "developer"
             rows.insert(
-                2,
+                1 if defect == "unbound_bootstrap" else 2,
                 {
                     "type": "response_item",
                     "payload": {

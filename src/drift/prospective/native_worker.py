@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import queue
@@ -28,7 +29,7 @@ VERSION = "0.175.0"
 BINARY_SHA256: Final = (
     "6cfdeff82cf52e5495ccb87d4a319c212f8e1f547c80eb085fba5845598a28b8"
 )
-BOOTSTRAP_SHA256 = "9ed805cc8a5272c83babb5db6176435bc6a880d73f1ab685e32be58ab27f3a0a"
+BOOTSTRAP_SHA256 = "0db281e3b3547231574fc9dffd6d3b6702f1a9bc6c2b1a34e4c77d4c27f786d1"
 FEATURES_DISABLED = (
     "code_mode_host",
     "shell_tool",
@@ -416,6 +417,21 @@ def verify_inline_trace(
     return hashlib.sha256(raw).hexdigest()
 
 
+def _environment_receipt(text: str, config: WorkerConfiguration) -> dict[str, str]:
+    text = text.replace(html.escape(str(config.cwd), quote=False), "$CWD")
+    text = text.replace(html.escape(str(config.binary), quote=False), "$BINARY")
+    text = re.sub(
+        r"(?<=<current_date>)\d{4}-\d{2}-\d{2}(?=</current_date>)", "$DATE", text
+    )
+    helpers = re.escape(
+        html.escape(str(Path.home() / ".codex/tmp/arg0-macos"), quote=False)
+    )
+    text = re.sub(
+        helpers + r"/codex-arg0[A-Za-z0-9]+(?=</path>)", "$CODEX_HELPER", text
+    )
+    return {"type": "environment_context", "text": text}
+
+
 def _verify_trace(
     rows: list[dict[str, Any]],
     thread: dict[str, Any],
@@ -545,10 +561,11 @@ def _verify_trace(
                     instructions += 1
                     if config is not None:
                         agent, environment = item["content"]
-                        marker = "\n\n<INSTRUCTIONS>\n"
+                        marker = "# AGENTS.md instructions\n\n<INSTRUCTIONS>\n"
                         text = agent["text"]
                         if (
-                            text.count(marker) != 1
+                            not text.startswith(marker)
+                            or text.count(marker) != 1
                             or not text.endswith("\n</INSTRUCTIONS>")
                             or not environment["text"].startswith(
                                 "<environment_context>\n"
@@ -562,6 +579,9 @@ def _verify_trace(
                             != config.instructions_sha256
                         ):
                             raise ValueError("native trace instructions changed")
+                        bootstrap.append(
+                            _environment_receipt(environment["text"], config)
+                        )
                     continue
                 if hashlib.sha256(
                     _content(item, "input_text").encode()
