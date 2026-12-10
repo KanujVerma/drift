@@ -19,10 +19,24 @@ from drift.domain.common import UUID7, FrozenModel, NonBlankStr, SHA256Hash
 from drift.domain.events import AuditEvent
 from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import FILL, MARK, PROSPECTIVE_REVIEW, PROSPECTIVE_SEAL, replay
-from drift.manager.service import ManagerError, _pending_executions
+from drift.manager.book import (
+    FILL,
+    MARK,
+    PROSPECTIVE_REVIEW,
+    PROSPECTIVE_SEAL,
+    packet_through,
+    replay,
+    split_dates,
+    thaw,
+)
+from drift.manager.service import (
+    ManagerError,
+    _invalidated_trade_ids,
+    _pending_executions,
+)
 from drift.prospective import native_plan, native_worker, whole, whole_market
 from drift.prospective.locking import pilot_lock
+from drift.prospective.trade_identity import normalize_trade_id
 from drift.prospective.window import NY, verify_current_window
 
 type Phase = Literal["morning", "close", "early-close", "readback"]
@@ -237,6 +251,103 @@ def _close_summary(day: date, nav: Decimal | None, reason: str) -> str:
     return f"Closing NAV for {day} is unavailable. {reason.rstrip('.')}."
 
 
+def _weekly_learning(
+    events: tuple[AuditEvent, ...], fills: list[AuditEvent], now: datetime
+) -> dict[str, object]:
+    """Find an entry worth replaying from the exact evidence the investor cited."""
+    reviews = {
+        event.event_hash: event
+        for event in events
+        if event.event_type == PROSPECTIVE_REVIEW
+    }
+    buys = {}
+    for event in fills:
+        body = thaw(event.payload)
+        if body["fill"] is None:
+            continue
+        fill = whole._object(body["fill"])
+        if fill["side"] == "buy":
+            buys[str(body["proposal_id"])] = (event, fill)
+
+    packet = packet_through(events, until=now)
+    invalidated = _invalidated_trade_ids(packet, now)
+    splits = split_dates(packet, now)
+    observations = {item.evidence_id: item.observed_at for item in packet.evidence}
+    reviewed = 0
+    candidates: list[tuple[Decimal, dict[str, str]]] = []
+    for seal, plan in whole._sealed_plans(events, now):
+        for leg in plan.actions:
+            match = buys.get(str(leg.proposal.proposal_id))
+            if match is None:
+                continue
+            event, fill = match
+            review = reviews[plan.receipt_hash]
+            context = whole._object(thaw(review.payload)["context"])
+            evidence = cast(list[dict[str, Any]], context["evidence"])
+            reference = max(
+                (
+                    row
+                    for row in evidence
+                    if row["evidence_id"] in leg.proposal.evidence_ids
+                    and row["symbol"] == leg.proposal.symbol
+                    and row.get("price") is not None
+                ),
+                key=lambda row: (row["observed_at"], row["available_at"]),
+                default=None,
+            )
+            if reference is None:
+                continue
+            reference_at = datetime.fromisoformat(reference["observed_at"])
+            fill_at = observations.get(str(fill["price_evidence_id"]))
+            if (
+                normalize_trade_id(reference["evidence_id"]) in invalidated
+                or fill_at is None
+                or any(
+                    reference_at.astimezone(NY).date()
+                    < split
+                    <= fill_at.astimezone(NY).date()
+                    for split in splits.get(leg.proposal.symbol, ())
+                )
+            ):
+                continue
+            reviewed += 1
+            price = Decimal(str(reference["price"]))
+            execution = Decimal(str(fill["fill_price"]))
+            added = (execution - price) * int(str(fill["quantity"]))
+            if execution >= price * Decimal("1.05") and added >= Decimal("25"):
+                candidates.append(
+                    (
+                        added,
+                        {
+                            "symbol": leg.proposal.symbol,
+                            "seal_hash": seal.event_hash,
+                            "fill_hash": event.event_hash,
+                            "price_evidence_id": reference["evidence_id"],
+                            "reference_price": str(price),
+                            "simulated_fill_price": str(execution),
+                            "difference_usd": str(added),
+                        },
+                    )
+                )
+
+    result: dict[str, object] = {
+        "buy_fills": len(buys),
+        "entries_with_cited_prices": reviewed,
+        "material_repricing_candidates": len(candidates),
+        "status": "insufficient_evidence" if not reviewed else "no_candidate",
+    }
+    if candidates:
+        result.update(
+            status="held_out_replay_candidate",
+            largest_entry=max(candidates, key=lambda entry: entry[0])[1],
+            hypothesis=(
+                "Test whether a post-release price reference and an explicit "
+                "resizing condition improve entry reasoning at comparable exposure."
+            ),
+        )
+    return result
+
+
 def _close(
     state: Path, clock: DecisionClock, day: date, decision_dates: tuple[date, ...]
 ) -> dict[str, object]:
@@ -251,7 +362,14 @@ def _close(
         for event in events
         if event.event_type == PROSPECTIVE_SEAL
     }
-    pending, _ = _pending_executions(events, clock())
+    as_of = clock()
+    pending, _ = _pending_executions(events, as_of)
+    sealed_actions = whole.sealed_actions(events, as_of) if pending else {}
+    unresolved = [
+        str(leg.proposal_id)
+        for leg in pending
+        if str(leg.proposal_id) in sealed_actions
+    ]
     monday = day - timedelta(days=day.weekday())
     week = [d for d in decision_dates if monday <= d <= day]
     fills = [
@@ -268,6 +386,23 @@ def _close(
         reasons = cast(list[str], mark["reasons"])
         if reasons:
             reason = reasons[0]
+    weekly = {}
+    if day.weekday() == 4:
+        weekly = {
+            "weekly": {
+                "eligible_sessions": len(week),
+                "sealed_sessions": sum(d in seals for d in week),
+                "missed_dates": [d.isoformat() for d in week if d not in seals],
+                "simulation_fill_events": sum(
+                    thaw(event.payload)["fill"] is not None for event in fills
+                ),
+            },
+            "learning_review": (
+                _weekly_learning(events, fills, as_of)
+                if nav is not None and not unresolved
+                else {"status": "awaiting_complete_close"}
+            ),
+        }
     return {
         "status": "reported" if nav is not None else "escalate_closing_valuation",
         "owner_summary": _close_summary(day, nav, reason),
@@ -276,23 +411,12 @@ def _close(
         "missed_decision": day in decision_dates and day not in seals,
         "inputs": collection["market"],
         "settlement": settlement["execution"],
-        "unresolved_legs": [str(leg.proposal_id) for leg in pending],
+        "unresolved_legs": unresolved,
         "mark": mark["status"],
         "mark_reasons": mark.get("reasons"),
         "report": report,
         "ledger_head": events[-1].event_hash,
-        **(
-            {
-                "weekly": {
-                    "eligible_sessions": len(week),
-                    "sealed_sessions": sum(d in seals for d in week),
-                    "missed_dates": [d.isoformat() for d in week if d not in seals],
-                    "simulation_fill_events": len(fills),
-                },
-            }
-            if day.weekday() == 4
-            else {}
-        ),
+        **weekly,
     }
 
 

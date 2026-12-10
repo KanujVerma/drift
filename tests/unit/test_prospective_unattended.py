@@ -14,12 +14,24 @@ from typing import Any
 from uuid import uuid7
 
 import pytest
-from test_prospective_whole import START, call, plan_document, refuse
+from test_prospective_whole import (
+    START,
+    alpaca_evidence,
+    approve,
+    call,
+    clock,
+    evidence,
+    ingest,
+    open_book,
+    plan_document,
+    refuse,
+)
 from test_prospective_whole_live import PRIOR, market, write_inline_trace
 from test_prospective_window import _nyse_html
 
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import identity_hash
+from drift.manager.book import FILL, PROSPECTIVE_SEAL, identity_hash, thaw
+from drift.manager.models import EvidenceItem
 from drift.prospective import (
     __main__,
     native_plan,
@@ -386,6 +398,185 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     assert report["owner_summary"] == f"Closing NAV for {now.date()} is $10,000.00."
     events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
     assert report["ledger_head"] == events[-1].event_hash
+
+
+@pytest.mark.parametrize("case", ("valid", "canceled", "pre_split", "aborted_plan"))
+def test_weekly_learning_checks_only_decision_time_citations(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    state = open_book(tmp_path, capsys)
+    observed = START + timedelta(seconds=10)
+    reference_time = observed - timedelta(days=1) if case == "pre_split" else observed
+    reference = alpaca_evidence("XOM", reference_time.isoformat(), observed)
+    pg_reference = evidence("PG", "trade", observed, price="100")
+    jnj_reference = evidence("JNJ", "trade", observed, price="100")
+    reviews: tuple[EvidenceItem, ...] = (reference, pg_reference, jnj_reference)
+    if case == "pre_split":
+        split = evidence("XOM", "research", observed).model_copy(
+            update={
+                "kind": "news",
+                "source_label": "alpaca-corporate-action",
+                "evidence_id": f"alpaca:split:XOM:{START.date()}",
+            }
+        )
+        reviews += (split,)
+    ingest(state, capsys, items=reviews)
+    decision_time = START + timedelta(minutes=1)
+    review = call(state, capsys, "context", *clock(decision_time))
+    decision = plan_document(
+        review,
+        [("XOM", "buy", 5), ("PG", "buy", 5), ("CAT", "buy", 5), ("JNJ", "buy", 5)],
+    )
+    decision["actions"][0]["proposal"]["evidence_ids"].append(reference.evidence_id)
+    decision["actions"][1]["proposal"]["evidence_ids"].append(pg_reference.evidence_id)
+    decision["actions"][3]["proposal"]["evidence_ids"].append(jnj_reference.evidence_id)
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(decision))
+    stage = call(state, capsys, "stage", str(path), *clock(decision_time))
+    call(
+        state,
+        capsys,
+        "review-stage",
+        stage["stage_hash"],
+        "--actor",
+        "fixture",
+        "--decision",
+        "approve",
+        "--rationale",
+        "Replay the complete plan.",
+        *clock(decision_time),
+    )
+    sealed = call(
+        state, capsys, "resume-stage", stage["stage_hash"], *clock(decision_time)
+    )
+
+    next_open = START + timedelta(days=1)
+    ingest(
+        state,
+        capsys,
+        items=(
+            evidence("XOM", "trade", next_open, price="106"),
+            evidence("PG", "trade", next_open, price="104"),
+            evidence("CAT", "trade", next_open, price="150"),
+            evidence("JNJ", "trade", next_open, price="600"),
+        ),
+    )
+    call(state, capsys, "settle", *clock(next_open))
+    after = next_open + timedelta(seconds=1)
+    if case == "canceled":
+        notice = evidence("XOM", "research", after).model_copy(
+            update={
+                "kind": "news",
+                "source_label": "alpaca-trade-invalidation",
+                "evidence_id": f"alpaca:trade-invalid:{reference.evidence_id}:canceled",
+            }
+        )
+        ingest(state, capsys, items=(notice,))
+    if case == "aborted_plan":
+        second = approve(
+            state,
+            capsys,
+            after,
+            [
+                ("SPY", "buy", 1),
+                ("XOM", "hold", 0),
+                ("PG", "hold", 0),
+                ("CAT", "hold", 0),
+            ],
+        )
+        append = whole._append
+
+        def interrupt_seal(*args: Any) -> Any:
+            if args[2] == PROSPECTIVE_SEAL:
+                raise OSError("interrupted before seal")
+            return append(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(whole, "_append", interrupt_seal)
+            refuse(
+                state,
+                capsys,
+                "interrupted before seal",
+                "resume-stage",
+                second,
+                *clock(after),
+            )
+        assert call(state, capsys, "inspect-stage", *clock(after))["applying"]
+        call(
+            state,
+            capsys,
+            "abort-stage",
+            "--reason",
+            "Recover incomplete plan.",
+            *clock(after),
+        )
+    events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
+    fills = [event for event in events if event.event_type == FILL]
+    assert len(fills) == 4
+    assert sum(thaw(event.payload)["fill"] is None for event in fills) == 1
+
+    report = scheduled._weekly_learning(events, fills, after)
+    assert report["buy_fills"] == 3
+    if case in {"valid", "aborted_plan"}:
+        assert report["entries_with_cited_prices"] == 2
+        assert report["material_repricing_candidates"] == 1
+        assert report["status"] == "held_out_replay_candidate"
+        entry = report["largest_entry"]
+        assert isinstance(entry, dict)
+        assert entry["seal_hash"] == sealed["seal_hash"]
+        assert entry["price_evidence_id"] == reference.evidence_id
+        assert entry["difference_usd"] == "30"
+    else:
+        assert report["entries_with_cited_prices"] == 1
+        assert report["material_repricing_candidates"] == 0
+        assert report["status"] == "no_candidate"
+    assert scheduled._weekly_learning(events, [], next_open)["status"] == (
+        "insufficient_evidence"
+    )
+
+    friday = (START + timedelta(days=3)).replace(hour=21, minute=0)
+    report_time = friday + timedelta(minutes=45)
+
+    def no_live_collection(
+        path: Path, get_time: scheduled.DecisionClock, operation: str
+    ) -> dict[str, object]:
+        if operation == "collect-live":
+            return {"market": {"status": "retained synthetic prices"}}
+        result: dict[str, object] = call(path, capsys, operation, *clock(get_time()))
+        return result
+
+    monkeypatch.setattr(scheduled, "_operation", no_live_collection)
+    pending = scheduled._close(
+        state, lambda: report_time, friday.date(), (START.date(),)
+    )
+    assert pending["status"] == "escalate_closing_valuation"
+    assert pending["learning_review"] == {"status": "awaiting_complete_close"}
+
+    ingest(
+        state,
+        capsys,
+        items=tuple(
+            evidence(symbol, "close", friday, price=price)
+            for symbol, price in (("XOM", "106"), ("PG", "104"), ("CAT", "150"))
+        ),
+    )
+    closed = scheduled._close(
+        state, lambda: report_time, friday.date(), (START.date(),)
+    )
+    assert closed["owner_summary"] == f"Closing NAV for {friday.date()} is $9,997.00."
+    assert closed["unresolved_legs"] == []
+    assert isinstance(closed["weekly"], dict)
+    assert closed["weekly"]["simulation_fill_events"] == 3
+    assert closed["learning_review"] == report
+    repeated = scheduled._close(
+        state, lambda: report_time, friday.date(), (START.date(),)
+    )
+    assert repeated["mark"] == "duplicate"
+    assert repeated["ledger_head"] == closed["ledger_head"]
+    assert repeated["learning_review"] == report
 
 
 def test_t3_origin_rejects_manual_approvals_and_full_access(tmp_path: Path) -> None:
