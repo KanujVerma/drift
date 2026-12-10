@@ -56,6 +56,8 @@ DEFAULT_STATE = Path(getpwuid(os.getuid()).pw_dir) / ".local/share/drift/paper-t
 PREPARED = "paper.prepared"
 ATTEMPTED = "paper.attempted"
 EXPIRED_BEFORE_POST = "paper.expired_before_post"
+BLOCKED_BEFORE_POST = "paper.blocked_before_post"
+STOP_FILE = "STOP"
 SUBMISSION = "paper.submission_readback"
 RECONCILIATION = "paper.reconciliation"
 TERMINAL = frozenset(("filled", "expired", "canceled", "rejected"))
@@ -77,6 +79,20 @@ class PaperApproval(FrozenModel):
     approved_by: NonBlankStr
     approved_at: UTCDateTime
     owner_reply_sha256: SHA256Hash
+
+
+class StandingMandate(FrozenModel):
+    decision: Literal["approve_30_day_paper_buys_v1"]
+    account_fingerprint: SHA256Hash
+    prospective_book_id: UUID7
+    qualifying_buy_sha256: SHA256Hash
+    approved_by: NonBlankStr
+    approved_at: UTCDateTime
+    owner_reply_sha256: SHA256Hash
+
+    def require_active(self, now: datetime) -> None:
+        if not self.approved_at <= now < self.approved_at + timedelta(days=30):
+            raise ValueError("the 30-day standing paper mandate is inactive")
 
 
 class PaperIntent(FrozenModel):
@@ -536,7 +552,7 @@ def dispatch(
 def _verify_dispatch_window(
     http: httpx.Client,
     intent: PaperIntent,
-    approval: PaperApproval,
+    approval: PaperApproval | StandingMandate,
     clock: Callable[[], datetime],
 ) -> tuple[datetime, datetime]:
     broker_clock = _object(_request(http, "GET", "/v2/clock"))
@@ -556,33 +572,69 @@ def _verify_dispatch_window(
     return now, broker_clock_at
 
 
+def _require_owner_running(state: Path) -> None:
+    try:
+        (state / STOP_FILE).lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("owner stop blocks new paper submissions")
+
+
 def _submit(
     http: httpx.Client,
     ledger: SQLiteLedger,
     events: tuple[AuditEvent, ...],
     intent: PaperIntent,
-    approval: PaperApproval,
+    approval: PaperApproval | StandingMandate,
     cash: str,
     now: datetime,
     clock: Callable[[], datetime],
     *,
     broker_clock_at: datetime,
     status_command: str = "status",
+    standing_evidence: dict[str, Json] | None = None,
+    recheck: Callable[[], None] | None = None,
 ) -> dict[str, Json]:
     session = intent.session
+    if isinstance(approval, StandingMandate) and (
+        standing_evidence is None or recheck is None
+    ):
+        raise ValueError(
+            "standing paper submission requires a dispatch evidence recheck"
+        )
+    _require_owner_running(ledger.path.parent)
+    payload: dict[str, Json] = {
+        "approval": model_json(approval),
+        "cash": cash,
+        "broker_clock_at": broker_clock_at.isoformat(),
+    }
+    if standing_evidence is not None:
+        payload["standing_evidence"] = standing_evidence
     attempt = _record(
         ledger,
         events,
         intent,
         ATTEMPTED,
         now,
-        {
-            "approval": model_json(approval),
-            "cash": cash,
-            "broker_clock_at": broker_clock_at.isoformat(),
-        },
+        payload,
     )
-    before_post = clock()
+    try:
+        if recheck is not None:
+            recheck()
+        before_post = clock()
+        if isinstance(approval, StandingMandate):
+            approval.require_active(before_post)
+        _require_owner_running(ledger.path.parent)
+    except (OSError, ValueError, LedgerIntegrityError) as error:
+        _record(
+            ledger,
+            (*events, attempt),
+            intent,
+            BLOCKED_BEFORE_POST,
+            max(now, clock()),
+            {"status": "blocked_before_post", "reason": str(error)},
+        )
+        raise
     if not now <= before_post < session.closed_at - timedelta(seconds=30):
         _record(
             ledger,
@@ -712,7 +764,10 @@ def status(http: httpx.Client, ledger: SQLiteLedger, now: datetime) -> dict[str,
     approval = PaperApproval.model_validate_json(json.dumps(attempt.get("approval")))
     if approval.intent_sha256 != identity_hash(intent):
         raise LedgerIntegrityError("paper submission is missing its exact approval")
-    if len(events) == 3 and events[2].event_type == EXPIRED_BEFORE_POST:
+    if len(events) == 3 and events[2].event_type in {
+        EXPIRED_BEFORE_POST,
+        BLOCKED_BEFORE_POST,
+    }:
         return thaw(events[2].payload)
     account = _object(_request(http, "GET", "/v2/account"))
     if (
@@ -793,6 +848,14 @@ def main(argv: list[str] | None = None) -> int:
         "portfolio-dispatch", help="submit one specifically approved portfolio order"
     )
     portfolio_send.add_argument("--approval-file", required=True, type=Path)
+    portfolio_send.add_argument(
+        "--qualify-standing",
+        action="store_true",
+        help="apply the standing buy checks to this exactly approved order",
+    )
+    actions.add_parser(
+        "portfolio-standing-buy", help="submit the prepared buy under an active mandate"
+    )
     portfolio_cancel = actions.add_parser(
         "portfolio-cancel", help="cancel one specifically approved open paper order"
     )
@@ -903,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
                     quantity=getattr(args, "quantity", None),
                     approval=approval,
                     cancellation=cancellation,
+                    qualify_standing=getattr(args, "qualify_standing", False),
                 )
     except (OSError, ValueError, LedgerIntegrityError) as error:
         print(error, file=sys.stderr)

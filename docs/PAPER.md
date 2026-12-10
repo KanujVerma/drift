@@ -132,39 +132,14 @@ quantity, and the open order set to Alpaca. Both cost bases are reported because
 the broker's lot accounting can differ from Drift's pooled basis. Corporate
 actions, dividends, fees and other non-fill activity require operator
 reconciliation before any further writes. Stop at the first disputed readback
-and preserve the ledger. Broker-paper POST and DELETE results for the broader
-path still require new supervised evidence. Unattended dispatch requires the
-owner's separate authorization after that validation.
-
-### Supervised validation sequence
-
-1. Reconcile the original XOM share and an idle order set. For the next
-   supported investment decision that adds a second holding, record the
-   sealed proposal, exact order and live risk readback for approval. After
-   the fill, reconcile both positions and cash in a fresh process.
-2. Reconcile a subsequent approved sale when the thesis or allocation calls
-   for reducing exposure. If an approved working order should be withdrawn,
-   present its broker order ID for cancellation approval and reconcile any
-   fill that preceded the terminal broker state.
-3. Keep the offline cases for partial fills and lost POST or DELETE responses.
-   Alpaca paper can produce partial fills, but their timing is random. If a
-   partial fill or lost response occurs during a necessary order, retain the
-   actual broker evidence and recover from a fresh process. An ambiguous
-   submission or cancellation blocks further orders while it is reconciled.
-
-Keep the original trial evidence. Require broker observations of a second
-position, sell and cancellation with consistent readback before considering
-standing paper authority. Use the offline tests to document the remaining
-failure paths if the broker does not produce them during necessary trades.
+and preserve the ledger. Broker observations are scoped to the action under review.
 
 The December 10 GET-only portfolio readback reconciled one XOM share at
 $162.42 basis, $2,837.58 sleeve cash and $99,837.58 broker cash. It found
 zero open orders or unresolved outcomes. Both journal files retained their
 original hashes. The existing evening review identified the changed thesis
 for the staged SPY order before its dispatch window. That preparation
-remains unsubmitted. Continue with a newly justified decision and exact
-approval before the next paper order. Standing paper authority requires a
-separate owner decision after the validation above.
+remains unsubmitted.
 
 ### Proposed first standing mandate
 
@@ -176,24 +151,62 @@ equity floor. Reserve pending buy notional and check both sleeve cash and
 broker buying power. Sales and cancellations continue through exact supervised
 approval. The parked SPY preparation does not carry into this mandate.
 
-Limit a standing order to the latest same-session native seal from the
-authorized prospective book and the accepted simulated quantity. At dispatch,
-verify that the seal and cited price still apply. Limit price may not exceed the
-latest valid, cited decision-time price rounded down to a broker-valid tick.
-Escalate a changed thesis, newer seal, invalidated price, incomplete source
-coverage, trading halt, reconciliation mismatch, loss limit or unknown broker
-outcome. Use the existing prelogged attempt and client order ID for
-reconciliation. Resume only when full account activity, cash, positions and
-orders agree. Include an owner stop that blocks new submissions immediately.
+The gate reads the original prospective book named in the local deployment.
+It requires the latest same-session native seal, its accepted buy and the
+sealed quantity ceiling. A newer review, newly admitted issuer or SPY evidence,
+an invalidated reference, split, breached price reassessment level or incomplete
+market coverage requires review. The gate uses retained evidence and a current
+quote. Narrative conditions and developments outside those sources still
+require operator judgment.
 
-For this narrower authority, the relevant live check is the next justified,
-exactly approved buy through the sleeve route and its consistent terminal
-readback from a fresh process. A second symbol is necessary to claim live
-multi-position coverage. Require it only if the first standing mandate is to
-rely on that capability. Keep the offline partial-fill, sell, cancellation and
-lost-response proofs. A live sale or cancellation becomes a prerequisite if
-the owner grants standing authority for that action.
+The buy limit must be at or below the latest eligible cited price rounded down
+to cents. An eligible reference is a pinned-feed trade from the regular session
+or the preceding session's pinned raw close. Alpaca must return a regular
+two-sided quote on that feed, observed after the decision and no more than
+30 seconds old, with its ask at or below the limit. An unavailable or non-firm
+quote blocks dispatch. The source ledger, account cash, buying power, open
+orders and authority are checked again before the POST. [Alpaca latest quote API](https://docs.alpaca.markets/us/reference/stocklatestquotesingle-1)
 
-Activation requires explicit approval of this narrower mandate and a verified
-dispatch gate for current seal, qualifying price and owner stop. The approved
-supervised route continues to require the operator to recheck the thesis.
+#### Live qualification and activation
+
+Use the next independently justified same-session sleeve buy. Prepare it from
+the original prospective book and obtain the owner's exact order approval
+using the supervised procedure above. Apply the standing checks during that
+approved dispatch.
+
+```sh
+uv run --locked python -m drift.paper portfolio-dispatch --approval-file "$approval_file" --qualify-standing
+```
+
+Read back the terminal order and its fill activity through `portfolio-status`
+from a fresh process. Confirm that cash, positions and open orders reconcile.
+A terminal buy with a fill and recorded standing checks produces
+`standing_qualifying_buy_sha256`. A working order that expires without a fill
+leaves fill accounting unqualified.
+
+After explicit owner activation, the trusted supervisor installs
+`standing-buy.json` in the private paper directory with mode `0600`. Use
+`decision` equal to `approve_30_day_paper_buys_v1`, `account_fingerprint` from
+the sleeve intent, `prospective_book_id` from the deployed book,
+`qualifying_buy_sha256` from the qualifying buy, and `approved_by`,
+`approved_at` in UTC and `owner_reply_sha256` from the activation. Retain the
+original owner approval privately. Authority expires 30 days after
+`approved_at`. Prepare each eligible buy after activation through the existing
+portfolio preparation command, then use
+`uv run --locked python -m drift.paper portfolio-standing-buy`.
+
+The owner stops new paper submissions by creating `STOP` in the private
+paper directory. Removing the mandate also stops standing buys. Drift
+checks the stop before recording the attempt and immediately before the
+broker call. A stop does not recall a request already sent. Exact supervised
+cancellation remains available. A refusal after claiming the attempt is
+journaled as a blocked submission, and an unknown outcome still requires
+GET-only reconciliation. A recorded buy attempt consumes that session's
+standing slot.
+
+For a later supervised sale, observe a justified exact-approved reduction and
+reconcile cash, remaining lots and basis. For a later supervised cancellation,
+reconcile terminal status and any fill before cancellation took effect. The
+existing offline partial-fill and lost-response cases cover uncommon outcomes
+until they occur naturally. Live sell and cancellation proofs apply to any
+later expansion of standing authority.
