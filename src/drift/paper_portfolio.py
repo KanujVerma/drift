@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -14,7 +14,7 @@ from uuid import UUID
 
 import httpx
 
-from drift import paper
+from drift import paper, paper_standing
 from drift.domain.common import FrozenModel, NonBlankStr, SHA256Hash, UTCDateTime
 from drift.domain.evaluator_portfolio import PortfolioFillV1, decimal_context
 from drift.domain.events import AuditEvent
@@ -90,6 +90,44 @@ class Account:
     active: list[str]
 
 
+def _qualifying_buy(order: Order) -> tuple[AuditEvent, str] | None:
+    body = thaw(order.attempt.payload) if order.attempt is not None else {}
+    receipt = body.get("standing_evidence")
+    book_id = receipt.get("prospective_book_id") if isinstance(receipt, dict) else None
+    if (
+        order.intent.side == "buy"
+        and order.attempt is not None
+        and order.terminal is not None
+        and isinstance(book_id, str)
+        and paper._object(body["approval"]).get("decision") == "approve_one_order"
+        and thaw(order.terminal.payload)["fills"]
+    ):
+        return order.terminal, book_id
+    return None
+
+
+def _matches_qualification(orders: list[Order], mandate: paper.StandingMandate) -> bool:
+    for order in orders:
+        if (qualification := _qualifying_buy(order)) is not None:
+            event, book_id = qualification
+            if (
+                event.event_hash == mandate.qualifying_buy_sha256
+                and event.timestamp <= mandate.approved_at
+                and book_id == str(mandate.prospective_book_id)
+            ):
+                return True
+    return False
+
+
+def _buy_attempted_on(orders: list[Order], day: date) -> bool:
+    return any(
+        order.intent.side == "buy"
+        and order.intent.session.local_date == day
+        and order.attempt is not None
+        for order in orders
+    )
+
+
 def _require_order_progress(
     previous: dict[str, Json] | None, observed: dict[str, Json]
 ) -> None:
@@ -154,14 +192,40 @@ def _journal(
         else:
             order = orders[-1]
             if event.event_type == paper.ATTEMPTED and order.attempt is None:
-                approval = paper.PaperApproval.model_validate_json(
-                    json.dumps(thaw(event.payload)["approval"])
-                )
-                if approval.intent_sha256 != identity_hash(order.intent):
-                    raise ValueError("paper attempt does not have its exact approval")
+                body = thaw(event.payload)
+                raw = paper._object(body["approval"])
+                if raw.get("decision") == "approve_30_day_paper_buys_v1":
+                    standing = paper.StandingMandate.model_validate_json(
+                        json.dumps(raw)
+                    )
+                    standing.require_active(event.timestamp)
+                    receipt = body.get("standing_evidence")
+                    if (
+                        order.intent.side != "buy"
+                        or order.intent.account_fingerprint
+                        != standing.account_fingerprint
+                        or order.prepared.timestamp < standing.approved_at
+                        or not isinstance(receipt, dict)
+                        or receipt.get("prospective_book_id")
+                        != str(standing.prospective_book_id)
+                        or _buy_attempted_on(
+                            orders[:-1], order.intent.session.local_date
+                        )
+                        or not _matches_qualification(orders[:-1], standing)
+                    ):
+                        raise ValueError(
+                            "paper attempt does not have standing buy authority"
+                        )
+                else:
+                    approval = paper.PaperApproval.model_validate_json(json.dumps(raw))
+                    if approval.intent_sha256 != identity_hash(order.intent):
+                        raise ValueError(
+                            "paper attempt does not have its exact approval"
+                        )
                 order.attempt = event
             elif (
-                event.event_type == paper.EXPIRED_BEFORE_POST
+                event.event_type
+                in {paper.EXPIRED_BEFORE_POST, paper.BLOCKED_BEFORE_POST}
                 and order.unresolved
                 and order.observed is None
                 and order.cancel_approval is None
@@ -374,6 +438,30 @@ def _require_broker_identity(
     return broker_id
 
 
+def _position_marks(
+    http: httpx.Client, lots: dict[str, int], assets: dict[str, UUID]
+) -> tuple[dict[str, Decimal], dict[str, Json]]:
+    values: dict[str, Decimal] = {}
+    broker_bases: dict[str, Json] = {}
+    for row in paper._positions(http):
+        symbol = paper._text(row, "symbol")
+        if (
+            symbol in values
+            or symbol not in lots
+            or row.get("side") != "long"
+            or UUID(paper._text(row, "asset_id")) != assets[symbol]
+            or parse_money(paper._money(row, "qty")) != lots[symbol]
+        ):
+            raise ValueError("paper account positions differ from replayed activity")
+        values[symbol] = parse_money(paper._money(row, "market_value"))
+        broker_bases[symbol] = paper._money(row, "cost_basis")
+        if values[symbol] <= 0:
+            raise ValueError("paper account has an unavailable market value")
+    if values.keys() != lots.keys():
+        raise ValueError("paper account is missing a replayed position")
+    return values, broker_bases
+
+
 def _snapshot(
     http: httpx.Client,
     trial: tuple[AuditEvent, ...],
@@ -519,24 +607,7 @@ def _snapshot(
         lots[symbol] = holding.quantity
         bases[symbol] = holding.cost_basis
         assets[symbol] = intent.asset_id
-    values: dict[str, Decimal] = {}
-    broker_bases: dict[str, Json] = {}
-    for row in paper._positions(http):
-        symbol = paper._text(row, "symbol")
-        if (
-            symbol in values
-            or symbol not in lots
-            or row.get("side") != "long"
-            or UUID(paper._text(row, "asset_id")) != assets[symbol]
-            or parse_money(paper._money(row, "qty")) != lots[symbol]
-        ):
-            raise ValueError("paper account positions differ from replayed activity")
-        values[symbol] = parse_money(paper._money(row, "market_value"))
-        broker_bases[symbol] = paper._money(row, "cost_basis")
-        if values[symbol] <= 0:
-            raise ValueError("paper account has an unavailable market value")
-    if values.keys() != lots.keys():
-        raise ValueError("paper account is missing a replayed position")
+    values, broker_bases = _position_marks(http, lots, assets)
     if terminal_pending is not None:
         intent, evidence = terminal_pending
         paper._record(ledger, events, intent, SETTLED, now, evidence)
@@ -595,6 +666,8 @@ def _risk(
     http: httpx.Client,
     intent: paper.PaperIntent,
     account: Account,
+    *,
+    all_positions: bool = False,
 ) -> None:
     if account.unresolved or account.active:
         raise ValueError(
@@ -615,6 +688,10 @@ def _risk(
             account.sleeve_equity <= CAPITAL - MAX_LOSS
             or sum(account.exposures.values()) + notional > MAX_GROSS
             or account.exposures.get(symbol, Decimal(0)) + notional > MAX_POSITION
+            or (
+                all_positions
+                and any(value > MAX_POSITION for value in account.exposures.values())
+            )
             or notional > min(account.sleeve_cash, account.cash)
         ):
             raise ValueError(
@@ -658,15 +735,26 @@ def run(
     quantity: int | None = None,
     approval: paper.PaperApproval | None = None,
     cancellation: CancelApproval | None = None,
+    qualify_standing: bool = False,
 ) -> dict[str, Json]:
     trial = trial_ledger.verified_events()
     events = ledger.verified_events()
     now = clock()
+    standing = None
+    if operation == "portfolio-standing-buy":
+        paper._require_owner_running(ledger.path.parent)
+        standing = paper_standing.load_mandate(ledger.path.parent, now)
     account = _snapshot(http, trial, events, ledger, now)
-    if operation == "portfolio-status":
-        return account.snapshot
     events = ledger.verified_events()
     orders, _ = _journal(events, trial[0].entity_id)
+    if operation == "portfolio-status":
+        for order in reversed(orders):
+            if (qualifying := _qualifying_buy(order)) is not None:
+                terminal, book_id = qualifying
+                account.snapshot["standing_qualifying_buy_sha256"] = terminal.event_hash
+                account.snapshot["standing_qualifying_book_id"] = book_id
+                break
+        return account.snapshot
     pending = orders[-1] if orders and orders[-1].attempt is None else None
     if operation == "portfolio-cancel":
         if not orders or cancellation is None or account.unresolved:
@@ -720,27 +808,85 @@ def run(
             raise ValueError("this paper proposal already has a journal entry")
         _risk(http, intent, account)
         return paper._save_intent(ledger, events, intent, now)
-    if pending is None or approval is None:
+    if pending is None or (standing is None and approval is None):
         raise ValueError("no unattempted prepared paper order with owner approval")
     intent = pending.intent
-    if (
-        approval.intent_sha256 != identity_hash(intent)
-        or approval.approved_at < pending.prepared.timestamp
-    ):
-        raise ValueError("a fresh owner approval must match the exact prepared order")
+    if standing is not None:
+        if (
+            intent.side != "buy"
+            or intent.account_fingerprint != standing.account_fingerprint
+            or pending.prepared.timestamp < standing.approved_at
+        ):
+            raise ValueError("the prepared order is outside standing buy authority")
+        if not _matches_qualification(orders, standing):
+            raise ValueError(
+                "standing authority needs a reconciled supervised sleeve buy "
+                "for this book"
+            )
+        authority: paper.PaperApproval | paper.StandingMandate = standing
+    else:
+        assert approval is not None
+        if (
+            approval.intent_sha256 != identity_hash(intent)
+            or approval.approved_at < pending.prepared.timestamp
+        ):
+            raise ValueError(
+                "a fresh owner approval must match the exact prepared order"
+            )
+        authority = approval
+    gated = standing is not None or qualify_standing
+    if gated and _buy_attempted_on(orders, intent.session.local_date):
+        raise ValueError("the session already has a paper sleeve buy attempt")
     if paper._asset(http, intent.instrument.symbol) != intent.asset_id:
         raise ValueError("Alpaca paper asset differs from the approved asset")
-    _risk(http, intent, account)
-    now, broker_clock_at = paper._verify_dispatch_window(http, intent, approval, clock)
+    _risk(http, intent, account, all_positions=gated)
+    now, broker_clock_at = paper._verify_dispatch_window(http, intent, authority, clock)
+    evidence, recheck_thesis = (
+        paper_standing.check_dispatch(http, ledger.path.parent, intent, standing, clock)
+        if gated
+        else (None, None)
+    )
+
+    def recheck() -> None:
+        assert recheck_thesis is not None
+        current = paper._active_account(http)
+        if (
+            paper._fingerprint(current) != intent.account_fingerprint
+            or parse_money(paper._money(current, "cash")) != account.cash
+            or paper._orders(http)
+        ):
+            raise ValueError("standing paper broker state changed before dispatch")
+        assets = {
+            prior.instrument.symbol: prior.asset_id
+            for prior in account.instruments.values()
+        }
+        values, _ = _position_marks(http, account.lots, assets)
+        with decimal_context():
+            refreshed = replace(
+                account,
+                buying_power=parse_money(paper._money(current, "buying_power")),
+                sleeve_equity=account.sleeve_cash + sum(values.values()),
+                exposures={
+                    symbol: max(account.bases[symbol], value)
+                    for symbol, value in values.items()
+                },
+            )
+        _risk(http, intent, refreshed, all_positions=True)
+        recheck_thesis()
+
+    if gated:
+        now = clock()
     return paper._submit(
         http,
         ledger,
         events,
         intent,
-        approval,
+        authority,
         money_text(account.cash),
         now,
         clock,
         broker_clock_at=broker_clock_at,
         status_command="portfolio-status",
+        standing_evidence=evidence,
+        recheck=recheck if recheck_thesis is not None else None,
     )
