@@ -394,7 +394,7 @@ def _close(
                 "sealed_sessions": sum(d in seals for d in week),
                 "missed_dates": [d.isoformat() for d in week if d not in seals],
                 "simulation_fill_events": sum(
-                    event.payload["fill"] is not None for event in fills
+                    thaw(event.payload)["fill"] is not None for event in fills
                 ),
             },
             "learning_review": (

@@ -30,7 +30,8 @@ from test_prospective_whole_live import PRIOR, market, write_inline_trace
 from test_prospective_window import _nyse_html
 
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import FILL, PROSPECTIVE_SEAL, identity_hash
+from drift.manager.book import FILL, PROSPECTIVE_SEAL, identity_hash, thaw
+from drift.manager.models import EvidenceItem
 from drift.prospective import (
     __main__,
     native_plan,
@@ -412,7 +413,7 @@ def test_weekly_learning_checks_only_decision_time_citations(
     reference = alpaca_evidence("XOM", reference_time.isoformat(), observed)
     pg_reference = evidence("PG", "trade", observed, price="100")
     jnj_reference = evidence("JNJ", "trade", observed, price="100")
-    reviews = (reference, pg_reference, jnj_reference)
+    reviews: tuple[EvidenceItem, ...] = (reference, pg_reference, jnj_reference)
     if case == "pre_split":
         split = evidence("XOM", "research", observed).model_copy(
             update={
@@ -515,7 +516,7 @@ def test_weekly_learning_checks_only_decision_time_citations(
     events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
     fills = [event for event in events if event.event_type == FILL]
     assert len(fills) == 4
-    assert sum(event.payload["fill"] is None for event in fills) == 1
+    assert sum(thaw(event.payload)["fill"] is None for event in fills) == 1
 
     report = scheduled._weekly_learning(events, fills, after)
     assert report["buy_fills"] == 3
