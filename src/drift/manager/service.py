@@ -1431,7 +1431,11 @@ class PortfolioManager:
     @_serialize_pilot_book
     def report(self, as_of: datetime) -> Json:
         """Performance, risk inputs, benchmark, and system costs, kept apart."""
-        events = self._ledger.verified_events()
+        return self._report_from_events(self._ledger.verified_events(), as_of)
+
+    def _report_from_events(
+        self, events: tuple[AuditEvent, ...], as_of: datetime
+    ) -> Json:
         packet, mandate, *_rest, kernel = replay(events, until=as_of)
         packet = packet_through(events, until=as_of)
         valuation, market, unrealized, nav, valuation_reason = _valuation(kernel)

@@ -18,6 +18,7 @@ from uuid import uuid7
 from drift.domain.common import UUID7, FrozenModel, NonBlankStr, SHA256Hash
 from drift.domain.events import AuditEvent
 from drift.errors import LedgerIntegrityError
+from drift.historical import learning
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     FILL,
@@ -31,15 +32,17 @@ from drift.manager.book import (
 )
 from drift.manager.service import (
     ManagerError,
+    PortfolioManager,
     _invalidated_trade_ids,
     _pending_executions,
 )
 from drift.prospective import native_plan, native_worker, whole, whole_market
 from drift.prospective.locking import pilot_lock
 from drift.prospective.trade_identity import normalize_trade_id
-from drift.prospective.window import NY, verify_current_window
+from drift.prospective.window import NY, active_window, verify_current_window
 
-type Phase = Literal["morning", "close", "early-close", "readback"]
+type CommandPhase = Literal["morning", "close", "early-close", "readback"]
+type Phase = CommandPhase | Literal["learning"]
 DecisionClock = Callable[[], datetime]
 
 
@@ -55,21 +58,34 @@ class Deployment(FrozenModel):
     project_id: NonBlankStr
     coordinator_provider: NonBlankStr
     tasks: dict[Phase, TaskBinding]
+    learning_state: Path | None = None
 
 
 def _timer_origin(
-    database: Path, deployment: Deployment, phase: Phase, now: datetime
+    database: Path, deployment: Deployment, phase: CommandPhase, now: datetime
 ) -> dict[str, str]:
-    binding = deployment.tasks.get(phase)
-    if binding is None:
+    if len({binding.task_id for binding in deployment.tasks.values()}) != len(
+        deployment.tasks
+    ):
+        raise ValueError("each authorized T3 phase requires a distinct timer")
+    candidates: tuple[Phase, ...] = (
+        (phase, "learning") if phase == "close" else (phase,)
+    )
+    bindings = {
+        binding.task_id: binding
+        for candidate in candidates
+        if (binding := deployment.tasks.get(candidate)) is not None
+    }
+    if not bindings:
         raise ValueError("this simulation task has no authorized T3 binding")
+    ids = tuple(bindings)
     try:
         with closing(
             sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
         ) as db:
             rows = db.execute(
                 """
-                SELECT r.run_id, r.requested_at, m.message_id,
+                SELECT s.task_id, r.run_id, r.requested_at, m.message_id,
                        json_extract(m.payload_json, '$.text'),
                        json_extract(m.payload_json, '$.scheduledTaskId')
                 FROM scheduled_tasks s
@@ -88,31 +104,34 @@ def _timer_origin(
                 JOIN orchestration_v2_projection_messages m
                   ON m.thread_id = r.thread_id AND m.role = 'user'
                  AND m.message_id = json_extract(r.payload_json, '$.userMessageId')
-                WHERE s.task_id = ? AND s.thread_id = ? AND s.project_id = ?
+                WHERE s.task_id IN (?, ?) AND s.thread_id = ? AND s.project_id = ?
                   AND s.thread_mode = 'fresh_session'
                   AND json_extract(r.payload_json, '$.providerInstanceId') = ?
                   AND s.enabled = 1
                   AND (s.last_run_status = 'running'
                        OR s.pending_outcome_message_id = m.message_id)
-                  AND m.message_id LIKE ?
+                  AND m.message_id LIKE 'scheduled-task-message:' || s.task_id
+                    || ':%:scheduled'
                 """,
                 (
-                    binding.task_id,
+                    ids[0],
+                    ids[1] if len(ids) == 2 else None,
                     deployment.owner_thread_id,
                     deployment.project_id,
                     deployment.coordinator_provider,
-                    f"scheduled-task-message:{binding.task_id}:%:scheduled",
                 ),
             ).fetchall()
     except sqlite3.Error as error:
         raise ValueError("native T3 scheduler evidence is unavailable") from error
     if len(rows) != 1:
         raise ValueError("exactly one authorized, supervised T3 timer run is required")
-    run_id, requested, message_id, prompt, task_id = rows[0]
+    task_id, run_id, requested, message_id, prompt, message_task_id = rows[0]
+    binding = bindings.get(task_id)
     dispatch = datetime.fromisoformat(requested)
     if (
         not now - timedelta(minutes=15) <= dispatch <= now
-        or task_id != binding.task_id
+        or binding is None
+        or task_id != message_task_id
         or not isinstance(prompt, str)
         or hashlib.sha256(prompt.encode()).hexdigest() != binding.prompt_sha256
     ):
@@ -348,6 +367,54 @@ def _weekly_learning(
     return result
 
 
+def _learn_after_close(
+    deployment: Deployment, state: Path, now: datetime
+) -> dict[str, object]:
+    day = now.astimezone(NY).date()
+    if day.weekday() != 4:
+        raise ValueError("the periodic learning task is restricted to Friday")
+    if deployment.learning_state is None:
+        raise ValueError("the periodic learning state is not configured")
+    research = deployment.learning_state.resolve()
+    if research.is_relative_to(state) or state.is_relative_to(research):
+        raise ValueError("the periodic learning state overlaps the production book")
+    with whole_market.live_scope(state):
+        retained_window = active_window()
+        if retained_window is None:
+            raise ValueError("the retained NYSE calendar is unavailable")
+        calendar = retained_window.calendar
+        if not calendar.is_session(day):
+            return {"status": "exchange_closed", "session": day.isoformat()}
+        if now < calendar.close(day) + timedelta(minutes=60):
+            raise ValueError("learning starts after the Friday reporting window")
+        ledger = SQLiteLedger.open_existing(state / whole.BOOK)
+        events = ledger.verified_events()
+        if events[0].entity_id != deployment.book_id or not whole_market.is_live_open(
+            events
+        ):
+            raise ValueError("learning requires the authorized simulation book")
+        report = whole._object(
+            PortfolioManager(ledger)._report_from_events(events, now)
+        )
+        pending, _ = _pending_executions(events, now)
+        if (
+            _closing_nav(report, day, events) is None
+            or pending
+            or ledger.verified_events()[-1] != events[-1]
+        ):
+            return {"status": "awaiting_complete_close", "session": day.isoformat()}
+    monday = day - timedelta(days=4)
+    fills = [
+        event
+        for event in events
+        if event.event_type == FILL
+        and monday <= event.timestamp.astimezone(NY).date() <= day
+    ]
+    diagnostic = _weekly_learning(events, fills, now)
+    result = learning.run(deployment.learning_state, diagnostic)
+    return {"session": day.isoformat(), "diagnostic": diagnostic, **result}
+
+
 def _close(
     state: Path, clock: DecisionClock, day: date, decision_dates: tuple[date, ...]
 ) -> dict[str, object]:
@@ -421,13 +488,22 @@ def _close(
 
 
 def run(
-    deployment: Deployment, phase: Phase, database: Path, clock: DecisionClock
+    deployment: Deployment, phase: CommandPhase, database: Path, clock: DecisionClock
 ) -> dict[str, object]:
+    if phase not in {"morning", "close", "early-close", "readback"}:
+        raise ValueError("learning requires the authorized close command")
     now = clock()
     origin = _timer_origin(database, deployment, phase, now)
     state = deployment.state.resolve(strict=True)
     if state != deployment.state or not whole_market.configured(state):
         raise ValueError("the scheduled simulation book moved or is unavailable")
+    learning_binding = deployment.tasks.get("learning")
+    if (
+        phase == "close"
+        and learning_binding is not None
+        and origin["task_id"] == learning_binding.task_id
+    ):
+        return {"origin": origin, **_learn_after_close(deployment, state, now)}
     with pilot_lock(state), whole_market.live_scope(state):
         events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
         if events[0].entity_id != deployment.book_id or not whole_market.is_live_open(
