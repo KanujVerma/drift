@@ -159,6 +159,69 @@ def _redesigned_nyse_html() -> bytes:
     return source + b"<p><sup>8</sup> Late trading sessions will close at 5:00 p.m.</p>"
 
 
+def _tabbed_nyse_html() -> bytes:
+    calendar = _redesigned_nyse_html().partition(b"<div data-partial=")[0]
+    return (
+        calendar
+        + b'<div data-partial="/partial/trade/trading-hours"><div role="tablist">'
+        b'<button role="tab" id="tab-0" aria-controls="panel-0">NYSE</button>'
+        b'<button role="tab" id="tab-1" aria-controls="panel-1">NYSE American</button>'
+        b'</div><div><button aria-controls="panel-0"><span>NYSE</span></button>'
+        b'<section id="panel-0" role="tabpanel" aria-labelledby="tab-0"><div>'
+        b"<h6>Tape A</h6><p><strong>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET"
+        b"</strong><br/>4:00 p.m. ET - Closing Auction</p>"
+        b"<h6>Tapes B &amp; C</h6>"
+        b"<p>Core Trading Session: 9:30 a.m. to 4:00 p.m. ET</p>"
+        b"</div></section></div>"
+        b'<div><button aria-controls="panel-1">NYSE American</button>'
+        b'<section id="panel-1" role="tabpanel" aria-labelledby="tab-1">'
+        b"<p>Core Trading Session: 9:30 a.m. to 3:00 p.m. ET</p>"
+        b"</section></div></div>"
+    )
+
+
+def test_tabbed_nyse_hours_match_previous_calendar() -> None:
+    from drift.prospective.window import parse_nyse_calendar
+
+    current = parse_nyse_calendar(_tabbed_nyse_html(), require_core_hours=True)
+    assert current == parse_nyse_calendar(_nyse_html(), require_core_hours=True)
+
+
+@pytest.mark.parametrize(
+    ("original", "changed"),
+    [
+        (b"4:00 p.m. ET</strong>", b"3:00 p.m. ET</strong>"),
+        (b"4:00 p.m. ET</p></div>", b"3:00 p.m. ET</p></div>"),
+        (b'aria-controls="panel-0"', b'aria-controls="panel-1"'),
+        (b'aria-controls="panel-0"><span>', b'aria-controls="panel-1"><span>'),
+        (b'aria-labelledby="tab-0"', b'aria-labelledby="tab-1"'),
+        (b'id="tab-1"', b'id="tab-0"'),
+        (b'id="panel-1"', b'id="panel-0"'),
+        (b'id="panel-0"', b'id="panel-1" id="panel-0"'),
+        (b'aria-controls="panel-1"', b'aria-controls="panel-0"'),
+        (b"<span>NYSE</span>", b"<span>NYSE American</span>"),
+        (
+            b'<div><button aria-controls="panel-0">',
+            b'</div><div data-partial="/partial/trade/trading-hours">'
+            b'<div><button aria-controls="panel-0">',
+        ),
+        (
+            b"<h6>Tape A</h6>",
+            b'<section role="tabpanel" id="foreign"><h6>Tape A</h6></section>',
+        ),
+        (b"</section>", b""),
+    ],
+)
+def test_tabbed_nyse_hours_reject_changed_or_ambiguous_panel(
+    original: bytes, changed: bytes
+) -> None:
+    from drift.prospective.window import parse_nyse_calendar
+
+    source = _tabbed_nyse_html().replace(original, changed, 1)
+    with pytest.raises(ValueError, match="core trading hours"):
+        parse_nyse_calendar(source, require_core_hours=True)
+
+
 @pytest.mark.parametrize("change_other_hours", [False, True])
 def test_redesigned_nyse_markup_rechecks_without_rebinding_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change_other_hours: bool
