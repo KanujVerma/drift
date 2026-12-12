@@ -262,6 +262,35 @@ in the bound conversation. Ledger readback confirmed zero fills and zero pending
 trades that morning. Qualify the first unattended close and Friday learning
 report from their natural timer runs. [Operating record](https://github.com/KanujVerma/drift/issues/693)
 
+### Check a scheduled run
+
+T3 reports whether the conversation turn completed. A completed turn can
+deliver a Drift failure. Check the operation line and the final JSON status.
+A skipped exchange holiday requires no decision. A failed command can leave
+partial work, so check the ledger before recovery. A closing NAV requires
+a verified mark for the requested session. Keep a missed decision even if
+a later collection recovers that close.
+
+If T3 reports a session startup or connection failure before the command,
+check provider and network availability. No Drift report exists for that
+attempt. If there is no dispatch, check the server and Mac sleep history.
+Keep the bound conversation in Supervised mode on the approved managed
+provider. A fresh session still uses the conversation's settings.
+
+The planner prefers the unmodified qualified release in
+`~/.local/share/drift/codex-0.175.0/bin/codex`. If that release directory
+is absent, Drift checks the usual standalone installation. Both paths
+require the same pinned binary hash. A global CLI update cannot qualify a
+new planner.
+
+Keep the Mac awake and online with T3 running through each reporting window.
+T3 Code 0.1.15 skips fixed times more than ten minutes late. A maintenance
+wake can dispatch a timer before DNS works. A failed turn advances to the
+next occurrence. After a missed close, use supervised collection, settlement
+and marking with the wall clock while that session is still the latest.
+Verify the valuation date and actual receipt times. Never replay a missed
+morning decision.
+
 ### Subscription and supervised recovery
 
 The two superseded v0.2 schedules are retired. On T3 Code 0.1.15, a one-time

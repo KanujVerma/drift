@@ -904,14 +904,19 @@ def run(
         packet, *_ = replay(events)
         if phase == "readback":
             report = cast(dict[str, Any], _operation(state, clock, "status")["report"])
-            day = date.fromisoformat(report["book_session"])
+            day = max(
+                (s.local_date for s in packet.sessions if s.closed_at <= now),
+                default=date.fromisoformat(report["book_session"]),
+            )
             nav = _closing_nav(report, day, events)
             return {
                 "status": "readback"
                 if nav is not None
                 else "escalate_closing_valuation",
                 "owner_summary": _close_summary(
-                    day, nav, "A verified mark for this session is unavailable"
+                    day,
+                    nav,
+                    f"Last book session {report['book_session']}",
                 ),
                 "report": report,
                 "ledger_head": events[-1].event_hash,
@@ -987,12 +992,38 @@ def main(argv: list[str] | None = None) -> int:
             lambda: datetime.now(UTC),
         )
     except (OSError, ValueError, ManagerError, LedgerIntegrityError) as error:
+        print("Drift command reached. Operation failed.", file=sys.stderr)
         print(f"Drift simulation escalation: {error}", file=sys.stderr)
         return 2
     if "owner_summary" in result:
         print(result["owner_summary"])
+    status = result["status"]
+    if status == "already_evaluated":
+        status = result["outcome"]
+    if status in {
+        "sealed",
+        "already_sealed",
+        "settlement_only",
+        "reported",
+        "readback",
+        "completed",
+        "no_candidate",
+        "insufficient_evidence",
+    }:
+        outcome = "succeeded"
+    elif status in {"exchange_closed", "other_close_schedule"}:
+        outcome = "skipped"
+    elif status in {
+        "awaiting_complete_close",
+        "insufficient_fresh_cases",
+        "quota_deferred",
+    }:
+        outcome = "deferred"
+    else:
+        outcome = "failed"
+    print(f"Timer verified. Drift operation {outcome} ({status}).")
     print(json.dumps(result, sort_keys=True, default=str))
-    return 0
+    return 2 if outcome == "failed" else 0
 
 
 if __name__ == "__main__":

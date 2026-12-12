@@ -105,7 +105,10 @@ class WorkerConfiguration(FrozenModel):
 
 def configuration(cwd: Path, request_id: UUID, frozen: bytes) -> WorkerConfiguration:
     folder = Path.home() / ".codex"
-    binary = (Path.home() / ".local/bin/codex").resolve(strict=True)
+    release = Path.home() / f".local/share/drift/codex-{VERSION}"
+    binary = (
+        release / "bin/codex" if release.exists() else Path.home() / ".local/bin/codex"
+    ).resolve(strict=True)
     with binary.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != BINARY_SHA256:
             raise ValueError("the qualified standalone Codex binary has changed")

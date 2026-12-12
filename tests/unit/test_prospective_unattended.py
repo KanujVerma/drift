@@ -406,6 +406,21 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
     assert report["ledger_head"] == events[-1].event_hash
     now += timedelta(days=1)
+    with monkeypatch.context() as readback:
+        readback.setattr(scheduled, "_timer_origin", lambda *args: {})
+        deployment = scheduled.Deployment(
+            state=state.resolve(),
+            book_id=events[0].entity_id,
+            owner_thread_id="owner",
+            project_id="drift",
+            coordinator_provider="managed",
+            tasks={},
+        )
+        stale = scheduled.run(deployment, "readback", tmp_path, lambda: now)
+        assert stale["status"] == "escalate_closing_valuation"
+        assert f"Closing NAV for {now.date()} is unavailable" in str(
+            stale["owner_summary"]
+        )
     monkeypatch.setattr(
         whole_market,
         "collect_live",
@@ -912,3 +927,62 @@ def test_periodic_learning_refuses_overlap_before_live_access(tmp_path: Path) ->
     with pytest.raises(ValueError, match="overlaps the production book"):
         scheduled._learn_after_close(deployment, live, friday)
     assert not live.exists()
+
+
+def test_command_distinguishes_dispatch_from_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    local = tmp_path / ".local/share/drift"
+    local.mkdir(parents=True)
+    (local / "scheduled.json").write_text(
+        scheduled.Deployment(
+            state=tmp_path,
+            book_id=uuid7(),
+            owner_thread_id="owner",
+            project_id="drift",
+            coordinator_provider="managed",
+            tasks={},
+        ).model_dump_json()
+    )
+
+    def refuse_calendar(*args: object) -> None:
+        raise ValueError("NYSE calendar could not be verified")
+
+    monkeypatch.setattr(scheduled, "run", refuse_calendar)
+    assert scheduled.main(["morning"]) == 2
+    error = capsys.readouterr().err
+    assert "Drift command reached. Operation failed" in error
+    assert "Drift simulation escalation: NYSE calendar could not be verified" in error
+
+    for status, outcome in (
+        ("reported", "succeeded"),
+        ("exchange_closed", "skipped"),
+        ("awaiting_complete_close", "deferred"),
+        ("escalate_closing_valuation", "failed"),
+        ("rejected", "failed"),
+        ("terminated", "failed"),
+    ):
+        result = {"status": status}
+        if status == "terminated":
+            result = {"status": "already_evaluated", "outcome": status}
+        if status == "reported":
+            result["owner_summary"] = "Closing NAV for 2026-12-11 is $10,000.00."
+        monkeypatch.setattr(scheduled, "run", lambda *args, result=result: result)
+        assert scheduled.main(["close"]) == (2 if outcome == "failed" else 0)
+        lines = capsys.readouterr().out.splitlines()
+        if "owner_summary" in result:
+            assert lines[0] == result["owner_summary"]
+        assert lines[-2] == f"Timer verified. Drift operation {outcome} ({status})."
+        assert json.loads(lines[-1]) == result
+
+
+def test_worker_prefers_pinned_release_and_refuses_changed_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    pinned = tmp_path / f".local/share/drift/codex-{native_worker.VERSION}/bin/codex"
+    pinned.parent.mkdir(parents=True)
+    pinned.write_bytes(b"unqualified")
+    with pytest.raises(ValueError, match="qualified standalone Codex binary"):
+        native_worker.configuration(tmp_path, uuid7(), b"")
