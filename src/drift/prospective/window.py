@@ -121,20 +121,19 @@ class _CalendarHTML(HTMLParser):
             tag == "div" and _HOURS_PARTIAL in attrs
         ):
             self.hours_depth += 1
+        if _HOURS_PARTIAL in attrs:
+            self.hours_refs[_HOURS_PARTIAL] += 1
+        for name, value in attrs:
+            if value and name in {"id", "aria-controls", "aria-labelledby"}:
+                self.hours_refs.update((name, part) for part in value.split())
         if self.hours_depth:
             attributes = dict(attrs)
             if len(attributes) != len(attrs) or (
                 self.nyse_panel and attributes.get("role") == "tabpanel"
             ):
                 self.ambiguous_hours = True
-            if _HOURS_PARTIAL in attrs:
-                self.hours_refs[_HOURS_PARTIAL] += 1
-            for name, value in attrs:
-                if value and name in {"id", "aria-controls", "aria-labelledby"}:
-                    self.hours_refs.update((name, part) for part in value.split())
             if tag == "button":
                 self.hours_button = attributes
-            # Both layouts put the panel immediately after its venue header.
             if self.after_nyse_button:
                 if tag == "section" and ("role", "tabpanel") in attrs:
                     self.nyse_section = attributes
@@ -233,7 +232,6 @@ def _validate_nyse_core_hours(parser: _CalendarHTML) -> None:
     ):
         raise ValueError(error)
     if parser.nyse_section is not None:
-        # The desktop tab and mobile header must name the same unique panel.
         if len(parser.nyse_buttons) != 2:
             raise ValueError(error)
         tab, header = parser.nyse_buttons

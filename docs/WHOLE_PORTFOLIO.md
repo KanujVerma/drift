@@ -277,6 +277,12 @@ attempt. If there is no dispatch, check the server and Mac sleep history.
 Keep the bound conversation in Supervised mode on the approved managed
 provider. A fresh session still uses the conversation's settings.
 
+The planner prefers the unmodified qualified release in
+`~/.local/share/drift/codex-0.175.0/bin/codex`. If that release directory
+is absent, Drift checks the usual standalone installation. Both paths
+require the same pinned binary hash. A global CLI update cannot qualify a
+new planner.
+
 Keep the Mac awake and online with T3 running through each reporting window.
 T3 Code 0.1.15 skips fixed times more than ten minutes late. A maintenance
 wake can dispatch a timer before DNS works. A failed turn advances to the

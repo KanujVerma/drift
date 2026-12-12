@@ -998,6 +998,8 @@ def main(argv: list[str] | None = None) -> int:
     if "owner_summary" in result:
         print(result["owner_summary"])
     status = result["status"]
+    if status == "already_evaluated":
+        status = result["outcome"]
     if status in {
         "sealed",
         "already_sealed",
@@ -1005,7 +1007,6 @@ def main(argv: list[str] | None = None) -> int:
         "reported",
         "readback",
         "completed",
-        "already_evaluated",
         "no_candidate",
         "insufficient_evidence",
     }:

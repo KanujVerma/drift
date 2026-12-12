@@ -197,6 +197,7 @@ def test_tabbed_nyse_hours_match_previous_calendar() -> None:
         (b'aria-labelledby="tab-0"', b'aria-labelledby="tab-1"'),
         (b'id="tab-1"', b'id="tab-0"'),
         (b'id="panel-1"', b'id="panel-0"'),
+        (b"<div data-partial=", b'<section id="panel-0"></section><div data-partial='),
         (b'id="panel-0"', b'id="panel-1" id="panel-0"'),
         (b'aria-controls="panel-1"', b'aria-controls="panel-0"'),
         (b"<span>NYSE</span>", b"<span>NYSE American</span>"),

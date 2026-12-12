@@ -961,8 +961,11 @@ def test_command_distinguishes_dispatch_from_operation(
         ("awaiting_complete_close", "deferred"),
         ("escalate_closing_valuation", "failed"),
         ("rejected", "failed"),
+        ("terminated", "failed"),
     ):
         result = {"status": status}
+        if status == "terminated":
+            result = {"status": "already_evaluated", "outcome": status}
         if status == "reported":
             result["owner_summary"] = "Closing NAV for 2026-12-11 is $10,000.00."
         monkeypatch.setattr(scheduled, "run", lambda *args, result=result: result)
@@ -972,3 +975,14 @@ def test_command_distinguishes_dispatch_from_operation(
             assert lines[0] == result["owner_summary"]
         assert lines[-2] == f"Timer verified. Drift operation {outcome} ({status})."
         assert json.loads(lines[-1]) == result
+
+
+def test_worker_prefers_pinned_release_and_refuses_changed_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    pinned = tmp_path / f".local/share/drift/codex-{native_worker.VERSION}/bin/codex"
+    pinned.parent.mkdir(parents=True)
+    pinned.write_bytes(b"unqualified")
+    with pytest.raises(ValueError, match="qualified standalone Codex binary"):
+        native_worker.configuration(tmp_path, uuid7(), b"")
