@@ -406,6 +406,21 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
     assert report["ledger_head"] == events[-1].event_hash
     now += timedelta(days=1)
+    with monkeypatch.context() as readback:
+        readback.setattr(scheduled, "_timer_origin", lambda *args: {})
+        deployment = scheduled.Deployment(
+            state=state.resolve(),
+            book_id=events[0].entity_id,
+            owner_thread_id="owner",
+            project_id="drift",
+            coordinator_provider="managed",
+            tasks={},
+        )
+        stale = scheduled.run(deployment, "readback", tmp_path, lambda: now)
+        assert stale["status"] == "escalate_closing_valuation"
+        assert f"Closing NAV for {now.date()} is unavailable" in str(
+            stale["owner_summary"]
+        )
     monkeypatch.setattr(
         whole_market,
         "collect_live",
@@ -950,7 +965,7 @@ def test_command_distinguishes_dispatch_from_operation(
         result = {"status": status}
         if status == "reported":
             result["owner_summary"] = "Closing NAV for 2026-12-11 is $10,000.00."
-        monkeypatch.setattr(scheduled, "run", lambda *args: result)
+        monkeypatch.setattr(scheduled, "run", lambda *args, result=result: result)
         assert scheduled.main(["close"]) == (2 if outcome == "failed" else 0)
         lines = capsys.readouterr().out.splitlines()
         if "owner_summary" in result:

@@ -9,6 +9,7 @@ import re
 import tempfile
 import urllib.parse
 import urllib.request
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -90,6 +91,7 @@ _HOLIDAYS = frozenset(
     }
 )
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_HOURS_PARTIAL = ("data-partial", "/partial/trade/trading-hours")
 
 
 class _CalendarHTML(HTMLParser):
@@ -103,28 +105,48 @@ class _CalendarHTML(HTMLParser):
         self.rows: list[list[str]] = []
         self.paragraphs: list[str] = []
         self.hours_depth = 0
-        self.nyse_buttons = 0
+        self.hours_button: dict[str, str | None] = {}
+        self.nyse_buttons: list[dict[str, str | None]] = []
+        self.hours_refs: Counter[tuple[str, str]] = Counter()
+        self.ambiguous_hours = False
         self.after_nyse_button = False
-        self.nyse_panel_depth = 0
+        self.nyse_panel: tuple[str, int] | None = None
+        self.nyse_section: dict[str, str | None] | None = None
         self.hours_tag: str | None = None
         self.hours_text: list[str] = []
         self.nyse_hours_elements: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "div" and (
-            self.hours_depth
-            or ("data-partial", "/partial/trade/trading-hours") in attrs
+        if (self.hours_depth and tag in {"div", "section"}) or (
+            tag == "div" and _HOURS_PARTIAL in attrs
         ):
             self.hours_depth += 1
-            # Each venue button is immediately followed by its own panel wrapper.
-            if (
-                self.after_nyse_button
-                and "overflow-y-auto" in (dict(attrs).get("class") or "").split()
+        if self.hours_depth:
+            attributes = dict(attrs)
+            if len(attributes) != len(attrs) or (
+                self.nyse_panel and attributes.get("role") == "tabpanel"
             ):
-                self.nyse_panel_depth = self.hours_depth
+                self.ambiguous_hours = True
+            if _HOURS_PARTIAL in attrs:
+                self.hours_refs[_HOURS_PARTIAL] += 1
+            for name, value in attrs:
+                if value and name in {"id", "aria-controls", "aria-labelledby"}:
+                    self.hours_refs.update((name, part) for part in value.split())
+            if tag == "button":
+                self.hours_button = attributes
+            # Both layouts put the panel immediately after its venue header.
+            if self.after_nyse_button:
+                if tag == "section" and ("role", "tabpanel") in attrs:
+                    self.nyse_section = attributes
+                    self.nyse_panel = (tag, self.hours_depth)
+                elif (
+                    tag == "div"
+                    and "overflow-y-auto" in (attributes.get("class") or "").split()
+                ):
+                    self.nyse_panel = (tag, self.hours_depth)
         self.after_nyse_button = False
         if (self.hours_depth and tag == "button") or (
-            self.nyse_panel_depth and (tag == "p" or tag in _HEADINGS)
+            self.nyse_panel and (tag == "p" or tag in _HEADINGS)
         ):
             self.hours_tag = tag
             self.hours_text.clear()
@@ -185,9 +207,9 @@ class _CalendarHTML(HTMLParser):
         if tag == self.hours_tag:
             self._record_hours_text(tag)
             self.hours_tag = None
-        if tag == "div" and self.hours_depth:
-            if self.hours_depth == self.nyse_panel_depth:
-                self.nyse_panel_depth = 0
+        if tag in {"div", "section"} and self.hours_depth:
+            if self.nyse_panel == (tag, self.hours_depth):
+                self.nyse_panel = None
                 self.hours_tag = None
             self.hours_depth -= 1
 
@@ -195,8 +217,8 @@ class _CalendarHTML(HTMLParser):
         text = " ".join("".join(self.hours_text).split())
         if tag == "button":
             if text == "NYSE":
-                self.nyse_buttons += 1
-                self.after_nyse_button = True
+                self.nyse_buttons.append(self.hours_button)
+                self.after_nyse_button = self.hours_button.get("role") != "tab"
         else:
             self.nyse_hours_elements.append((tag, text))
         self.hours_text.clear()
@@ -204,7 +226,34 @@ class _CalendarHTML(HTMLParser):
 
 def _validate_nyse_core_hours(parser: _CalendarHTML) -> None:
     error = "NYSE core trading hours are missing, changed, or ambiguous"
-    if parser.nyse_buttons != 1 or parser.nyse_panel_depth:
+    if (
+        parser.nyse_panel
+        or parser.ambiguous_hours
+        or parser.hours_refs[_HOURS_PARTIAL] != 1
+    ):
+        raise ValueError(error)
+    if parser.nyse_section is not None:
+        # The desktop tab and mobile header must name the same unique panel.
+        if len(parser.nyse_buttons) != 2:
+            raise ValueError(error)
+        tab, header = parser.nyse_buttons
+        panel_id = parser.nyse_section.get("id")
+        tab_id = tab.get("id")
+        if (
+            not panel_id
+            or not tab_id
+            or tab.get("role") != "tab"
+            or header.get("role") is not None
+            or tab.get("aria-controls") != panel_id
+            or header.get("aria-controls") != panel_id
+            or parser.nyse_section.get("aria-labelledby") != tab_id
+            or parser.hours_refs["id", panel_id] != 1
+            or parser.hours_refs["id", tab_id] != 1
+            or parser.hours_refs["aria-controls", panel_id] != 2
+            or parser.hours_refs["aria-labelledby", tab_id] != 1
+        ):
+            raise ValueError(error)
+    elif len(parser.nyse_buttons) != 1 or "aria-controls" in parser.nyse_buttons[0]:
         raise ValueError(error)
     tape = ""
     declarations: dict[str, list[str]] = {}
