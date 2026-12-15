@@ -184,7 +184,7 @@ def snapshot(home: Path, now: datetime) -> dict[str, Any]:
         trade_day = today in window.observation_dates
         todays = [e for e in events if e.timestamp.astimezone(CENTRAL).date() == today]
         marks = [e for e in events if e.event_type == MARK]
-        nav = marked = None
+        nav = marked = daily_return = None
         if marks:
             last = marks[-1]
             through = events[: events.index(last) + 1]
@@ -195,6 +195,17 @@ def snapshot(home: Path, now: datetime) -> dict[str, Any]:
             value = scheduled._closing_nav(report, day, through)
             if value is not None:
                 marked, nav = day.isoformat(), str(value)
+                if day == today:
+                    returns = scheduled._closing_returns(
+                        PortfolioManager(ledger),
+                        through,
+                        day,
+                        last.timestamp,
+                        value,
+                        report,
+                    )
+                    if returns["daily_portfolio"] is not None:
+                        daily_return = str(returns["daily_portfolio"])
         for phase, when in due(calendar, today).items():
             if phase not in cfg.tasks:
                 phases[phase] = "missing"
@@ -233,7 +244,20 @@ def snapshot(home: Path, now: datetime) -> dict[str, Any]:
             else:
                 evidence = marked == today.isoformat()
             phases[phase] = outcome(phase, now - when, run, result, evidence)
+        actions = None
+        if trade_day and phases.get("morning") == "verified":
+            (plan,) = (
+                plan
+                for seal, plan in whole._sealed_plans(events, now)
+                if seal.timestamp.astimezone(CENTRAL).date() == today
+            )
+            actions = {
+                kind: sum(leg.proposal.action == kind for leg in plan.actions)
+                for kind in ("buy", "sell", "hold")
+            }
         return dict(
+            actions=actions,
+            daily_return=daily_return,
             day=today.isoformat(),
             tasks=tasks,
             phases=phases,

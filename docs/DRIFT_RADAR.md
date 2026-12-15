@@ -1,10 +1,17 @@
 # Drift health in Discord
 
 The Azure VM checks the simulation every five minutes. Discord #radar receives
-a setup message, new failures, changes to incidents, recoveries and one daily
-summary at or just after 17:45 America/Chicago, including exchange holidays.
-Reports use the Radar bot and suppress mentions. The scheduled owner
-conversation still holds the full decision and error records.
+one routine message at or just after 17:45 America/Chicago, including holidays.
+Successful mornings and recoveries stay quiet until that summary. The card
+distinguishes a decision to hold from a missing decision, counts simulated
+fills separately from planned buys and sells, and dates the last verified
+value. Daily change requires consecutive verified closing marks.
+
+New or changed problems still raise an alert with a next step. A stopped T3
+service alerts immediately on detection. An isolated restart that recovered
+between checks stays quiet. Two observed restarts within an hour alert once
+until the condition clears. Cards suppress mentions. The single **Open in T3**
+button opens the full report. It cannot trade, relaunch a task or change a PR.
 
 ## What counts as success
 
@@ -42,17 +49,22 @@ For an existing Azure installation, install the two scripts under
 `token`, mode 0600 inside a 0700 root directory. Verify each unit with
 `systemd-analyze verify` and run `systemctl daemon-reload`. Start only
 `drift-health.service` for a dry check. Inspect `/run/drift-health.json` for
-the correct session and outcomes before starting delivery. Starting the
-publisher on an empty state sends a setup report. Enable the recurring timer
+the correct session and outcomes before starting delivery. For the link,
+store the owner thread's verified HTTPS link from the T3 CLI in a root-owned
+`/opt/drift-radar/report-url` file. Use the bound project thread in the same
+Azure environment. The sender omits links outside the supported T3 project
+thread format, including links with prompts or tokens. Never put the private
+deployment identifiers in Git. Enable the recurring timer
 with `systemctl enable --now drift-radar.timer`. Disable it independently with
 `systemctl disable --now drift-radar.timer`. Neither operation changes T3 timers.
 
 Check `systemctl list-timers drift-radar.timer` and the two service results
 with `systemctl show drift-health.service drift-radar.service -p Result`.
 The sender records a pending message before delivery and retains its nonce on
-retry. Only an actual Discord response matching the channel and message
-advances the state at `/var/lib/drift-radar/status.json`. Preserve that file
-on upgrades. A second check with no change should keep the same receipt.
+retry. Silent checks update incident state without sending. Only a matching
+Discord acknowledgement of the channel, message, card and expected button
+advances the delivery receipt in `/var/lib/drift-radar/status.json`. Preserve
+that file on upgrades. A second check with no change should keep the same receipt.
 A lost acknowledgement beyond Discord's duplicate detection window can still
 produce a duplicate. Check the saved message ID in Discord after deployment.
 
