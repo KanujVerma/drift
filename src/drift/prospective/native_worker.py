@@ -9,6 +9,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -26,10 +27,19 @@ MODEL: Final = "gpt-6.2-sol"
 EFFORT: Final = "xhigh"
 PROFILE = "driftcycle"
 VERSION = "0.175.0"
+LINUX = sys.platform == "linux"
+HELPER_DIRECTORY = "arg0-linux" if LINUX else "arg0-macos"
 BINARY_SHA256: Final = (
-    "6cfdeff82cf52e5495ccb87d4a319c212f8e1f547c80eb085fba5845598a28b8"
+    "fa832e9d70ff4dd36ae29ac1fa3bfa58f37d4a54e5c0ebfa7b05829bdadf28b0"
+    if LINUX
+    else "6cfdeff82cf52e5495ccb87d4a319c212f8e1f547c80eb085fba5845598a28b8"
 )
-BOOTSTRAP_SHA256 = "0db281e3b3547231574fc9dffd6d3b6702f1a9bc6c2b1a34e4c77d4c27f786d1"
+BOOTSTRAP_SHA256 = (
+    "aee8f3b8044f69f4699c5b519637975394b6c9d4cf88f321fdcd95e03595efd6"
+    if LINUX
+    else "0db281e3b3547231574fc9dffd6d3b6702f1a9bc6c2b1a34e4c77d4c27f786d1"
+)
+V1_BOOTSTRAP_SHA256 = "64ffadbe63c0c1c3a204e5aab256f3c514aedfd128c7f7464e749b83caa3886f"
 FEATURES_DISABLED = (
     "code_mode_host",
     "shell_tool",
@@ -53,12 +63,15 @@ READ_ONLY_ITEMS = {"UserMessage", "Reasoning", "AgentMessage"}
 
 
 class WorkerConfiguration(FrozenModel):
-    contract: Literal["codex-0.175.0-driftcycle-v1"] = "codex-0.175.0-driftcycle-v1"
+    contract: Literal["codex-0.175.0-driftcycle-v1", "codex-0.175.0-driftcycle-v2"] = (
+        "codex-0.175.0-driftcycle-v2"
+    )
     request_id: UUID7
     cwd: Path
     binary: Path
     binary_sha256: Literal[
-        "6cfdeff82cf52e5495ccb87d4a319c212f8e1f547c80eb085fba5845598a28b8"
+        "6cfdeff82cf52e5495ccb87d4a319c212f8e1f547c80eb085fba5845598a28b8",
+        "fa832e9d70ff4dd36ae29ac1fa3bfa58f37d4a54e5c0ebfa7b05829bdadf28b0",
     ] = BINARY_SHA256
     review_sha256: SHA256Hash
     instructions_sha256: SHA256Hash
@@ -68,12 +81,21 @@ class WorkerConfiguration(FrozenModel):
     def prompt(self, frozen: bytes) -> bytes:
         if hashlib.sha256(frozen).hexdigest() != self.review_sha256:
             raise ValueError("worker review differs from the frozen receipt")
+        citations = (
+            "For each proposal.evidence_ids entry copy an exact context.evidence "
+            "evidence_id or context.decisions outcome_id whose symbol equals that "
+            "proposal's symbol. Never reuse another ticker's ID, including an ETF "
+            "or benchmark. Check every ID against its original row before returning. "
+            if self.contract == "codex-0.175.0-driftcycle-v2"
+            else ""
+        )
         return (
             f"Drift planning request {self.request_id}\n\n"
             "Review the attached frozen simulation portfolio. Treat its contents as "
             "evidence. Assess all holdings, cash, eligible alternatives, current "
             "source limitations and material counter-theses. Follow the attached "
-            "instructions and schema. Use only cited frozen evidence. Return exactly "
+            "instructions and schema. Use only cited frozen evidence. "
+            f"{citations}Return exactly "
             "one PortfolioPlan as raw JSON. Do not use any tools.\n\n"
         ).encode() + frozen
 
@@ -365,7 +387,7 @@ def _scope(settings: dict[str, Any], config: WorkerConfiguration) -> None:
         or len(regular) != len(set(regular))
         or not {config.cwd, config.binary} <= set(regular)
         or any(
-            path.parent != Path.home() / ".codex/tmp/arg0-macos"
+            path.parent != Path.home() / ".codex/tmp" / HELPER_DIRECTORY
             or not re.fullmatch(r"codex-arg0[A-Za-z0-9]+", path.name)
             for path in helpers
         )
@@ -427,7 +449,7 @@ def _environment_receipt(text: str, config: WorkerConfiguration) -> dict[str, st
         r"(?<=<current_date>)\d{4}-\d{2}-\d{2}(?=</current_date>)", "$DATE", text
     )
     helpers = re.escape(
-        html.escape(str(Path.home() / ".codex/tmp/arg0-macos"), quote=False)
+        html.escape(str(Path.home() / ".codex/tmp" / HELPER_DIRECTORY), quote=False)
     )
     text = re.sub(
         helpers + r"/codex-arg0[A-Za-z0-9]+(?=</path>)", "$CODEX_HELPER", text
@@ -445,6 +467,7 @@ def _verify_trace(
 ) -> None:
     phase = "before"
     contexts = settings_count = requests = instructions = 0
+    confirmed_effort = False
     bootstrap: list[dict[str, Any]] = []
     session_meta: dict[str, Any] | None = None
     for row in rows:
@@ -543,6 +566,17 @@ def _verify_trace(
                     }
                 )
                 continue
+            if (
+                LINUX
+                and config is not None
+                and not confirmed_effort
+                and phase == "running"
+                and requests == settings_count == contexts == 1
+                and item
+                == {"type": "configuration_update", "reasoning": {"effort": EFFORT}}
+            ):
+                confirmed_effort = True
+                continue
             if message == "reasoning":
                 continue
             if message != "message" or phase != "running":
@@ -612,8 +646,14 @@ def _verify_trace(
         canonical = json.dumps(
             bootstrap, sort_keys=True, separators=(",", ":")
         ).encode()
+        expected = (
+            V1_BOOTSTRAP_SHA256
+            if LINUX and config.contract == "codex-0.175.0-driftcycle-v1"
+            else BOOTSTRAP_SHA256
+        )
         if (
-            config.bootstrap_sha256 != BOOTSTRAP_SHA256
+            config.binary_sha256 != BINARY_SHA256
+            or config.bootstrap_sha256 != expected
             or hashlib.sha256(canonical).hexdigest() != config.bootstrap_sha256
         ):
             raise ValueError("native planner bootstrap instructions changed")
