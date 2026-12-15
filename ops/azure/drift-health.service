@@ -1,0 +1,18 @@
+[Unit]
+Description=Check Drift receipts and portfolio without dispatching work
+
+[Service]
+Type=oneshot
+User=driftapp
+ExecStart=/home/driftapp/drift/.venv/bin/python -IB /opt/drift-radar/drift_health.py
+StandardOutput=truncate:/run/drift-health.json
+StandardError=null
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateNetwork=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+Nice=10
+MemoryMax=180M
+TimeoutStartSec=75
