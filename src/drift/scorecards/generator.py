@@ -9,7 +9,6 @@ Provides:
 - Standalone function generate_model_scorecard and class ScorecardGeneratorHarness.
 """
 
-import hashlib
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -32,21 +31,14 @@ from drift.domain.scorecards import (
     build_model_scorecard,
 )
 from drift.ledger.interface import AuditEventDraft, Ledger
+from drift.memory.recorder import (
+    deterministic_memory_uuid7,
+)
 from drift.scorecards.multiple_testing import compute_multiple_testing_summary
 from drift.scorecards.performance import generate_strategy_scorecard
 
 SCORECARD_ENTITY_TYPE = "scorecard"
-
-
-def deterministic_scorecard_uuid7(seed: str) -> UUID:
-    """Derive a deterministic UUIDv7 value from a seed string."""
-    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
-    raw = int(digest[:32], 16)
-    raw &= ~(0xF << 76)
-    raw |= 0x7 << 76
-    raw &= ~(0x3 << 62)
-    raw |= 0x2 << 62
-    return UUID(int=raw)
+deterministic_scorecard_uuid7 = deterministic_memory_uuid7
 
 
 class ScorecardGeneratorHarness:

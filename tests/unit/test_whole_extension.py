@@ -161,7 +161,6 @@ def test_live_extension_preserves_original_history_and_retries_without_appending
     original_packet, *_ = load_inputs(prefix)
     original_window = (state / whole_market.CALENDAR / "window.json").read_bytes()
     original_capture = (state / whole_market.CAPTURE).read_bytes()
-    original_report = call(state, capsys, "status")["report"]
     tail = original_packet.sessions[-1].closed_at
     now = tail + timedelta(minutes=45)
 

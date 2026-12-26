@@ -906,6 +906,26 @@ def test_configuration_rechecks_state_kind_after_lock_acquisition(
     assert (state / "window.json").exists() != whole_first
 
 
+def _open_and_seal_live_aapl(
+    state: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    trades: dict[str, list[dict[str, Any]]],
+) -> datetime:
+    clock = [PRIOR.replace(hour=22)]
+    mock_live_sources(
+        monkeypatch, lambda: clock[0], trades=trades, charts={"SP500TR": (PRIOR, 100)}
+    )
+    call(state, capsys, "configure-live", "--start", START.date().isoformat())
+    call(state, capsys, "prepare-live")
+    clock[0] = START + timedelta(minutes=1)
+    call(state, capsys, "open-live")
+    clock[0] += timedelta(minutes=1)
+    call(state, capsys, "collect-live")
+    seal_live_buys(state, capsys, clock[0], monkeypatch, "AAPL")
+    return clock[0]
+
+
 @pytest.mark.parametrize("elapsed_seconds", [1, 3])
 def test_live_close_crossing_keeps_only_prints_received_by_deadline(
     tmp_path: Path,
@@ -915,17 +935,11 @@ def test_live_close_crossing_keeps_only_prints_received_by_deadline(
 ) -> None:
     now = PRIOR.replace(hour=22)
     trades: dict[str, list[dict[str, Any]]] = {}
+    state = tmp_path / "live"
+    now = _open_and_seal_live_aapl(state, capsys, monkeypatch, trades)
     mock_live_sources(
         monkeypatch, lambda: now, trades=trades, charts={"SP500TR": (PRIOR, 100)}
     )
-    state = tmp_path / "live"
-    call(state, capsys, "configure-live", "--start", START.date().isoformat())
-    call(state, capsys, "prepare-live")
-    now = START + timedelta(minutes=1)
-    call(state, capsys, "open-live")
-    now += timedelta(minutes=1)
-    call(state, capsys, "collect-live")
-    seal_live_buys(state, capsys, now, monkeypatch, "AAPL")
 
     deadline = CLOSE + timedelta(days=1)
     trades["AAPL"] = [
@@ -979,17 +993,11 @@ def test_live_post_cutoff_requires_complete_check_of_retained_print(
 ) -> None:
     now = PRIOR.replace(hour=22)
     trades: dict[str, list[dict[str, Any]]] = {}
+    state = tmp_path / "live"
+    now = _open_and_seal_live_aapl(state, capsys, monkeypatch, trades)
     mock_live_sources(
         monkeypatch, lambda: now, trades=trades, charts={"SP500TR": (PRIOR, 100)}
     )
-    state = tmp_path / "live"
-    call(state, capsys, "configure-live", "--start", START.date().isoformat())
-    call(state, capsys, "prepare-live")
-    now = START + timedelta(minutes=1)
-    call(state, capsys, "open-live")
-    now += timedelta(minutes=1)
-    call(state, capsys, "collect-live")
-    seal_live_buys(state, capsys, now, monkeypatch, "AAPL")
 
     deadline = CLOSE + timedelta(days=1)
     stamp = (deadline - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
@@ -1090,17 +1098,11 @@ def test_live_interrupted_correction_refresh_requires_a_complete_retry(
 ) -> None:
     now = PRIOR.replace(hour=22)
     trades: dict[str, list[dict[str, Any]]] = {}
+    state = tmp_path / "live"
+    now = _open_and_seal_live_aapl(state, capsys, monkeypatch, trades)
     mock_live_sources(
         monkeypatch, lambda: now, trades=trades, charts={"SP500TR": (PRIOR, 100)}
     )
-    state = tmp_path / "live"
-    call(state, capsys, "configure-live", "--start", START.date().isoformat())
-    call(state, capsys, "prepare-live")
-    now = START + timedelta(minutes=1)
-    call(state, capsys, "open-live")
-    now += timedelta(minutes=1)
-    call(state, capsys, "collect-live")
-    seal_live_buys(state, capsys, now, monkeypatch, "AAPL")
 
     deadline = CLOSE + timedelta(days=1)
     stamp = (deadline - timedelta(seconds=30)).isoformat()
@@ -1277,3 +1279,28 @@ def test_file_claim_binds_stage_to_recovered_native_trace(
     refuse(state, capsys, "runtime differs", *args)
     receipt.write_text(json.dumps({**runtime, "trace_sha256": trace}))
     assert call(state, capsys, *args)["stage_hash"]
+
+
+def test_whole_live_context_invalidates_missing_corporate_action_coverage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trades: dict[str, list[dict[str, Any]]] = {}
+    state = tmp_path / "live-coverage"
+    now = _open_and_seal_live_aapl(state, capsys, monkeypatch, trades)
+    mock_live_sources(
+        monkeypatch, lambda: now, trades=trades, charts={"SP500TR": (PRIOR, 100)}
+    )
+    stamp = (now + timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    trades["AAPL"] = [{"t": stamp, "p": 100, "i": 1, "s": 100, "x": "V", "c": ["@"]}]
+    now += timedelta(seconds=20)
+    call(state, capsys, "collect-live")
+    assert call(state, capsys, "settle")["execution"]["status"] == "filled"
+
+    next_session_at = START + timedelta(days=1, minutes=5)
+    context = PortfolioManager.recover(state / BOOK).context(next_session_at)
+    assert isinstance(context, dict) and isinstance(context["book"], dict)
+    book = context["book"]
+    assert book["marked"] is False
+    assert book["valuation"] == "unavailable"
+    assert book["net_asset_value"] is None
+    assert "corporate action coverage" in str(book["valuation_reason"])

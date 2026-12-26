@@ -2,6 +2,7 @@
 
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, localcontext
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -380,41 +381,39 @@ def test_initial_state_binds_lane_and_admission() -> None:
     assert promotion.admission_hash == PROMOTION.admission_hash
 
 
+def _portfolio_state(**overrides: Any) -> PortfolioStateV1:
+    values: dict[str, Any] = {
+        "lane": "exploratory",
+        "admission_hash": EXPLORATORY.admission_hash,
+        "session_key": _key(FRI),
+        "cash_balance": Decimal("0.00"),
+        "holdings": (),
+        "pending_cash_claims": (),
+        "mark": None,
+        "holdings_market_value": Decimal("0.00"),
+        "pending_claims_value": Decimal("0.00"),
+        "net_asset_value": Decimal("0.00"),
+        "realized_gross_pnl": Decimal("0.00"),
+        "realized_net_pnl": Decimal("0.00"),
+        "cumulative_transaction_costs": Decimal("0.00"),
+        **overrides,
+    }
+    return PortfolioStateV1(**values)
+
+
 def test_state_rejects_negative_cash() -> None:
     with pytest.raises((ValidationError, ValueError)):
-        PortfolioStateV1(
-            lane="exploratory",
-            admission_hash=EXPLORATORY.admission_hash,
-            session_key=_key(FRI),
+        _portfolio_state(
             cash_balance=Decimal("-0.01"),
-            holdings=(),
-            pending_cash_claims=(),
-            mark=None,
-            holdings_market_value=Decimal("0.00"),
-            pending_claims_value=Decimal("0.00"),
             net_asset_value=Decimal("-0.01"),
-            realized_gross_pnl=Decimal("0.00"),
-            realized_net_pnl=Decimal("0.00"),
-            cumulative_transaction_costs=Decimal("0.00"),
         )
 
 
 def test_state_rejects_nav_that_does_not_reconcile() -> None:
     with pytest.raises((ValidationError, ValueError)):
-        PortfolioStateV1(
-            lane="exploratory",
-            admission_hash=EXPLORATORY.admission_hash,
-            session_key=_key(FRI),
+        _portfolio_state(
             cash_balance=Decimal("100.00"),
-            holdings=(),
-            pending_cash_claims=(),
-            mark=None,
-            holdings_market_value=Decimal("0.00"),
-            pending_claims_value=Decimal("0.00"),
             net_asset_value=Decimal("999.00"),
-            realized_gross_pnl=Decimal("0.00"),
-            realized_net_pnl=Decimal("0.00"),
-            cumulative_transaction_costs=Decimal("0.00"),
         )
 
 
@@ -423,42 +422,17 @@ def test_state_rejects_duplicate_holdings_for_one_security() -> None:
         security_id=SEC_A, quantity=1, cost_basis=Decimal("10.00")
     )
     with pytest.raises((ValidationError, ValueError)):
-        PortfolioStateV1(
-            lane="exploratory",
-            admission_hash=EXPLORATORY.admission_hash,
-            session_key=_key(FRI),
-            cash_balance=Decimal("0.00"),
-            holdings=(holding, holding),
-            pending_cash_claims=(),
-            mark=None,
-            holdings_market_value=Decimal("0.00"),
-            pending_claims_value=Decimal("0.00"),
-            net_asset_value=Decimal("0.00"),
-            realized_gross_pnl=Decimal("0.00"),
-            realized_net_pnl=Decimal("0.00"),
-            cumulative_transaction_costs=Decimal("0.00"),
-        )
+        _portfolio_state(holdings=(holding, holding))
 
 
 def test_state_rejects_is_marked_as_a_settable_field() -> None:
     # is_marked is derived from the bound mark. Accepting it as input again
     # would reopen the uncoupled-mark defect.
     with pytest.raises((ValidationError, ValueError)):
-        PortfolioStateV1(
-            lane="exploratory",
-            admission_hash=EXPLORATORY.admission_hash,
-            session_key=_key(FRI),
+        _portfolio_state(
             cash_balance=Decimal("100.00"),
-            holdings=(),
-            pending_cash_claims=(),
-            mark=None,
-            is_marked=True,  # type: ignore[call-arg]
-            holdings_market_value=Decimal("0.00"),
-            pending_claims_value=Decimal("0.00"),
+            is_marked=True,
             net_asset_value=Decimal("100.00"),
-            realized_gross_pnl=Decimal("0.00"),
-            realized_net_pnl=Decimal("0.00"),
-            cumulative_transaction_costs=Decimal("0.00"),
         )
 
 
@@ -469,20 +443,10 @@ def test_state_rejects_two_claims_sharing_one_identity() -> None:
     with pytest.raises(
         (ValidationError, ValueError), match="pending claims must be unique by claim id"
     ):
-        PortfolioStateV1(
-            lane="exploratory",
-            admission_hash=EXPLORATORY.admission_hash,
-            session_key=_key(FRI),
-            cash_balance=Decimal("0.00"),
-            holdings=(),
+        _portfolio_state(
             pending_cash_claims=(first, second),
-            mark=None,
-            holdings_market_value=Decimal("0.00"),
             pending_claims_value=Decimal("100.00"),
             net_asset_value=Decimal("100.00"),
-            realized_gross_pnl=Decimal("0.00"),
-            realized_net_pnl=Decimal("0.00"),
-            cumulative_transaction_costs=Decimal("0.00"),
         )
 
 
@@ -1178,20 +1142,11 @@ def test_advance_session_clears_the_mark() -> None:
 
 def test_state_rejects_market_value_without_holdings() -> None:
     with pytest.raises((ValidationError, ValueError)):
-        PortfolioStateV1(
-            lane="exploratory",
-            admission_hash=EXPLORATORY.admission_hash,
-            session_key=_key(FRI),
+        _portfolio_state(
             cash_balance=Decimal("100.00"),
-            holdings=(),
-            pending_cash_claims=(),
             mark=_portfolio_mark(()),
             holdings_market_value=Decimal("50.00"),
-            pending_claims_value=Decimal("0.00"),
             net_asset_value=Decimal("150.00"),
-            realized_gross_pnl=Decimal("0.00"),
-            realized_net_pnl=Decimal("0.00"),
-            cumulative_transaction_costs=Decimal("0.00"),
         )
 
 
@@ -1203,20 +1158,10 @@ def test_state_rejects_unmarked_state_carrying_a_mark() -> None:
         (ValidationError, ValueError),
         match="unmarked state cannot carry a holdings market value",
     ):
-        PortfolioStateV1(
-            lane="exploratory",
-            admission_hash=EXPLORATORY.admission_hash,
-            session_key=_key(FRI),
-            cash_balance=Decimal("0.00"),
+        _portfolio_state(
             holdings=(holding,),
-            pending_cash_claims=(),
-            mark=None,
             holdings_market_value=Decimal("11.00"),
-            pending_claims_value=Decimal("0.00"),
             net_asset_value=Decimal("11.00"),
-            realized_gross_pnl=Decimal("0.00"),
-            realized_net_pnl=Decimal("0.00"),
-            cumulative_transaction_costs=Decimal("0.00"),
         )
 
 
@@ -1430,21 +1375,11 @@ def test_state_rejects_settled_claim_reappearing_as_pending() -> None:
         (ValidationError, ValueError),
         match="claim already settled cannot be pending again",
     ):
-        PortfolioStateV1(
-            lane="exploratory",
-            admission_hash=EXPLORATORY.admission_hash,
-            session_key=_key(FRI),
-            cash_balance=Decimal("0.00"),
-            holdings=(),
+        _portfolio_state(
             pending_cash_claims=(claim,),
             settled_claim_ids=(claim.claim_id,),
-            mark=None,
-            holdings_market_value=Decimal("0.00"),
             pending_claims_value=claim.total_cash_expected,
             net_asset_value=claim.total_cash_expected,
-            realized_gross_pnl=Decimal("0.00"),
-            realized_net_pnl=Decimal("0.00"),
-            cumulative_transaction_costs=Decimal("0.00"),
         )
 
 
@@ -1627,3 +1562,141 @@ def test_monetary_fields_round_trip_through_json() -> None:
     restored = PortfolioStateV2.model_validate_json(payload)
     assert restored == kernel.state
     assert content_hash(restored) == content_hash(kernel.state)
+
+
+def test_rebalance_outcome_enforces_plan_solvency_and_rejection_match() -> None:
+    from drift.domain.evaluator_execution import (
+        ExecutionFillV1,
+        FillRejectionV1,
+        RebalanceOutcomeV2,
+        RebalancePlanV1,
+        positions_digest,
+    )
+    from drift.domain.securities import ListingVenue
+
+    state = _state("100.00")
+    buy = ExecutionFillV1(
+        security_id=SEC_A,
+        listing_id=uid(31),
+        venue=ListingVenue.XNYS,
+        side="buy",
+        quantity=10,
+        unadjusted_open_price=Decimal("100.00"),
+        fill_price=Decimal("100.00"),
+        gross_notional=Decimal("1000.00"),
+        transaction_costs=Decimal("0.00"),
+        cash_delta=Decimal("-1000.00"),
+    )
+    unfunded_plan = RebalancePlanV1(
+        session_key=state.session_key,
+        planned_fills=(buy,),
+        opening_positions_hash=positions_digest(state.holdings),
+        current_cash=Decimal("100.00"),
+        gross_sell_proceeds=Decimal("0.00"),
+        sell_transaction_costs=Decimal("0.00"),
+        required_cash=Decimal("1000.00"),
+        projected_cash=Decimal("-900.00"),
+    )
+    funded_plan = RebalancePlanV1(
+        session_key=state.session_key,
+        planned_fills=(),
+        opening_positions_hash=positions_digest(state.holdings),
+        current_cash=Decimal("100.00"),
+        gross_sell_proceeds=Decimal("0.00"),
+        sell_transaction_costs=Decimal("0.00"),
+        required_cash=Decimal("0.00"),
+        projected_cash=Decimal("100.00"),
+    )
+    matching_rejection = FillRejectionV1(
+        session_key=state.session_key,
+        current_cash=Decimal("100.00"),
+        gross_sell_proceeds=Decimal("0.00"),
+        sell_transaction_costs=Decimal("0.00"),
+        required_cash=Decimal("1000.00"),
+        projected_cash=Decimal("-900.00"),
+        cash_shortfall=Decimal("900.00"),
+    )
+    mismatched_rejection = FillRejectionV1(
+        session_key=state.session_key,
+        current_cash=Decimal("50.00"),
+        gross_sell_proceeds=Decimal("0.00"),
+        sell_transaction_costs=Decimal("0.00"),
+        required_cash=Decimal("1000.00"),
+        projected_cash=Decimal("-950.00"),
+        cash_shortfall=Decimal("950.00"),
+    )
+
+    with pytest.raises(ValidationError, match="executed rebalance requires a funded"):
+        RebalanceOutcomeV2(
+            classification="executed",
+            plan=unfunded_plan,
+            committed_fills=(buy,),
+            rejection=None,
+            state=state,
+            halt_stepping=False,
+        )
+    with pytest.raises(
+        ValidationError, match="rejected rebalance requires an unfunded"
+    ):
+        RebalanceOutcomeV2(
+            classification="rejected",
+            plan=funded_plan,
+            committed_fills=(),
+            rejection=matching_rejection,
+            state=state,
+            halt_stepping=True,
+        )
+    with pytest.raises(ValidationError, match="solvency figures must match"):
+        RebalanceOutcomeV2(
+            classification="rejected",
+            plan=unfunded_plan,
+            committed_fills=(),
+            rejection=mismatched_rejection,
+            state=state,
+            halt_stepping=True,
+        )
+    rejected = RebalanceOutcomeV2(
+        classification="rejected",
+        plan=unfunded_plan,
+        committed_fills=(),
+        rejection=matching_rejection,
+        state=state,
+        halt_stepping=True,
+    )
+    assert rejected.classification == "rejected"
+
+
+def test_apply_sell_exactness_guard_matches_mutation_order() -> None:
+    from drift.domain.evaluator_portfolio import SecurityHoldingV2
+
+    base = _state("1.00")
+    huge = Decimal("1e34")
+    seeded = base.model_copy(
+        update={
+            "cash_balance": Decimal("0.00"),
+            "holdings": (
+                SecurityHoldingV2(
+                    security_id=SEC_A,
+                    quantity=1,
+                    basis_status="known",
+                    cost_basis=Decimal("0.40"),
+                ),
+            ),
+            "net_asset_value": Decimal("0.00"),
+            "realized_gross_pnl": -huge,
+            "realized_net_pnl": -huge,
+        }
+    )
+    kernel = PortfolioAccountingKernel(
+        seeded, session_clock=CLOCK, cent_basis_allocation=True
+    )
+    with pytest.raises(ValueError, match="not exact"):
+        kernel.apply_fill(
+            PortfolioFillV1(
+                security_id=SEC_A,
+                side="sell",
+                quantity=1,
+                fill_price=huge,
+                transaction_costs=Decimal("0.00"),
+            )
+        )

@@ -10,28 +10,54 @@ from typing import Any
 import pytest
 from test_historical_replay import FIRST, SECOND, _study
 
-from drift.historical.replay import prepare_review
+from drift.historical.replay import Study, prepare_review
+from drift.historical.select import Window
 from drift.historical.sources import PriceBar, TextInput
 from drift.manager.service import PortfolioManager
 from drift.prospective.config import TRADING_SYMBOLS
 
 
-def _recover(path: Path) -> Any:
-    return PortfolioManager.recover(path)
+def _current13_study(
+    *,
+    amzn_second_open: str = "100",
+    review_exit_conditions: bool = False,
+) -> tuple[Study, Window]:
+    study, window = _study()
+    existing = {bar.symbol for bar in study.bars}
+    days = {bar.day for bar in study.bars}
+    extra = tuple(
+        PriceBar(
+            symbol,
+            day,
+            amzn_second_open if symbol == "AMZN" and day == SECOND else "100",
+            "101",
+            "100000",
+            "fixture",
+        )
+        for symbol in TRADING_SYMBOLS
+        if symbol not in existing
+        for day in days
+    )
+    return (
+        replace(
+            study,
+            bars=(*study.bars, *extra),
+            workflow="current13",
+            review_exit_conditions=review_exit_conditions,
+        ),
+        window,
+    )
+
+
+def _mapping(value: object) -> dict[str, Any]:
+    assert isinstance(value, dict)
+    return value
 
 
 def test_current_review_exposes_thirteen_symbols_without_future_prices(
     tmp_path: Path,
 ) -> None:
-    study, window = _study()
-    existing = {bar.symbol for bar in study.bars}
-    days = {bar.day for bar in study.bars}
-    additional = tuple(
-        PriceBar(symbol, day, "100", "101", "100000", "fixture")
-        for symbol in TRADING_SYMBOLS
-        if symbol not in existing
-        for day in days
-    )
+    study, window = _current13_study()
     future = TextInput(
         "future-amzn",
         "AMZN",
@@ -41,12 +67,7 @@ def test_current_review_exposes_thirteen_symbols_without_future_prices(
         "fixture",
         ("fixture",),
     )
-    study = replace(
-        study,
-        bars=(*study.bars, *additional),
-        texts=(*study.texts, future),
-        workflow="current13",
-    )
+    study = replace(study, texts=(*study.texts, future))
     prepared = prepare_review(tmp_path, study, window, book="memory", model="sol")
     assert prepared["status"] == "proposal_due"
     root = tmp_path / "bullish" / "memory" / "sol"
@@ -77,23 +98,7 @@ def test_expanded_purchase_fills_at_next_open_and_remembers_own_outcome(
 
     from drift.historical.replay import acknowledge, decision_time
 
-    study, window = _study()
-    existing = {bar.symbol for bar in study.bars}
-    days = {bar.day for bar in study.bars}
-    extra = tuple(
-        PriceBar(
-            symbol,
-            day,
-            "111" if symbol == "AMZN" and day == SECOND else "100",
-            "101",
-            "100000",
-            "fixture",
-        )
-        for symbol in TRADING_SYMBOLS
-        if symbol not in existing
-        for day in days
-    )
-    study = replace(study, bars=(*study.bars, *extra), workflow="current13")
+    study, window = _current13_study(amzn_second_open="111")
     prepare_review(tmp_path, study, window, book="memory", model="sol")
     root = tmp_path / "bullish" / "memory" / "sol"
     context = json.loads((root / "context.json").read_text())
@@ -105,25 +110,27 @@ def test_expanded_purchase_fills_at_next_open_and_remembers_own_outcome(
         and row.get("price_role") == "close"
         and FIRST.isoformat() in row["evidence_id"]
     )
-    manager = _recover(root / "book.sqlite")
+    manager = PortfolioManager.recover(root / "book.sqlite")
     invalid = _buy(receipt, "invented-future-citation").model_copy(
         update={"symbol": "AMZN"}
     )
-    assert manager.propose(invalid)["status"] == "rejected"
+    assert _mapping(manager.propose(invalid))["status"] == "rejected"
     # The rejected proposal is final for its id; use the real citation in a fresh book.
     other = tmp_path / "fresh"
     prepare_review(other, study, window, book="memory", model="sol")
     root = other / "bullish" / "memory" / "sol"
     receipt = json.loads((root / "receipt.json").read_text())
-    manager = _recover(root / "book.sqlite")
+    manager = PortfolioManager.recover(root / "book.sqlite")
     assert (
-        manager.propose(_buy(receipt, citation).model_copy(update={"symbol": "AMZN"}))[
-            "status"
-        ]
+        _mapping(
+            manager.propose(
+                _buy(receipt, citation).model_copy(update={"symbol": "AMZN"})
+            )
+        )["status"]
         == "accepted"
     )
     acknowledge(other, study, window, book="memory", model="sol")
-    book = manager.context(decision_time(SECOND))["book"]
+    book = _mapping(_mapping(manager.context(decision_time(SECOND)))["book"])
     assert book["cash"] == "9888"
     assert any(
         row["symbol"] == "AMZN" and row["quantity"] == 1 for row in book["holdings"]
@@ -142,16 +149,7 @@ def test_native_trade_cites_only_eligible_displayed_outcomes(
 
     from drift.historical.replay import acknowledge, apply_native
 
-    study, window = _study()
-    existing = {bar.symbol for bar in study.bars}
-    days = {bar.day for bar in study.bars}
-    extra = tuple(
-        PriceBar(symbol, day, "100", "101", "100000", "fixture")
-        for symbol in TRADING_SYMBOLS
-        if symbol not in existing
-        for day in days
-    )
-    study = replace(study, bars=(*study.bars, *extra), workflow="current13")
+    study, window = _current13_study()
     prepare_review(tmp_path, study, window, book="memory", model="sol")
     root = tmp_path / "bullish" / "memory" / "sol"
     receipt = json.loads((root / "receipt.json").read_text())
@@ -162,7 +160,9 @@ def test_native_trade_cites_only_eligible_displayed_outcomes(
         if row.get("symbol") == "AAPL" and row.get("price_role") == "close"
     )
     assert (
-        _recover(root / "book.sqlite").propose(_buy(receipt, price))["status"]
+        _mapping(
+            PortfolioManager.recover(root / "book.sqlite").propose(_buy(receipt, price))
+        )["status"]
         == "accepted"
     )
     acknowledge(tmp_path, study, window, book="memory", model="sol")
@@ -282,8 +282,6 @@ def test_daily_close_source_discloses_assumed_timestamp() -> None:
 def test_workflow_binding_prevents_using_the_same_book_for_legacy_and_current(
     tmp_path: Path,
 ) -> None:
-    import pytest
-
     study, window = _study()
     prepare_review(tmp_path, study, window, book="memory", model="sol")
     with pytest.raises(ValueError, match="workflow mismatch"):
@@ -297,7 +295,6 @@ def test_workflow_binding_prevents_using_the_same_book_for_legacy_and_current(
 
 
 def test_workflow_mismatch_does_not_advance_an_existing_cursor(tmp_path: Path) -> None:
-    import pytest
     from test_historical_replay import _buy
 
     from drift.historical.replay import acknowledge
@@ -315,7 +312,11 @@ def test_workflow_mismatch_does_not_advance_an_existing_cursor(tmp_path: Path) -
         and FIRST.isoformat() in row["evidence_id"]
     )
     assert (
-        _recover(root / "book.sqlite").propose(_buy(receipt, citation))["status"]
+        _mapping(
+            PortfolioManager.recover(root / "book.sqlite").propose(
+                _buy(receipt, citation)
+            )
+        )["status"]
         == "accepted"
     )
     before = (root / "cursor.json").read_bytes()
@@ -350,21 +351,11 @@ def test_expanded_window_retains_preexisting_research_for_new_symbols() -> None:
 def test_current_apply_rejects_citations_not_shown_before_mutating_book(
     tmp_path: Path,
 ) -> None:
-    import pytest
     from test_historical_replay import _buy
 
     from drift.historical.replay import apply_native
 
-    study, window = _study()
-    existing = {bar.symbol for bar in study.bars}
-    days = {bar.day for bar in study.bars}
-    extra = tuple(
-        PriceBar(symbol, day, "100", "101", "100000", "fixture")
-        for symbol in TRADING_SYMBOLS
-        if symbol not in existing
-        for day in days
-    )
-    study = replace(study, bars=(*study.bars, *extra), workflow="current13")
+    study, window = _current13_study()
     prepare_review(tmp_path, study, window, book="memory", model="sol")
     root = tmp_path / "bullish" / "memory" / "sol"
     receipt = json.loads((root / "receipt.json").read_text())
@@ -444,21 +435,15 @@ def test_rejected_buy_cash_only_review_values_cash_on_review_day(
 
     from drift.historical.replay import acknowledge
 
-    study, window = _study()
-    existing = {bar.symbol for bar in study.bars}
-    days = {bar.day for bar in study.bars}
-    extra = tuple(
-        PriceBar(symbol, day, "100", "101", "100000", "fixture")
-        for symbol in TRADING_SYMBOLS
-        if symbol not in existing
-        for day in days
-    )
-    study = replace(study, bars=(*study.bars, *extra), workflow="current13")
+    study, window = _current13_study()
     prepare_review(tmp_path, study, window, book="memory", model="sol")
     root = tmp_path / "bullish" / "memory" / "sol"
     receipt = json.loads((root / "receipt.json").read_text())
-    manager = _recover(root / "book.sqlite")
-    assert manager.propose(_buy(receipt, "not-in-ledger"))["status"] == "rejected"
+    manager = PortfolioManager.recover(root / "book.sqlite")
+    assert (
+        _mapping(manager.propose(_buy(receipt, "not-in-ledger")))["status"]
+        == "rejected"
+    )
     acknowledge(tmp_path, study, window, book="memory", model="sol")
     context = json.loads((root / "context.json").read_text())
     book = context["book"]
@@ -508,16 +493,7 @@ def test_accepted_all_cash_hold_keeps_cash_value_in_next_review(tmp_path: Path) 
 
     from drift.historical.replay import acknowledge
 
-    study, window = _study()
-    existing = {bar.symbol for bar in study.bars}
-    days = {bar.day for bar in study.bars}
-    extra = tuple(
-        PriceBar(symbol, day, "100", "101", "100000", "fixture")
-        for symbol in TRADING_SYMBOLS
-        if symbol not in existing
-        for day in days
-    )
-    study = replace(study, bars=(*study.bars, *extra), workflow="current13")
+    study, window = _current13_study()
     prepare_review(tmp_path, study, window, book="memory", model="sol")
     root = tmp_path / "bullish" / "memory" / "sol"
     receipt = json.loads((root / "receipt.json").read_text())
@@ -529,7 +505,10 @@ def test_accepted_all_cash_hold_keeps_cash_value_in_next_review(tmp_path: Path) 
             "exit_conditions": (),
         }
     )
-    assert _recover(root / "book.sqlite").propose(hold)["status"] == "accepted"
+    assert (
+        _mapping(PortfolioManager.recover(root / "book.sqlite").propose(hold))["status"]
+        == "accepted"
+    )
     acknowledge(tmp_path, study, window, book="memory", model="sol")
     result = json.loads((root / "context.json").read_text())
     assert result["book"]["net_asset_value"] == "10000"
@@ -544,21 +523,7 @@ def test_opt_in_exit_memory_shows_prior_filled_trade_conditions_without_trading(
     from drift.historical.replay import acknowledge, decision_time
     from drift.manager.models import ExitCondition
 
-    study, window = _study()
-    existing = {bar.symbol for bar in study.bars}
-    days = {bar.day for bar in study.bars}
-    extra = tuple(
-        PriceBar(symbol, day, "100", "101", "100000", "fixture")
-        for symbol in TRADING_SYMBOLS
-        if symbol not in existing
-        for day in days
-    )
-    study = replace(
-        study,
-        bars=(*study.bars, *extra),
-        workflow="current13",
-        review_exit_conditions=True,
-    )
+    study, window = _current13_study(review_exit_conditions=True)
     prepare_review(tmp_path, study, window, book="memory", model="sol")
     root = tmp_path / "bullish" / "memory" / "sol"
     context = json.loads((root / "context.json").read_text())
@@ -570,20 +535,24 @@ def test_opt_in_exit_memory_shows_prior_filled_trade_conditions_without_trading(
         and x.get("price_role") == "close"
         and FIRST.isoformat() in x["evidence_id"]
     )
-    manager = _recover(root / "book.sqlite")
+    manager = PortfolioManager.recover(root / "book.sqlite")
     proposal = _buy(receipt, citation).model_copy(
         update={
             "exit_conditions": (ExitCondition(kind="price_below", threshold="110"),)
         }
     )
-    assert manager.propose(proposal)["status"] == "accepted"
+    assert _mapping(manager.propose(proposal))["status"] == "accepted"
     from datetime import timedelta
 
-    before = manager.context(
-        decision_time(FIRST) - timedelta(seconds=1), include_exit_conditions=True
+    before = _mapping(
+        manager.context(
+            decision_time(FIRST) - timedelta(seconds=1), include_exit_conditions=True
+        )
     )
     assert before["decisions"] == []
-    pending = manager.context(decision_time(FIRST), include_exit_conditions=True)
+    pending = _mapping(
+        manager.context(decision_time(FIRST), include_exit_conditions=True)
+    )
     assert pending["decisions"][0]["exit_conditions_status"] == "unfilled"
     acknowledge(tmp_path, study, window, book="memory", model="sol")
     revised = json.loads((root / "context.json").read_text())
@@ -594,25 +563,14 @@ def test_opt_in_exit_memory_shows_prior_filled_trade_conditions_without_trading(
     assert revised["decisions"][0]["fill"] is not None
     assert len(revised["book"]["holdings"]) == 1
     assert "review signals, not automatic orders" in (root / "prompt.txt").read_text()
-    default = manager.context(decision_time(SECOND))
+    default = _mapping(manager.context(decision_time(SECOND)))
     assert "exit_conditions" not in default["decisions"][0]
 
 
 def test_exit_review_cannot_reuse_ordinary_current_workflow_book(
     tmp_path: Path,
 ) -> None:
-    import pytest
-
-    study, window = _study()
-    existing = {bar.symbol for bar in study.bars}
-    days = {bar.day for bar in study.bars}
-    extra = tuple(
-        PriceBar(symbol, day, "100", "101", "100000", "fixture")
-        for symbol in TRADING_SYMBOLS
-        if symbol not in existing
-        for day in days
-    )
-    study = replace(study, bars=(*study.bars, *extra), workflow="current13")
+    study, window = _current13_study()
     prepare_review(tmp_path, study, window, book="memory", model="sol")
     with pytest.raises(ValueError, match="workflow mismatch"):
         prepare_review(

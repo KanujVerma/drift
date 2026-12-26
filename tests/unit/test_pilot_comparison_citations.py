@@ -10,7 +10,7 @@ from uuid import UUID
 
 import pytest
 from test_manager_cycle import BUY_AT, OPEN, _evidence, _mandate, _packet, _proposal
-from test_prospective_pilot_safety import collection
+from test_prospective_pilot_safety import collection, fixed_clock
 
 from drift.manager.comparison import validate_comparisons
 from drift.manager.decide import Decision, RecordedOutcome, decide_proposal
@@ -227,10 +227,7 @@ def test_copied_apple_proposal_through_staged_supervision(
     path = tmp_path / "copied-apple-proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return original.as_of + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: original.as_of + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     stage_hash = stage_proposal(tmp_path, "sol", path)
@@ -719,10 +716,7 @@ def test_saved_review_escalates_verified_comparisons_and_recovers(
     path.write_text(proposal.model_dump_json())
     submitted = when + timedelta(minutes=1)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return submitted
+    Clock = fixed_clock(lambda: submitted)
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     from drift.prospective.run import record_supervisor_review, stage_proposal

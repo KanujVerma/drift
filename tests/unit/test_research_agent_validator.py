@@ -299,3 +299,62 @@ def test_out_of_bounds_search_space(tmp_path: Path) -> None:
     assert res.is_accepted is False
     assert res.status == ProposalValidationStatus.REJECTED_OUT_OF_BOUNDS
     assert "Missing required parameter dimension" in res.rejection_reasons[0]
+
+
+def test_validator_rejects_falsy_b1_security_id_and_bool_int_params(
+    tmp_path: Path,
+) -> None:
+    ledger = SQLiteLedger(tmp_path / "research.sqlite3")
+    archive = ResearchMemoryArchive(ledger)
+    validator = ProposalValidator(archive)
+
+    hyp_b1 = build_hypothesis_proposal(
+        proposal_id=HYPOTHESIS_ID_1,
+        title="B1 falsy id",
+        economic_rationale="Test",
+        target_strategy_type="b1_single_buy_and_hold",
+        min_annualized_sharpe=Decimal("0.50"),
+        max_drawdown_limit=Decimal("0.20"),
+        max_turnover_limit=Decimal("4.00"),
+        created_at=TIMESTAMP,
+    )
+    exp_b1 = build_experiment_specification_proposal(
+        experiment_proposal_id=EXPERIMENT_ID_1,
+        hypothesis_proposal_id=HYPOTHESIS_ID_1,
+        strategy_type="b1_single_buy_and_hold",
+        proposed_parameters={"target_security_id": ""},
+        universe_id="sp500",
+        rebalance_frequency="monthly",
+        created_at=TIMESTAMP,
+    )
+    res_b1 = validator.validate_proposal(
+        hypothesis=hyp_b1, experiment=exp_b1, as_of_time=TIMESTAMP
+    )
+    assert res_b1.is_accepted is False
+    assert any("target_security_id" in r for r in res_b1.rejection_reasons)
+
+    hyp_b4 = build_hypothesis_proposal(
+        proposal_id=HYPOTHESIS_ID_1,
+        title="B4 bool param",
+        economic_rationale="Test",
+        target_strategy_type="b4_momentum",
+        min_annualized_sharpe=Decimal("0.50"),
+        max_drawdown_limit=Decimal("0.20"),
+        max_turnover_limit=Decimal("4.00"),
+        created_at=TIMESTAMP,
+    )
+    exp_b4 = build_experiment_specification_proposal(
+        experiment_proposal_id=EXPERIMENT_ID_1,
+        hypothesis_proposal_id=HYPOTHESIS_ID_1,
+        strategy_type="b4_momentum",
+        proposed_parameters={"formation_sessions": True, "skip_sessions": False},
+        universe_id="sp500",
+        rebalance_frequency="monthly",
+        created_at=TIMESTAMP,
+    )
+    res_b4 = validator.validate_proposal(
+        hypothesis=hyp_b4, experiment=exp_b4, as_of_time=TIMESTAMP
+    )
+    assert res_b4.is_accepted is False
+    assert any("formation_sessions" in r for r in res_b4.rejection_reasons)
+    assert any("skip_sessions" in r for r in res_b4.rejection_reasons)

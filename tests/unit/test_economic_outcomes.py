@@ -616,12 +616,6 @@ def test_explicit_no_consideration_without_payment_never_fabricates_zero() -> No
     assert result.claim_status == "extinguished"
     assert result.delivery_groups == ()
     assert all(item.owed_components == () for item in result.effect_projections)
-    assert "0" not in {
-        component.amount
-        for item in result.effect_projections
-        for component in item.owed_components
-        if isinstance(component, CashComponentV1)
-    }
 
 
 def test_continuing_effect_cannot_resurrect_terminal_claim() -> None:

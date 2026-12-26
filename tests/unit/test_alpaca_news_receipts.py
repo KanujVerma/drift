@@ -178,7 +178,7 @@ def test_case_records_gap_when_news_arrived_after_decision(
     gap = json.loads((tmp_path / "case-gaps.json").read_text())["news_gap"]
     assert gap is not None and "decision" in gap.lower()
     assert "partial page" in gap
-    assert all(texts == (eligible,) for texts in captured)
+    assert captured and all(texts == (eligible,) for texts in captured)
 
 
 @pytest.mark.parametrize("published_after_cutoff", [False, True])

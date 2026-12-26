@@ -47,13 +47,6 @@ class Decision:
         self.price_evidence_id = price_evidence_id
 
 
-def citation_time(observed: datetime, available: datetime) -> datetime:
-    """Age from the earlier clock. A later availability time cannot refresh it."""
-    if observed <= available:
-        return observed
-    return available
-
-
 def _within_age(as_of: datetime, available_at: datetime, hours: int) -> bool:
     return as_of - available_at <= timedelta(hours=hours)
 
@@ -148,7 +141,7 @@ def fill_limit_reasons(
                         f"{mandate.max_position_notional_fraction} "
                         f"of the cost-basis denominator {denominator}"
                     )
-            remaining = None if notional is None else _exact_sub(cash, notional)
+            remaining = _exact_sub(cash, notional)
             if remaining is None:
                 reasons.append(
                     "unsafe_cash: cash after the fill is not exact "

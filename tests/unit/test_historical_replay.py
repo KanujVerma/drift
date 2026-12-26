@@ -44,8 +44,11 @@ from drift.historical.sources import (
     parse_yahoo_chart,
     restamp_companyfact,
 )
-from drift.manager.decide import citation_time
-from drift.manager.evidence_validity import CitationRow, citation_refusal
+from drift.manager.evidence_validity import (
+    CitationRow,
+    citation_clock,
+    citation_refusal,
+)
 from drift.manager.models import (
     REQUIRED_CONTEXT_LIMITATIONS,
     REQUIRED_PACKET_LIMITATIONS,
@@ -385,7 +388,7 @@ def test_a_later_availability_time_does_not_refresh_old_evidence() -> None:
     as_of = datetime(2024, 6, 4, 22, 0, tzinfo=UTC)
     observed = as_of - timedelta(hours=400)
     available = as_of - timedelta(hours=2)
-    assert citation_time(observed, available) == observed
+    assert citation_clock(observed, available) == observed
     text = research_brief(
         {
             "evidence": [
@@ -1126,24 +1129,41 @@ def _fact(evidence_id: str, observed: datetime) -> TextInput:
     )
 
 
-def _cited(
-    receipt: dict[str, object], evidence_id: str, name: str
+def _buy_aapl(
+    receipt: dict[str, object],
+    evidence_id: str,
+    *,
+    proposal_id: UUID,
+    thesis: str,
+    uncertainty: str,
 ) -> InvestmentProposal:
     as_of = receipt["as_of"]
     assert isinstance(as_of, str)
     return InvestmentProposal(
-        proposal_id=deterministic_memory_uuid7(f"historical-test:{name}"),
+        proposal_id=proposal_id,
         as_of=datetime.fromisoformat(as_of),
         action="buy",
         symbol="AAPL",
         quantity=1,
-        thesis="The cited row is the current evidence for AAPL.",
+        thesis=thesis,
         evidence_ids=(evidence_id,),
-        uncertainty="This does not establish an edge.",
+        uncertainty=uncertainty,
         allocation_reasoning="One share stays inside the local cash floor.",
         exit_conditions=(ExitCondition(kind="price_below", threshold="90"),),
         execution="simulation",
         inference="scripted",
+    )
+
+
+def _cited(
+    receipt: dict[str, object], evidence_id: str, name: str
+) -> InvestmentProposal:
+    return _buy_aapl(
+        receipt,
+        evidence_id,
+        proposal_id=deterministic_memory_uuid7(f"historical-test:{name}"),
+        thesis="The cited row is the current evidence for AAPL.",
+        uncertainty="This does not establish an edge.",
     )
 
 
@@ -1162,22 +1182,13 @@ def _close_id(ids: list[str], symbol: str, day: date) -> str:
 
 def _buy(receipt: dict[str, object], close_id: str) -> InvestmentProposal:
     proposal_id = receipt["proposal_id"]
-    as_of = receipt["as_of"]
     assert isinstance(proposal_id, str)
-    assert isinstance(as_of, str)
-    return InvestmentProposal(
+    return _buy_aapl(
+        receipt,
+        close_id,
         proposal_id=UUID(proposal_id),
-        as_of=datetime.fromisoformat(as_of),
-        action="buy",
-        symbol="AAPL",
-        quantity=1,
         thesis="The cited close is the only fresh price.",
-        evidence_ids=(close_id,),
         uncertainty="One close does not establish an edge.",
-        allocation_reasoning="One share stays inside the local cash floor.",
-        exit_conditions=(ExitCondition(kind="price_below", threshold="90"),),
-        execution="simulation",
-        inference="scripted",
     )
 
 
@@ -1190,8 +1201,6 @@ def _series(levels: list[str]) -> tuple[Close, ...]:
 
 
 def _study() -> tuple[Study, Window]:
-    from drift.historical.select import Window
-
     days = (WARMUP, FIRST, SECOND, SETTLE)
     bars: list[PriceBar] = []
     for day in days:
@@ -1240,3 +1249,74 @@ def test_passive_and_price_value_ignore_caller_decimal_context() -> None:
     with localcontext(Context(prec=1)):
         assert price_value(study, window, context, SECOND) == expected_value
         assert constrained_passive("100", "110") == expected_passive
+
+
+def test_yahoo_benchmark_fetches_spy_and_records_fallback_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.historical import __main__ as hist_main
+
+    def yahoo_payload(price: float) -> dict[str, object]:
+        stamp = int(datetime(2024, 6, 4, 20, 0, tzinfo=UTC).timestamp())
+        return {
+            "chart": {
+                "result": [
+                    {
+                        "timestamp": [stamp],
+                        "indicators": {
+                            "quote": [
+                                {"open": [price], "close": [price], "volume": [10]}
+                            ]
+                        },
+                    }
+                ]
+            }
+        }
+
+    calls: list[str] = []
+
+    def failing_both(
+        _state: Path, symbol: str
+    ) -> tuple[dict[str, object] | None, str | None]:
+        calls.append(symbol)
+        if symbol == "^SP500TR":
+            return yahoo_payload(999.0), "timeout"
+        return None, "HTTP 503"
+
+    monkeypatch.setattr(hist_main, "_chart", failing_both)
+    levels, kind, _limitation, gaps = hist_main._yahoo_benchmark(tmp_path)
+    assert calls == ["^SP500TR", "SPY"]
+    assert levels == []
+    assert kind == "price_only_substitute"
+    assert gaps == ["^SP500TR: timeout", "SPY: HTTP 503"]
+
+    calls.clear()
+
+    def spy_fallback(
+        _state: Path, symbol: str
+    ) -> tuple[dict[str, object] | None, str | None]:
+        calls.append(symbol)
+        if symbol == "^SP500TR":
+            return yahoo_payload(999.0), "timeout"
+        return yahoo_payload(250.0), None
+
+    monkeypatch.setattr(hist_main, "_chart", spy_fallback)
+    levels, kind, _limitation, gaps = hist_main._yahoo_benchmark(tmp_path)
+    assert calls == ["^SP500TR", "SPY"]
+    assert levels == [(date(2024, 6, 4), "250")]
+    assert kind == "price_only_substitute"
+    assert gaps == ["^SP500TR: timeout"]
+
+    calls.clear()
+
+    def empty_both(
+        _state: Path, symbol: str
+    ) -> tuple[dict[str, object] | None, str | None]:
+        calls.append(symbol)
+        return {}, None
+
+    monkeypatch.setattr(hist_main, "_chart", empty_both)
+    levels, _kind, _limitation, gaps = hist_main._yahoo_benchmark(tmp_path)
+    assert calls == ["^SP500TR", "SPY"]
+    assert levels == []
+    assert gaps == ["^SP500TR: no rows", "SPY: no rows"]

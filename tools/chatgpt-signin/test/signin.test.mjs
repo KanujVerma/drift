@@ -18,6 +18,19 @@ const jwt = (client, nonce, subject = "fixture-subject") => {
   return `${header}.${body}.${signer.sign(privateKey).toString("base64url")}`;
 };
 
+function callbackResponder(options = {}, onAuthorization = () => {}) {
+  return (text) => {
+    if (!text.startsWith("https://auth.openai.com/")) return;
+    const authorization = new URL(text);
+    onAuthorization(authorization);
+    const callback = new URL(authorization.searchParams.get("redirect_uri"));
+    callback.searchParams.set("state", options.badState ? "wrong" : authorization.searchParams.get("state"));
+    callback.searchParams.set("code", "fixture-code");
+    callback.searchParams.set("client_id", options.callbackClient ?? "oaiapp_fixture");
+    setImmediate(() => { void fetch(callback).catch(() => {}); });
+  };
+}
+
 async function fixture(options = {}) {
   const dir = await mkdtemp(join(tmpdir(), "drift-signin-test-"));
   const path = join(dir, "auth", "auth.json");
@@ -50,15 +63,7 @@ async function fixture(options = {}) {
     throw new Error("unexpected external request");
   };
   const auth = new ChatGPTAuth({ path, fetch: fetchMock });
-  const say = (text) => {
-    if (!text.startsWith("https://auth.openai.com/")) return;
-    authorization = new URL(text);
-    const callback = new URL(authorization.searchParams.get("redirect_uri"));
-    callback.searchParams.set("state", options.badState ? "wrong" : authorization.searchParams.get("state"));
-    callback.searchParams.set("code", "fixture-code");
-    callback.searchParams.set("client_id", options.callbackClient ?? "oaiapp_fixture");
-    setImmediate(() => { void fetch(callback).catch(() => {}); });
-  };
+  const say = callbackResponder(options, (next) => { authorization = next; });
   return { dir, path, auth, say, requests, get authorization() { return authorization; } };
 }
 
@@ -121,15 +126,7 @@ test("concurrent first sign-ins cannot replace the winning account", async () =>
       }
       throw new Error("unexpected external request");
     };
-    const say = (text) => {
-      if (!text.startsWith("https://auth.openai.com/")) return;
-      authorization = new URL(text);
-      const callback = new URL(authorization.searchParams.get("redirect_uri"));
-      callback.searchParams.set("state", authorization.searchParams.get("state"));
-      callback.searchParams.set("code", "fixture-code");
-      callback.searchParams.set("client_id", "oaiapp_fixture");
-      setImmediate(() => { void fetch(callback).catch(() => {}); });
-    };
+    const say = callbackResponder({}, (next) => { authorization = next; });
     return new ChatGPTAuth({ path, fetch: fetchMock }).signIn({ say, port: 0, timeoutMs: 3000 });
   };
   try {
@@ -219,5 +216,78 @@ test("refuses corrupt credentials without registering a replacement", async () =
     await assert.rejects(f.auth.signIn({ say: f.say, port: 0, timeoutMs: 1000 }));
     assert.equal(await readFile(f.path, "utf8"), "{broken");
     assert.equal(f.requests.length, 0);
+  } finally { await rm(f.dir, { recursive: true, force: true }); }
+});
+
+test("rejects null JWT header or payload as an auth error", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "drift-signin-null-jwt-"));
+  const path = join(dir, "auth", "auth.json");
+  try {
+    await mkdir(join(dir, "auth"), { mode: 0o700 });
+    const nullToken = `${b64(null)}.${b64(null)}.sig`;
+    await writeFile(
+      path,
+      JSON.stringify({
+        host_id: "urn:uuid:fixture",
+        registration: { client_id: "oaiapp_fixture" },
+        account: { client_id: "oaiapp_fixture", subject: "fixture-subject" },
+        tokens: { access_token: "a", refresh_token: "r", expires_at: 0 },
+      }),
+      { mode: 0o600 },
+    );
+    const auth = new ChatGPTAuth({
+      path,
+      fetch: async (url) => {
+        if (String(url).endsWith("/.well-known/jwks.json")) return Response.json({ keys: [key] });
+        if (String(url).endsWith("/oauth/token")) {
+          return Response.json({ access_token: "a2", refresh_token: "r2", expires_in: 3600, id_token: nullToken });
+        }
+        throw new Error("unexpected");
+      },
+    });
+    await assert.rejects(auth.renew(), (err) => err.name === "ChatGPTAuthError");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("closes pasted async iterator cleanly when browser callback wins", async () => {
+  const f = await fixture();
+  let returned = false;
+  const pasted = {
+    [Symbol.asyncIterator]() {
+      return {
+        next: () => new Promise(() => {}),
+        return: async () => {
+          returned = true;
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+  try {
+    await f.auth.signIn({ say: f.say, port: 0, timeoutMs: 1000, pasted });
+    assert.equal(returned, true);
+  } finally { await rm(f.dir, { recursive: true, force: true }); }
+});
+
+test("ignores synchronous throw from pasted iterator return()", async () => {
+  const f = await fixture();
+  let called = false;
+  const pasted = {
+    [Symbol.asyncIterator]() {
+      return {
+        next: () => new Promise(() => {}),
+        return: () => {
+          called = true;
+          throw new Error("sync close failure");
+        },
+      };
+    },
+  };
+  try {
+    assert.equal(
+      await f.auth.signIn({ say: f.say, port: 0, timeoutMs: 1000, pasted }),
+      "fixture@example.invalid",
+    );
+    assert.equal(called, true);
   } finally { await rm(f.dir, { recursive: true, force: true }); }
 });

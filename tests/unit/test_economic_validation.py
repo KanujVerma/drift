@@ -25,6 +25,7 @@ from economic_test_support import (
     uid,
     validated_case,
 )
+from pydantic import BaseModel
 
 import drift.markets.economic_validation as economic_validation
 from drift.datasets.assertions import build_validated_dataset_bundle
@@ -503,6 +504,12 @@ def test_coverage_methodology_rejects_wrong_capability_hash_length_and_extra_key
     )
 
 
+def _replace_model_fields[T: BaseModel](model: T, **updates: object) -> T:
+    fields = {name: getattr(model, name) for name in type(model).model_fields}
+    fields.update(updates)
+    return type(model).model_construct(**fields)
+
+
 def test_coverage_methodology_rejects_noncanonical_and_duplicate_key_bytes() -> None:
     record = coverage_record(503, "settlement", HASH_A, (HASH_A,), (HASH_B,))
     canonical = support_bytes(record.methodology_reference)
@@ -515,21 +522,10 @@ def test_coverage_methodology_rejects_noncanonical_and_duplicate_key_bytes() -> 
     )
     for data in (noncanonical, duplicate_key):
         digest = sha256(data).hexdigest()
-        reference = type(record.methodology_reference).model_construct(
-            **{
-                **{
-                    name: getattr(record.methodology_reference, name)
-                    for name in type(record.methodology_reference).model_fields
-                },
-                "content_hash": digest,
-            }
+        reference = _replace_model_fields(
+            record.methodology_reference, content_hash=digest
         )
-        changed = type(record).model_construct(
-            **{
-                **{name: getattr(record, name) for name in type(record).model_fields},
-                "methodology_reference": reference,
-            }
-        )
+        changed = _replace_model_fields(record, methodology_reference=reference)
         artifact = VerifiedArtifactBytes(
             data=data,
             byte_size=len(data),
@@ -753,21 +749,10 @@ def test_closure_rejects_partition_self_reference_and_fake_reference() -> None:
         economic_validation.require_m1c_evidence_closure(self_context)
 
     fake_reference, _ = economic_evidence("fabricated unretained source citation")
-    fake_revision = type(record.revision).model_construct(
-        **{
-            **{
-                name: getattr(record.revision, name)
-                for name in type(record.revision).model_fields
-            },
-            "source_artifact": fake_reference,
-        }
+    fake_revision = _replace_model_fields(
+        record.revision, source_artifact=fake_reference
     )
-    fake_record = type(record).model_construct(
-        **{
-            **{name: getattr(record, name) for name in type(record).model_fields},
-            "revision": fake_revision,
-        }
-    )
+    fake_record = _replace_model_fields(record, revision=fake_revision)
     fake_context = replace(
         harness.context,
         datasets=(

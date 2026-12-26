@@ -99,10 +99,6 @@ PATH_DAYS = (
     "2024-11-13",
 )
 MODELS = ("terra", "sol")
-IDENTITIES = {
-    "terra": "codex/gpt-6.1-terra@xhigh",
-    "sol": "codex/gpt-6.2-sol@xhigh",
-}
 
 
 def money(raw: str) -> str:
@@ -609,8 +605,8 @@ def controlled() -> None:
     )
 
 
-def close_batch(day: str) -> IngestBatch:
-    when = stamp(day, 20, 0)
+def close_batch(day: str, *, hour: int = 20) -> IngestBatch:
+    when = stamp(day, hour, 0)
     items = tuple(
         evidence(
             f"close-{symbol.lower()}-{day}",
@@ -763,34 +759,7 @@ def historical() -> None:
 
 def day_batch(day: str) -> IngestBatch:
     """Prior-day closes that are known before the next decision, not same-day marks."""
-    when = stamp(day, 21, 0)
-    items = tuple(
-        evidence(
-            f"close-{symbol.lower()}-{day}",
-            "observation",
-            symbol,
-            when,
-            f"Supplied close for {day}.",
-            source="yahoo-chart-v8",
-            limitations=SOURCE_LIMIT,
-            price=money(CLOSES[symbol][day]),
-            price_role="close",
-        )
-        for symbol in ("AAPL", "MSFT", "JNJ")
-    )
-    return IngestBatch(
-        evidence=items,
-        benchmark=(
-            BenchmarkPoint(
-                available_at=when,
-                level=money(SPY[day]),
-                limitations=(
-                    "Yahoo chart v8 SPY close rounded half-up to cents; "
-                    "supplied benchmark level, not an index calculation",
-                ),
-            ),
-        ),
-    )
+    return close_batch(day, hour=21)
 
 
 def main() -> None:

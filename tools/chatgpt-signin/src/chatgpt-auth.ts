@@ -78,9 +78,6 @@ type ChatGPTAuthOptions = {
 
 const b64url = (bytes: Buffer) => bytes.toString("base64url");
 
-/** A model the plan offers. */
-type PlanModel = { name: string; id: string; contextWindow?: number };
-
 export class ChatGPTAuth {
   private renewing: Promise<string> | undefined;
   private retryAfter = 0;
@@ -239,6 +236,8 @@ export class ChatGPTAuth {
     let redirectUri = "";
     const answer = await new Promise<URLSearchParams>((resolve, reject) => {
       let server: Server | undefined;
+      let settled = false;
+      let pasteIterator: AsyncIterator<string> | undefined;
       const timer = setTimeout(
         () => finish(new ChatGPTAuthError(message("signin.timedOut", { app: APP_NAME }))),
         timeoutMs,
@@ -246,8 +245,13 @@ export class ChatGPTAuth {
       timer.unref?.();
       const cancelled = () => finish(new ChatGPTAuthError(message("signin.cancelled")));
       const finish = (result: URLSearchParams | Error) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         signal?.removeEventListener("abort", cancelled);
+        try {
+          void Promise.resolve(pasteIterator?.return?.()).catch(() => {});
+        } catch {}
         const closing = server;
         closing?.close();
         closing?.closeIdleConnections();
@@ -294,11 +298,19 @@ export class ChatGPTAuth {
         say(message("signin.openAddress"));
         say(url);
         say(message("signin.pasteIfNeeded"));
-        if (pasted) {
+        if (pasted && !settled) {
+          pasteIterator = pasted[Symbol.asyncIterator]();
+          const iterator = pasteIterator;
           void (async () => {
-            for await (const line of pasted) {
-              if (accept(line)) return;
-              say(message("signin.notThatAddress"));
+            try {
+              while (!settled) {
+                const { value, done } = await iterator.next();
+                if (done || settled) return;
+                if (accept(value)) return;
+                say(message("signin.notThatAddress"));
+              }
+            } catch {
+              return;
             }
           })();
         }
@@ -380,68 +392,6 @@ export class ChatGPTAuth {
     return claims.email ?? message("signin.yourAccount");
   }
 
-  /**
-   * Revoke the sign-in at OpenAI and clear its tokens, keeping this host's id and the registration.
-   * Says whether OpenAI confirmed the revocation.
-   */
-  async signOut(): Promise<"revoked" | "forgotten" | undefined> {
-    return this.locked(async () => {
-      const data = await this.read();
-      if (!data.tokens) return undefined;
-      const revoked = data.tokens.refresh_token
-        ? await this.revoke(data.tokens.refresh_token, data.account?.client_id)
-        : false;
-      const { tokens: _, ...kept } = data;
-      await this.write(kept);
-      return revoked ? "revoked" : "forgotten";
-    });
-  }
-
-  /** The models the plan offers, in OpenAI's order, with the context window each reports. */
-  async models(timeoutMs: number = REQUEST_MS.signIn): Promise<PlanModel[]> {
-    const response = await this.fetchImpl(`${OPENAI_API_BASE}/models`, {
-      headers: { Authorization: `Bearer ${await this.accessToken()}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    // A refused sign-in must be redone; any other failure may pass.
-    if (response.status === 401 || response.status === 403) {
-      const action = message("signin.signInAgainAction", { app: APP_NAME });
-      throw new ChatGPTAuthError(
-        message("signin.refused", {
-          task: message("signin.modelsTask"),
-          code: `HTTP ${response.status}`,
-          action,
-        }),
-      );
-    }
-    if (!response.ok)
-      throw new ChatGPTUnreachableError(message("signin.modelsUnlisted", { status: response.status }));
-    const body = (await response.json()) as { models?: unknown[] };
-    return (body.models ?? [])
-      .filter(
-        (
-          m,
-        ): m is {
-          slug: string;
-          display_name?: string;
-          visibility?: string;
-          supported_in_api?: boolean;
-          priority?: number;
-          context_window?: unknown;
-        } => typeof m === "object" && m !== null && typeof (m as { slug?: unknown }).slug === "string",
-      )
-      .filter((m) => m.visibility === "list" && m.supported_in_api !== false)
-      .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0))
-      .map((m) => ({
-        name: m.display_name ?? m.slug,
-        id: m.slug,
-        ...(Number.isInteger(m.context_window) && (m.context_window as number) > 0
-          ? { contextWindow: m.context_window as number }
-          : {}),
-      }));
-  }
-
   /** OpenAI's signing keys; none fetched means OpenAI cannot be checked, so nothing is sent. */
   private async signingKeys(): Promise<JsonWebKey[]> {
     let keys: unknown;
@@ -477,8 +427,20 @@ export class ChatGPTAuth {
     let header: { alg?: string; kid?: string };
     let claims: Record<string, unknown>;
     try {
-      header = JSON.parse(Buffer.from(headerPart, "base64url").toString("utf8"));
-      claims = JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8"));
+      const parsedHeader: unknown = JSON.parse(Buffer.from(headerPart, "base64url").toString("utf8"));
+      const parsedClaims: unknown = JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8"));
+      if (
+        typeof parsedHeader !== "object" ||
+        parsedHeader === null ||
+        Array.isArray(parsedHeader) ||
+        typeof parsedClaims !== "object" ||
+        parsedClaims === null ||
+        Array.isArray(parsedClaims)
+      ) {
+        throw unverified;
+      }
+      header = parsedHeader as { alg?: string; kid?: string };
+      claims = parsedClaims as Record<string, unknown>;
     } catch {
       throw unverified;
     }

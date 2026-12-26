@@ -55,3 +55,17 @@ def test_does_not_present_hypothetical_growth_assumptions_as_results() -> None:
     assessment assumes that net sales growth rates may have increased 5% each year
     and could vary depending on conditions over the coming years.</p>"""
     assert substantive_excerpt(body) == ""
+
+
+def test_unclosed_tag_inside_hidden_container_does_not_drop_visible_text() -> None:
+    body = (
+        '<div style="display:none"><p>hidden text</span>'
+        "Revenue increased 99 percent compared with the prior year because "
+        "fabricated hidden data should stay suppressed throughout this block."
+        "</div>"
+        "<p>Revenue increased 42 percent compared with the prior year, "
+        "driven by stronger demand and higher unit sales across all regions.</p>"
+    )
+    excerpt = substantive_excerpt(body)
+    assert "42 percent" in excerpt
+    assert "99 percent" not in excerpt

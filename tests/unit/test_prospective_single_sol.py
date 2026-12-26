@@ -255,9 +255,7 @@ def test_single_sol_review_seal_causal_fill_and_report(
         assert invalidated["benchmark_relative"]["status"] == "unavailable"
 
 
-def test_single_window_binding_cannot_be_downgraded_to_paired(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _open_single_sol(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> datetime:
     issued = configured(tmp_path, monkeypatch)
     bar = Bar(
         "AAPL",
@@ -271,6 +269,13 @@ def test_single_window_binding_cannot_be_downgraded_to_paired(
     perform_daily(
         tmp_path, "observation", issued, replace(collection(issued), bars=(bar,))
     )
+    return issued
+
+
+def test_single_window_binding_cannot_be_downgraded_to_paired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    issued = _open_single_sol(tmp_path, monkeypatch)
     document_path = tmp_path / "window.json"
     document = json.loads(document_path.read_text())
     del document["mode"]
@@ -327,19 +332,7 @@ def test_inactive_model_is_rejected_before_any_submission(
 def test_supervisor_rejects_visible_wrong_symbol_citation_before_submission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    issued = configured(tmp_path, monkeypatch)
-    bar = Bar(
-        "AAPL",
-        datetime(2026, 11, 25, 14, 30, tzinfo=UTC),
-        "100",
-        "101",
-        issued,
-        "alpaca-bars-v2-iex-raw",
-        covered_until=issued,
-    )
-    perform_daily(
-        tmp_path, "observation", issued, replace(collection(issued), bars=(bar,))
-    )
+    issued = _open_single_sol(tmp_path, monkeypatch)
     folder = tmp_path / "observation" / "sol"
     receipt = json.loads((folder / "receipt.json").read_text())
     context = json.loads((folder / "context.json").read_text())
@@ -398,19 +391,7 @@ def test_supervisor_rejects_visible_wrong_symbol_citation_before_submission(
 def test_single_intent_clock_race_allows_only_identical_same_session_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    issued = configured(tmp_path, monkeypatch)
-    bar = Bar(
-        "AAPL",
-        datetime(2026, 11, 25, 14, 30, tzinfo=UTC),
-        "100",
-        "101",
-        issued,
-        "alpaca-bars-v2-iex-raw",
-        covered_until=issued,
-    )
-    perform_daily(
-        tmp_path, "observation", issued, replace(collection(issued), bars=(bar,))
-    )
+    issued = _open_single_sol(tmp_path, monkeypatch)
     receipt = json.loads(
         (tmp_path / "observation" / "sol" / "receipt.json").read_text()
     )

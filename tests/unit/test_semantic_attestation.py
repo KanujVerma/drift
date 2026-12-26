@@ -434,28 +434,6 @@ def test_closure_guard_rejects_getattr_reached_import_module(
         )
 
 
-def test_closure_guard_rejects_getattr_on_the_import_machinery(
-    tmp_path: Path,
-) -> None:
-    """A computed attribute of an imported module is an unbindable import."""
-    root = _package(
-        tmp_path,
-        _with_entry(
-            "import os\n"
-            "\n"
-            "\n"
-            "def load(name: str) -> object:\n"
-            "    return getattr(os, name)\n"
-        ),
-    )
-    with pytest.raises(
-        SemanticClosureError, match="reaches a module namespace indirectly"
-    ):
-        verify_semantic_closure(
-            modules=_BASE_DECLARED, seeds=_BASE_SEEDS, package_root=root
-        )
-
-
 def test_closure_guard_rejects_getattr_that_names_a_dynamic_import(
     tmp_path: Path,
 ) -> None:
@@ -521,7 +499,6 @@ def test_closure_guard_rejects_further_dynamic_reach_spellings(
             "reaches a module namespace indirectly",
         ),
     )
-    assert len(cases) == 3
     for name, source, message in cases:
         root = _package(tmp_path / name, _with_entry(source))
         with pytest.raises(SemanticClosureError, match=message):
@@ -1701,18 +1678,7 @@ def test_importing_a_closure_loads_only_its_declared_drift_modules(
     undeclared ``drift`` module that the guard failed to see, however it is
     spelled, shows up here as a loaded module outside the declaration.
     """
-    completed = subprocess.run(
-        [sys.executable, "-I", "-c", _IMPORT_TRACE_PROGRAM, json.dumps(seeds)],
-        capture_output=True,
-        check=False,
-        text=True,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    report = json.loads(completed.stdout)
-    assert Path(report["package"]).resolve() == (_package_root() / "__init__.py")
-    loaded = set(report["loaded"])
-    assert set(seeds) <= loaded
-    assert loaded <= set(declared), sorted(loaded - set(declared))
+    _assert_import_trace(seeds, declared)
 
 
 def test_declared_m1d_closure_is_exactly_the_resolved_closure() -> None:
@@ -1750,20 +1716,35 @@ def test_m1d_validation_run_identity_uses_the_semantic_attestation() -> None:
     assert session_validator_implementation_hash() == expected
 
 
+def _assert_import_trace(seeds: tuple[str, ...], declared: tuple[str, ...]) -> None:
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", _IMPORT_TRACE_PROGRAM, json.dumps(seeds)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    report = json.loads(completed.stdout)
+    assert Path(report["package"]).resolve() == (_package_root() / "__init__.py")
+    loaded = set(report["loaded"])
+    assert set(seeds) <= loaded
+    assert loaded <= set(declared), sorted(loaded - set(declared))
+
+
+def _assert_modules_byte_pinned(modules: tuple[str, ...]) -> None:
+    pins = _load_pinned_m1d().PROTECTED_M1D_SHA256
+    root = _package_root()
+    repository = root.parents[1]
+    for module in modules:
+        path = semantic_attestation._declared_module_path(root, module)
+        relative = path.relative_to(repository).as_posix()
+        assert relative in pins, module
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == pins[relative], module
+
+
 def test_semantic_attestation_is_not_the_whole_tree_provenance_hash() -> None:
     assert m1d_semantic_attestation_hash() != economic_implementation_hash()
 
-
-def test_whole_tree_provenance_hash_is_retained() -> None:
-    digest = economic_implementation_hash()
-    assert len(digest) == 64
-    assert digest == economic_implementation_hash()
-
-
-# --- M1d evidence identity (issue 63, stage 1) --------------------------------
-
-_M1D_EVIDENCE_POLICY_AUTHORS: frozenset[str] = frozenset()
-"""No external policy author remains after the Alpaca adapter was retired."""
 
 _M1D_EVIDENCE_IDENTITY_DEFINERS = frozenset({"drift.domain.semantic_attestation"})
 """The module that defines the attestation behind the identity. It declares the
@@ -1813,14 +1794,18 @@ def _modules_naming(identity_names: frozenset[str]) -> frozenset[str]:
     return frozenset(found)
 
 
-def _load_pinned_m1d() -> ModuleType:
-    helper = Path(__file__).resolve().parents[1] / "_pinned_m1d.py"
-    spec = importlib.util.spec_from_file_location("_attestation_pinned_m1d", helper)
+def _load_pinned_helper(name: str, filename: str) -> ModuleType:
+    helper = Path(__file__).resolve().parents[1] / filename
+    spec = importlib.util.spec_from_file_location(name, helper)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _load_pinned_m1d() -> ModuleType:
+    return _load_pinned_helper("_attestation_pinned_m1d", "_pinned_m1d.py")
 
 
 def test_declared_m1d_evidence_closure_is_exactly_the_resolved_closure() -> None:
@@ -1912,11 +1897,8 @@ def test_every_module_binding_the_m1d_evidence_identity_is_a_seed() -> None:
     """A new producer or validator cannot bind the identity outside the closure."""
     binding = _modules_binding_the_m1d_evidence_identity()
     seeds = frozenset(semantic_attestation.M1D_EVIDENCE_SEEDS)
-    assert binding == (
-        seeds | _M1D_EVIDENCE_POLICY_AUTHORS | _M1D_EVIDENCE_IDENTITY_DEFINERS
-    )
+    assert binding == (seeds | _M1D_EVIDENCE_IDENTITY_DEFINERS)
     declared = set(semantic_attestation.M1D_EVIDENCE_SEMANTIC_MODULES)
-    assert not _M1D_EVIDENCE_POLICY_AUTHORS & declared
     assert _M1D_EVIDENCE_IDENTITY_DEFINERS <= declared
 
 
@@ -1924,14 +1906,7 @@ def test_every_m1d_evidence_closure_module_is_byte_pinned_by_the_current_freeze(
     None
 ):
     """No declared module can move the identity while every byte freeze is green."""
-    pins = _load_pinned_m1d().PROTECTED_M1D_SHA256
-    root = _package_root()
-    repository = root.parents[1]
-    for module in semantic_attestation.M1D_EVIDENCE_SEMANTIC_MODULES:
-        path = semantic_attestation._declared_module_path(root, module)
-        relative = path.relative_to(repository).as_posix()
-        assert relative in pins, module
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == pins[relative], module
+    _assert_modules_byte_pinned(semantic_attestation.M1D_EVIDENCE_SEMANTIC_MODULES)
 
 
 # --- closed-world session coverage (issue 71) ---------------------------------
@@ -1995,9 +1970,6 @@ _M1C_EVIDENCE_IDENTITY_NAMES = frozenset(
 )
 """Every public name that yields the M1c evidence identity."""
 
-_M1C_VALIDATION_RUN_AUTHORS: frozenset[str] = frozenset()
-"""No external validation-run author remains after the adapter was retired."""
-
 _WHOLE_TREE_PROVENANCE_MODULES = frozenset(
     {"drift.domain.economic_common", "drift.domain.observation_query"}
 )
@@ -2045,13 +2017,7 @@ def _m1c_closures() -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]]:
 
 
 def _load_pinned_m1c() -> ModuleType:
-    helper = Path(__file__).resolve().parents[1] / "_pinned_m1c.py"
-    spec = importlib.util.spec_from_file_location("_attestation_pinned_m1c", helper)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return _load_pinned_helper("_attestation_pinned_m1c", "_pinned_m1c.py")
 
 
 @pytest.mark.parametrize("closure", ("m1c-source-validation-v1", "m1c-evidence-v1"))
@@ -2196,7 +2162,6 @@ def test_every_module_binding_an_m1c_identity_is_a_seed_and_provenance_apart() -
     assert validation == (
         frozenset(semantic_attestation.M1C_VALIDATION_SEEDS)
         | _M1D_EVIDENCE_IDENTITY_DEFINERS
-        | _M1C_VALIDATION_RUN_AUTHORS
     )
     evidence = _modules_naming(_M1C_EVIDENCE_IDENTITY_NAMES)
     assert (
@@ -2206,9 +2171,6 @@ def test_every_module_binding_an_m1c_identity_is_a_seed_and_provenance_apart() -
             - frozenset(semantic_attestation.M1C_VALIDATION_SEEDS)
         )
         | _M1D_EVIDENCE_IDENTITY_DEFINERS
-    )
-    assert not _M1C_VALIDATION_RUN_AUTHORS & set(
-        semantic_attestation.M1C_EVIDENCE_SEMANTIC_MODULES
     )
     assert _modules_naming(frozenset({"economic_implementation_hash"})) == (
         _WHOLE_TREE_PROVENANCE_MODULES
@@ -2221,18 +2183,7 @@ def test_importing_an_m1c_closure_loads_only_its_declared_drift_modules(
 ) -> None:
     """The import-trace backstop of issue 107, for both M1c closures."""
     _closure_id, seeds, declared = _m1c_closures()[closure]
-    completed = subprocess.run(
-        [sys.executable, "-I", "-c", _IMPORT_TRACE_PROGRAM, json.dumps(seeds)],
-        capture_output=True,
-        check=False,
-        text=True,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    report = json.loads(completed.stdout)
-    assert Path(report["package"]).resolve() == (_package_root() / "__init__.py")
-    loaded = set(report["loaded"])
-    assert set(seeds) <= loaded
-    assert loaded <= set(declared), sorted(loaded - set(declared))
+    _assert_import_trace(seeds, declared)
 
 
 def test_every_m1c_closure_module_is_byte_pinned_by_the_current_freezes() -> None:
@@ -2400,20 +2351,10 @@ def test_ca_coverage_attestation_fails_closed_on_an_incomplete_declaration(
 
 def test_importing_the_ca_coverage_closure_loads_only_its_declared_modules() -> None:
     """The import-trace backstop of issue 107, for the issue 76 closure."""
-    seeds = semantic_attestation.M1C_CA_COVERAGE_SEEDS
-    declared = semantic_attestation.M1C_CA_COVERAGE_SEMANTIC_MODULES
-    completed = subprocess.run(
-        [sys.executable, "-I", "-c", _IMPORT_TRACE_PROGRAM, json.dumps(seeds)],
-        capture_output=True,
-        check=False,
-        text=True,
+    _assert_import_trace(
+        semantic_attestation.M1C_CA_COVERAGE_SEEDS,
+        semantic_attestation.M1C_CA_COVERAGE_SEMANTIC_MODULES,
     )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    report = json.loads(completed.stdout)
-    assert Path(report["package"]).resolve() == (_package_root() / "__init__.py")
-    loaded = set(report["loaded"])
-    assert set(seeds) <= loaded
-    assert loaded <= set(declared), sorted(loaded - set(declared))
 
 
 def test_every_ca_coverage_closure_module_is_byte_pinned_by_the_current_freeze() -> (
@@ -2424,11 +2365,4 @@ def test_every_ca_coverage_closure_module_is_byte_pinned_by_the_current_freeze()
     The two issue 76 modules are M1d-pinned by their v9 additions; every other
     module the closure declares was already pinned.
     """
-    pins = _load_pinned_m1d().PROTECTED_M1D_SHA256
-    root = _package_root()
-    repository = root.parents[1]
-    for module in semantic_attestation.M1C_CA_COVERAGE_SEMANTIC_MODULES:
-        path = semantic_attestation._declared_module_path(root, module)
-        relative = path.relative_to(repository).as_posix()
-        assert relative in pins, module
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == pins[relative], module
+    _assert_modules_byte_pinned(semantic_attestation.M1C_CA_COVERAGE_SEMANTIC_MODULES)

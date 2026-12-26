@@ -169,11 +169,25 @@ def _require_state_kind(state: Path, command: str) -> None:
         raise ValueError("use the whole command for this simulation state")
 
 
+def _collect_daily(state: Path, role: str, moment: datetime | None) -> Collection:
+    feed = stored_price_feed(state, role)
+    requests = pending_trade_requests(state, role)
+    used = used_trade_ids(state, role) if requests else frozenset()
+    if requests:
+        return collect_live(
+            moment,
+            preferred_feed=feed,
+            trade_requests=requests,
+            excluded_trades=used,
+        )
+    return (
+        collect_live(moment)
+        if feed is None
+        else collect_live(moment, preferred_feed=feed)
+    )
+
+
 def _run_locked(args: argparse.Namespace) -> dict[str, object]:
-    source_tree = Path(__file__).resolve().parents[3]
-    args.state = args.state.resolve()
-    if args.state.is_relative_to(source_tree):
-        raise ValueError("prospective state must be outside the source tree")
     if args.command == "configure-window":
         from drift.prospective.window import PILOT_VERSION, configure_window
 
@@ -263,7 +277,8 @@ def _run_locked(args: argparse.Namespace) -> dict[str, object]:
     if args.command == "daily" and args.role == "readiness":
         from drift.prospective.window import active_window
 
-        if active_window() is None and not any(
+        configured = active_window()
+        if configured is None and not any(
             (args.state / "readiness" / f"{name}.sqlite").exists()
             for name in ("terra", "sol")
         ):
@@ -271,13 +286,9 @@ def _run_locked(args: argparse.Namespace) -> dict[str, object]:
                 "status": "window_not_configured",
                 "eligibility": "configure a source-checked future window first",
             }
-    pending: list[str] = []
-    if args.command == "daily" and args.role == "readiness":
-        from drift.prospective.window import active_window
-
-        configured = active_window()
         if configured is not None and configured.mode == "single-sol":
             recover_shared_inputs(args.state, args.role)
+    pending: list[str] = []
     if args.command == "daily" and args.role == "observation":
         recover_shared_inputs(args.state, args.role)
         pending = pending_observation_reviews(args.state)
@@ -355,27 +366,10 @@ def _run_locked(args: argparse.Namespace) -> dict[str, object]:
             collection = collect_live(None)
         moment = collection.benchmark_fetched_at
     elif explicit_now is None and args.command in {"collect", "daily"}:
-        feed = (
-            stored_price_feed(args.state, args.role)
-            if args.command == "daily"
-            else None
-        )
-        requests = (
-            pending_trade_requests(args.state, args.role)
-            if args.command == "daily"
-            else ()
-        )
-        used = used_trade_ids(args.state, args.role) if requests else frozenset()
-        if requests:
-            collection = collect_live(
-                None, preferred_feed=feed, trade_requests=requests, excluded_trades=used
-            )
+        if args.command == "daily":
+            collection = _collect_daily(args.state, args.role, None)
         else:
-            collection = (
-                collect_live(None)
-                if feed is None
-                else collect_live(None, preferred_feed=feed)
-            )
+            collection = collect_live(None)
         moment = collection.benchmark_fetched_at
     else:
         moment = _moment(explicit_now)
@@ -425,21 +419,7 @@ def _run_locked(args: argparse.Namespace) -> dict[str, object]:
         message = f"unknown command {args.command}"
         raise ValueError(message)
     if collection is None:
-        feed = stored_price_feed(args.state, args.role)
-        requests = pending_trade_requests(args.state, args.role)
-        if requests:
-            collection = collect_live(
-                moment,
-                preferred_feed=feed,
-                trade_requests=requests,
-                excluded_trades=used_trade_ids(args.state, args.role),
-            )
-        else:
-            collection = (
-                collect_live(moment)
-                if feed is None
-                else collect_live(moment, preferred_feed=feed)
-            )
+        collection = _collect_daily(args.state, args.role, moment)
     if suggestions_path is not None:
         collection = replace(collection, suggestions=suggestions)
     # Preserve the prior collection report if a new single-Sol book cannot open.

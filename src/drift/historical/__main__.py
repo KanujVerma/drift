@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import urllib.error
 import urllib.parse
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -417,16 +416,20 @@ def _yahoo_benchmark(
                 "not an official index vendor print",
                 [],
             )
-    message = f"^SP500TR: {error or 'no rows'}"
-    spy = list(parse_yahoo_chart("SPY", payload or {}))
-    if not spy:
-        cached, _cached_error = _chart(state, "SPY")
-        spy = list(parse_yahoo_chart("SPY", cached or {}))
+    gaps = [f"^SP500TR: {error or 'no rows'}"]
+    cached, cached_error = _chart(state, "SPY")
+    spy = (
+        list(parse_yahoo_chart("SPY", cached))
+        if cached_error is None and cached is not None
+        else []
+    )
+    if cached_error is not None or not spy:
+        gaps.append(f"SPY: {cached_error or 'no rows'}")
     return (
         [(row.day, row.close_price) for row in spy],
         "price_only_substitute",
         "SPY close is a price-only substitute, not S&P 500 total return",
-        [message],
+        gaps,
     )
 
 

@@ -1,25 +1,18 @@
 """Unit tests for ResearchMemoryRecorder and M0 ledger persistence (M6-2)."""
 
 from collections.abc import Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
+from scorecard_test_support import (
+    make_run_identity_v2,
+    make_sample_metrics,
+)
 
-from drift.domain.economic_common import ActionKind
-from drift.domain.evaluator_bundles import (
-    EvaluationRunIdentityV2,
-    evaluation_run_identity_v2_hash,
-)
-from drift.domain.evaluator_results import (
-    EvaluationSummaryMetricsV1,
-    ExcludedDisposalV1,
-    RealizedPnLCompletenessV1,
-    SessionEquityPointV1,
-)
 from drift.domain.predictions import PredictionTargetType
 from drift.domain.research_memory import (
     HYPOTHESIS_STATE_EVENT_TYPE,
@@ -39,7 +32,6 @@ from drift.domain.scorecards import (
     build_model_scorecard,
     build_prediction_scorecard,
 )
-from drift.domain.sessions import SessionKeyV1
 from drift.errors import DuplicateEventError
 from drift.ledger.sqlite import SQLiteLedger
 from drift.memory.recorder import (
@@ -56,98 +48,6 @@ EXPERIMENT_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd02")
 RUN_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd03")
 TRIAL_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd04")
 POSTMORTEM_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd05")
-HASH_1 = "a" * 64
-SESSION_KEY_1 = SessionKeyV1(
-    mic="XNYS", session_scope="regular", local_date=date(2026, 1, 5)
-)
-SESSION_KEY_2 = SessionKeyV1(
-    mic="XNYS", session_scope="regular", local_date=date(2026, 1, 6)
-)
-
-
-def make_run_identity_v2(**overrides: Any) -> EvaluationRunIdentityV2:
-    fields: dict[str, Any] = {
-        "strategy_hash": "a" * 64,
-        "strategy_parameters_hash": "b" * 64,
-        "protocol_hash": "c" * 64,
-        "cost_model_hash": "d" * 64,
-        "admission_hash": "e" * 64,
-        "bundle_hash": "f" * 64,
-        "evaluator_evidence_hash": "1" * 64,
-        "code_version_hash": "2" * 64,
-        "environment_closure_hash": "3" * 64,
-        "run_identity_hash": "0" * 64,
-        **overrides,
-    }
-    draft = EvaluationRunIdentityV2.model_construct(schema_version="2", **fields)
-    expected = evaluation_run_identity_v2_hash(draft)
-    return EvaluationRunIdentityV2.model_validate(
-        {**fields, "run_identity_hash": expected}
-    )
-
-
-def make_sample_metrics(
-    *,
-    is_complete: bool = True,
-    drawdown_nav: Decimal = Decimal("105000.00"),
-    traded_notional: Decimal = Decimal("10000.00"),
-) -> EvaluationSummaryMetricsV1:
-    points = (
-        SessionEquityPointV1(
-            session_index=0,
-            session_key=SESSION_KEY_1,
-            cash_balance=Decimal("100000.00"),
-            holdings_market_value=Decimal("0.00"),
-            pending_claims_value=Decimal("0.00"),
-            net_asset_value=Decimal("100000.00"),
-        ),
-        SessionEquityPointV1(
-            session_index=1,
-            session_key=SESSION_KEY_2,
-            cash_balance=drawdown_nav,
-            holdings_market_value=Decimal("0.00"),
-            pending_claims_value=Decimal("0.00"),
-            net_asset_value=drawdown_nav,
-        ),
-    )
-    exclusions: tuple[ExcludedDisposalV1, ...] = ()
-    if not is_complete:
-        exclusions = (
-            ExcludedDisposalV1(
-                security_id=UUID("00000000-0000-7000-8000-000000000001"),
-                source_id="src-1",
-                action_kind=ActionKind.SPINOFF,
-                occurrence_id="occ-1",
-                component_id="comp-1",
-                session_key=SESSION_KEY_1,
-                cash_proceeds=Decimal("150.00"),
-                reason="unallocated basis",
-                applied_effect_id="e" * 64,
-            ),
-        )
-    return EvaluationSummaryMetricsV1(
-        evaluated_session_count=2,
-        initial_cash=Decimal("100000.00"),
-        initial_net_asset_value=Decimal("100000.00"),
-        ending_cash=drawdown_nav,
-        ending_net_asset_value=drawdown_nav,
-        net_profit_and_loss=drawdown_nav - Decimal("100000.00"),
-        realized_gross_pnl=drawdown_nav - Decimal("100000.00"),
-        realized_net_pnl=drawdown_nav - Decimal("100000.00"),
-        cumulative_transaction_costs=Decimal("0.00"),
-        gross_traded_notional=traded_notional,
-        committed_fill_count=1,
-        equity_series=points,
-        realized_pnl_completeness=RealizedPnLCompletenessV1(
-            is_complete=is_complete,
-            excluded_disposals=exclusions,
-        ),
-    )
-
-
-# =========================================================================
-# Ledger Recording & Chain Verification Tests
-# =========================================================================
 
 
 def test_record_trial_seals_audit_event(tmp_path: Path) -> None:
@@ -249,93 +149,55 @@ def test_duplicate_trial_rejected_by_deduplication_key(tmp_path: Path) -> None:
         recorder.record_trial(trial)
 
 
-# =========================================================================
-# Failure Category Diagnosis & Automated Postmortem Tests
-# =========================================================================
-
-
-def test_detect_failure_data_defect(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("metrics_kwargs", "summary", "lessons", "expected_category"),
+    [
+        (
+            {"is_complete": False},
+            "Realized PnL incompleteness detected",
+            "Fix cost basis allocation before evaluation",
+            FailureCategory.DATA_DEFECT,
+        ),
+        (
+            {"drawdown_nav": Decimal("75000.00")},
+            "Maximum drawdown exceeded 20% limit",
+            "Implement tighter stop loss rules",
+            FailureCategory.DRAWDOWN_BREACH,
+        ),
+        (
+            {"traded_notional": Decimal("2000000.00")},
+            "Excessive turnover drag",
+            "Reduce rebalancing frequency",
+            FailureCategory.TURNOVER_DRAG,
+        ),
+    ],
+)
+def test_detect_failure_category(
+    tmp_path: Path,
+    metrics_kwargs: dict[str, Any],
+    summary: str,
+    lessons: str,
+    expected_category: FailureCategory,
+) -> None:
     ledger = SQLiteLedger(tmp_path / "research_memory.sqlite3")
     recorder = ResearchMemoryRecorder(ledger)
     identity = make_run_identity_v2()
-
-    incomplete_metrics = make_sample_metrics(is_complete=False)
     scorecard = generate_strategy_scorecard(
-        result=incomplete_metrics,
+        result=make_sample_metrics(**metrics_kwargs),
         run_identity=identity,
         lane="exploratory",
         as_of_time=TIMESTAMP,
     )
-
     postmortem, event = recorder.create_and_record_failure_postmortem(
         postmortem_id=POSTMORTEM_ID_1,
         experiment_id=EXPERIMENT_ID_1,
         run_id=RUN_ID_1,
         scorecard=scorecard,
-        root_cause_summary="Realized PnL incompleteness detected",
-        lessons_learned="Fix cost basis allocation before evaluation",
+        root_cause_summary=summary,
+        lessons_learned=lessons,
         created_at=TIMESTAMP,
     )
-
-    assert postmortem.failure_category == FailureCategory.DATA_DEFECT
-    assert event.event_type == POSTMORTEM_EVENT_TYPE
-    ledger.verify_chain()
-
-
-def test_detect_failure_drawdown_breach(tmp_path: Path) -> None:
-    ledger = SQLiteLedger(tmp_path / "research_memory.sqlite3")
-    recorder = ResearchMemoryRecorder(ledger)
-    identity = make_run_identity_v2()
-
-    severe_drawdown_metrics = make_sample_metrics(drawdown_nav=Decimal("75000.00"))
-    scorecard = generate_strategy_scorecard(
-        result=severe_drawdown_metrics,
-        run_identity=identity,
-        lane="exploratory",
-        as_of_time=TIMESTAMP,
-    )
-
-    postmortem, event = recorder.create_and_record_failure_postmortem(
-        postmortem_id=POSTMORTEM_ID_1,
-        experiment_id=EXPERIMENT_ID_1,
-        run_id=RUN_ID_1,
-        scorecard=scorecard,
-        root_cause_summary="Maximum drawdown exceeded 20% limit",
-        lessons_learned="Implement tighter stop loss rules",
-        created_at=TIMESTAMP,
-    )
-
-    assert postmortem.failure_category == FailureCategory.DRAWDOWN_BREACH
-    assert event.event_type == POSTMORTEM_EVENT_TYPE
-    ledger.verify_chain()
-
-
-def test_detect_failure_turnover_drag(tmp_path: Path) -> None:
-    ledger = SQLiteLedger(tmp_path / "research_memory.sqlite3")
-    recorder = ResearchMemoryRecorder(ledger)
-    identity = make_run_identity_v2()
-
-    extreme_turnover_metrics = make_sample_metrics(
-        traded_notional=Decimal("2000000.00")
-    )
-    scorecard = generate_strategy_scorecard(
-        result=extreme_turnover_metrics,
-        run_identity=identity,
-        lane="exploratory",
-        as_of_time=TIMESTAMP,
-    )
-
-    postmortem, event = recorder.create_and_record_failure_postmortem(
-        postmortem_id=POSTMORTEM_ID_1,
-        experiment_id=EXPERIMENT_ID_1,
-        run_id=RUN_ID_1,
-        scorecard=scorecard,
-        root_cause_summary="Excessive turnover drag",
-        lessons_learned="Reduce rebalancing frequency",
-        created_at=TIMESTAMP,
-    )
-
-    assert postmortem.failure_category == FailureCategory.TURNOVER_DRAG
+    assert postmortem.failure_category == expected_category
     assert event.event_type == POSTMORTEM_EVENT_TYPE
     ledger.verify_chain()
 

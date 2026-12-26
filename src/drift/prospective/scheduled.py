@@ -447,12 +447,7 @@ def _morning_report(
     ]
     pending = [row for row in details.values() if row["status"] == "pending"]
     corrections = [row for row in details.values() if row.get("price_invalidated")]
-    lines.extend(
-        _execution_summary(row)
-        for row in corrections
-        + [row for row in recorded if not row.get("price_invalidated")]
-        + pending
-    )
+    lines.extend(_execution_summary_lines(corrections, recorded, pending))
     if not pending:
         lines.append("No simulated trades await settlement.")
     return {
@@ -464,6 +459,19 @@ def _morning_report(
         "pending_settlement": pending,
         "invalidated_simulated_fills": corrections,
     }
+
+
+def _execution_summary_lines(
+    corrections: list[dict[str, Any]],
+    recorded: list[dict[str, Any]],
+    pending: list[dict[str, Any]],
+) -> list[str]:
+    return [
+        _execution_summary(row)
+        for row in corrections
+        + [row for row in recorded if not row.get("price_invalidated")]
+        + pending
+    ]
 
 
 def _closing_nav(
@@ -799,12 +807,7 @@ def _close(
             "The total-return benchmark includes dividends. "
             "The simulation excludes them."
         )
-    lines.extend(
-        _execution_summary(row)
-        for row in corrections
-        + [row for row in recorded if not row.get("price_invalidated")]
-        + pending
-    )
+    lines.extend(_execution_summary_lines(corrections, recorded, pending))
     if not any(row["status"] == "filled" for row in recorded):
         lines.append("No simulated fills were recorded this session.")
     if not pending:

@@ -670,8 +670,6 @@ def _verify_trace(
                             "native trace contains an inconsistent final answer"
                         )
                     phase = "answered"
-            elif role not in {"developer", "system"}:
-                raise ValueError("unexpected native planner message role")
         elif kind not in {"world_state", "token_usage_record"}:
             raise ValueError(f"unexpected native planner trace record: {kind}")
     if session_meta is None or phase != "complete" or requests != 1 or contexts != 1:

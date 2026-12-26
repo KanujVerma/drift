@@ -91,19 +91,20 @@ class RealizedOutcomeRecordV1(FrozenModel):
         return self
 
 
+def _hash_excluding(record: FrozenModel | Mapping[str, Any], field: str) -> str:
+    items = (
+        record.items()
+        if isinstance(record, Mapping)
+        else record.model_dump(mode="python").items()
+    )
+    return content_hash({k: v for k, v in items if k != field})
+
+
 def compute_outcome_record_hash(
     record: RealizedOutcomeRecordV1 | Mapping[str, Any],
 ) -> str:
     """Compute content hash for a realized outcome record."""
-    if isinstance(record, Mapping):
-        data = {k: v for k, v in record.items() if k != "outcome_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in record.model_dump(mode="python").items()
-            if k != "outcome_hash"
-        }
-    return content_hash(data)
+    return _hash_excluding(record, "outcome_hash")
 
 
 def build_realized_outcome_record(
@@ -111,7 +112,7 @@ def build_realized_outcome_record(
     outcome_id: UUID,
     prediction_id: UUID,
     status: OutcomeResolutionStatus,
-    resolved_at: Any,
+    resolved_at: UTCDateTime,
     evidence_hashes: tuple[str, ...] | list[str],
     realized_value: Decimal | None = None,
     error: Decimal | None = None,
@@ -181,22 +182,14 @@ def compute_outcome_batch_hash(
     batch: RealizedOutcomeBatchV1 | Mapping[str, Any],
 ) -> str:
     """Compute content hash for a realized outcome batch."""
-    if isinstance(batch, Mapping):
-        data = {k: v for k, v in batch.items() if k != "batch_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in batch.model_dump(mode="python").items()
-            if k != "batch_hash"
-        }
-    return content_hash(data)
+    return _hash_excluding(batch, "batch_hash")
 
 
 def build_realized_outcome_batch(
     *,
     outcome_batch_id: UUID,
     run_id: UUID,
-    resolved_at: Any,
+    resolved_at: UTCDateTime,
     lane: Literal["exploratory", "promotion"],
     outcomes: tuple[RealizedOutcomeRecordV1, ...] | list[RealizedOutcomeRecordV1],
 ) -> RealizedOutcomeBatchV1:

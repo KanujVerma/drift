@@ -7,7 +7,6 @@ from decimal import Decimal
 
 import pytest
 
-from drift.domain.scorecards import MultipleTestingSummaryV1
 from drift.scorecards.multiple_testing import (
     benjamini_hochberg_adjust_all,
     bonferroni_adjust_all,
@@ -177,6 +176,13 @@ def test_compute_p_value_from_sharpe() -> None:
 
 
 def test_compute_multiple_testing_summary_integration() -> None:
+    from drift.scorecards.multiple_testing import (
+        benjamini_hochberg_adjust_all,
+        bonferroni_adjust_all,
+        compute_p_value_from_sharpe,
+        holm_bonferroni_adjust_all,
+    )
+
     trials = [
         Decimal("0.5"),
         Decimal("0.8"),
@@ -188,11 +194,75 @@ def test_compute_multiple_testing_summary_integration() -> None:
         trial_sharpe_ratios=trials,
         sample_size_sessions=252,
     )
-    assert isinstance(summary, MultipleTestingSummaryV1)
+    raw_p = [compute_p_value_from_sharpe(sr, 252) for sr in trials]
     assert summary.trial_count == 4
-    assert summary.sharpe_trial_variance > Decimal("0")
-    assert summary.expected_max_null_sharpe > Decimal("0")
-    assert Decimal("0") <= summary.deflated_sharpe_ratio <= Decimal("1")
-    assert Decimal("0") <= summary.bonferroni_adjusted_p_value <= Decimal("1")
-    assert Decimal("0") <= summary.holm_adjusted_p_value <= Decimal("1")
-    assert Decimal("0") <= summary.benjamini_hochberg_fdr_q <= Decimal("1")
+    assert summary.bonferroni_adjusted_p_value == bonferroni_adjust_all(raw_p)[3]
+    assert summary.holm_adjusted_p_value == holm_bonferroni_adjust_all(raw_p)[3]
+    assert summary.benjamini_hochberg_fdr_q == benjamini_hochberg_adjust_all(raw_p)[3]
+    assert (
+        summary.benjamini_hochberg_fdr_q
+        <= summary.holm_adjusted_p_value
+        <= summary.bonferroni_adjusted_p_value
+    )
+
+
+def test_compute_multiple_testing_summary_p_value_resolution() -> None:
+    from drift.scorecards.multiple_testing import bonferroni_adjust_all
+
+    trials = [Decimal("0.0"), Decimal("2.0")]
+    with pytest.raises(ValueError, match="same length"):
+        compute_multiple_testing_summary(
+            candidate_sharpe=Decimal("2.0"),
+            trial_sharpe_ratios=trials,
+            sample_size_sessions=252,
+            trial_p_values=[Decimal("0.5")],
+        )
+    with pytest.raises(ValueError, match="for candidate_sharpe"):
+        compute_multiple_testing_summary(
+            candidate_sharpe=Decimal("2.0"),
+            trial_sharpe_ratios=trials,
+            sample_size_sessions=252,
+            trial_p_values=[Decimal("0.5"), Decimal("0.05")],
+            candidate_p_value=Decimal("0.01"),
+        )
+    with pytest.raises(ValueError, match="for candidate_sharpe"):
+        compute_multiple_testing_summary(
+            candidate_sharpe=Decimal("2.0"),
+            trial_sharpe_ratios=trials,
+            sample_size_sessions=252,
+            trial_p_values=[Decimal("0.5"), Decimal("0.05")],
+            candidate_p_value=Decimal("0.5"),
+        )
+    with pytest.raises(ValueError, match="must match an entry"):
+        compute_multiple_testing_summary(
+            candidate_sharpe=Decimal("3.0"),
+            trial_sharpe_ratios=trials,
+            sample_size_sessions=252,
+            trial_p_values=[Decimal("0.5"), Decimal("0.05")],
+            candidate_p_value=Decimal("0.01"),
+        )
+
+    override_summary = compute_multiple_testing_summary(
+        candidate_sharpe=Decimal("2.0"),
+        trial_sharpe_ratios=trials,
+        sample_size_sessions=252,
+        candidate_p_value=Decimal("0.02"),
+    )
+    assert override_summary.bonferroni_adjusted_p_value == Decimal("0.0400")
+    assert override_summary.holm_adjusted_p_value == Decimal("0.0400")
+
+    absent_summary = compute_multiple_testing_summary(
+        candidate_sharpe=Decimal("3.0"),
+        trial_sharpe_ratios=trials,
+        sample_size_sessions=252,
+    )
+    expected_p = [
+        compute_p_value_from_sharpe(Decimal("0.0"), 252),
+        compute_p_value_from_sharpe(Decimal("2.0"), 252),
+        compute_p_value_from_sharpe(Decimal("3.0"), 252),
+    ]
+    assert absent_summary.trial_count == 2
+    assert (
+        absent_summary.bonferroni_adjusted_p_value
+        == bonferroni_adjust_all(expected_p)[2]
+    )

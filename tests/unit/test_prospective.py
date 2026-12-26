@@ -229,7 +229,7 @@ def test_second_daily_records_receipt_and_rejects_late_submission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from test_prospective_pilot_safety import approve_fixture
+    from test_prospective_pilot_safety import approve_fixture, fixed_clock
 
     first = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
     bar = Bar("AAPL", datetime(2026, 11, 27, 14, 30, tzinfo=UTC), "100", "101", first)
@@ -264,11 +264,7 @@ def test_second_daily_records_receipt_and_rejects_late_submission(
     approve_fixture(tmp_path, "terra", proposal, monkeypatch)
     second = first + timedelta(minutes=5)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return second
+    Clock = fixed_clock(lambda: second)
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     applied = apply_proposal(tmp_path, "observation", "terra", proposal)
@@ -298,11 +294,7 @@ def test_second_daily_records_receipt_and_rejects_late_submission(
     approve_fixture(late_root, "terra", late_proposal, monkeypatch)
     monday = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
 
-    class LateClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return monday
+    LateClock = fixed_clock(lambda: monday)
 
     monkeypatch.setattr("drift.prospective.run.datetime", LateClock)
     with pytest.raises(ValueError, match="outside the review session"):

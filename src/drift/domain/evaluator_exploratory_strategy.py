@@ -50,6 +50,7 @@ from pydantic import field_validator, model_validator
 
 from drift.domain.common import UUID7, FrozenModel, NonBlankStr, SHA256Hash, UTCDateTime
 from drift.domain.evaluator_clock import EvaluationSessionV1
+from drift.domain.evaluator_execution import _security_order
 from drift.domain.evaluator_lanes import (
     ALPACA_LIMITATION_ABSENT_HALTS,
     ALPACA_LIMITATION_BOUNDED_COHORT,
@@ -97,11 +98,6 @@ RECONSTRUCTED_DECISION_LIMITATIONS: tuple[str, ...] = tuple(
         )
     )
 )
-
-
-def _security_order(security_id: UUID) -> bytes:
-    """Canonical collection order for securities: raw UUID bytes."""
-    return security_id.bytes
 
 
 def _session_order(session_key: SessionKeyV1) -> tuple[object, ...]:

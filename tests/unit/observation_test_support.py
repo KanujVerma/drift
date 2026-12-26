@@ -1086,7 +1086,7 @@ class ObservationHarness:
             item.model_copy(update={"contract_hash": "f" * 64})
             if item.dataset_role == "source_observation"
             else item
-            for item in self._observation_bindings
+            for item in self._current_bindings
         )
         policy = ObservationSourceSelectionPolicyV1(
             policy_id="wrong-observation-contract-authority",
@@ -1102,6 +1102,7 @@ class ObservationHarness:
             content_hash=policy_hash,
         )
         self._source_policy_hash = policy_hash
+        self._current_bindings = bindings
         self.context = M1dResolutionContext(
             observation_datasets=self.context.observation_datasets,
             session_datasets=self.context.session_datasets,
@@ -1116,6 +1117,8 @@ class ObservationHarness:
             schedule_generation_policy_hash=(
                 self.context.schedule_generation_policy_hash
             ),
+            economic_context=self.context.economic_context,
+            economic_source_policy=self.context.economic_source_policy,
         )
 
     def use_extra_contract_methodology(self, *, retained: bool) -> None:

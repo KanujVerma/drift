@@ -177,11 +177,15 @@ def claim_file_turn(
     cwd: Path | None = None,
 ) -> dict[str, Any]:
     prior = load_claim(state, day)
+    resolved_cwd = (cwd or Path.cwd()).resolve()
     if prior is not None:
         if (
             prior.frozen_file is None
             or prior.review_hash != review_hash
             or prior.frozen_file.read_frozen() != receipt
+            or prior.frozen_file.timer_task_id != timer_task_id
+            or prior.frozen_file.authority != authority
+            or prior.frozen_file.cwd != resolved_cwd
         ):
             raise ValueError("a different native turn is already claimed for this date")
         return {"status": "already_claimed", "claim": prior.model_dump(mode="json")}
@@ -192,7 +196,7 @@ def claim_file_turn(
         request_id=uuid7(),
         path=path,
         sha256=digest,
-        cwd=(cwd or Path.cwd()).resolve(),
+        cwd=resolved_cwd,
         timer_task_id=timer_task_id,
         authority=authority,
     )

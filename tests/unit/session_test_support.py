@@ -145,17 +145,7 @@ def timezone_bytes(*, summer_offset_seconds: int = -14_400) -> bytes:
 
 
 def exact_boundary(day: int = 2) -> TemporalBoundaryClaimV1:
-    value = instant(day)
-    return TemporalBoundaryClaimV1(
-        schema_version="1",
-        shape=BoundaryShape.EXACT,
-        lower_bound=value,
-        upper_bound=value,
-        source_precision=SourcePrecision.SECOND,
-        source_time_label=value.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        source_timezone=None,
-        evidence_reference=reference(200 + day),
-    )
+    return boundary_at(instant(day), 200 + day)
 
 
 def boundary_at(value: datetime, suffix: int) -> TemporalBoundaryClaimV1:
@@ -216,11 +206,7 @@ def realized_record(*, suffix: int = 400) -> RealizedSessionVersionV1:
         "methodology_hashes": (AUTHORITY_HASH,),
         "compared_schedule_hash": None,
     }
-    provisional = RealizedSessionVersionV1.model_construct(**values)  # type: ignore[arg-type]
-    values["revision"] = envelope.model_copy(
-        update={"payload_hash": content_hash(assertion_version_payload(provisional))}
-    )
-    return RealizedSessionVersionV1.model_validate(values)
+    return _reseal_session_record(RealizedSessionVersionV1.model_construct(**values))  # type: ignore[arg-type]
 
 
 def source_methodology_payload() -> dict[str, object]:
@@ -454,11 +440,7 @@ def schedule_record(
         "historical_boundary_offsets": offsets,
         "source_methodology_hash": methodology_hash,
     }
-    provisional = ScheduledSessionVersionV1.model_construct(**values)  # type: ignore[arg-type]
-    values["revision"] = envelope.model_copy(
-        update={"payload_hash": content_hash(assertion_version_payload(provisional))}
-    )
-    return ScheduledSessionVersionV1.model_validate(values)
+    return _reseal_session_record(ScheduledSessionVersionV1.model_construct(**values))  # type: ignore[arg-type]
 
 
 def session_dataset(
@@ -610,11 +592,7 @@ def coverage_record(
         "missing_artifact_hashes": (),
         "revision_history_completeness": "complete",
     }
-    provisional = SessionCoverageVersionV1.model_construct(**values)  # type: ignore[arg-type]
-    values["revision"] = envelope.model_copy(
-        update={"payload_hash": content_hash(assertion_version_payload(provisional))}
-    )
-    return SessionCoverageVersionV1.model_validate(values)
+    return _reseal_session_record(SessionCoverageVersionV1.model_construct(**values))  # type: ignore[arg-type]
 
 
 def generation_case(
@@ -964,9 +942,13 @@ def dataset_with_unique_nested_reference(
     return session_dataset(dataset_role, (record,), support), support, nested_hash
 
 
-def _reseal_session_record(
-    record: SessionInputRecordV1, **updates: object
-) -> SessionInputRecordV1:
+def _reseal_session_record[
+    T: (
+        ScheduledSessionVersionV1,
+        RealizedSessionVersionV1,
+        SessionCoverageVersionV1,
+    )
+](record: T, **updates: object) -> T:
     values = {name: getattr(record, name) for name in type(record).model_fields}
     values.update(updates)
     supplied_revision = values["revision"]

@@ -45,7 +45,6 @@ from drift.manager.book import (
     append_manager_event,
     apply_fill_json,
     apply_mark_json,
-    evidence_hash,
     extend_packet,
     identity_hash,
     load_inputs,
@@ -66,10 +65,10 @@ from drift.manager.book import (
 from drift.manager.decide import (
     Decision,
     RecordedOutcome,
-    citation_time,
     decide_proposal,
     fill_limit_reasons,
 )
+from drift.manager.evidence_validity import citation_clock
 from drift.manager.models import (
     PROSPECTIVE_READINESS,
     PROSPECTIVE_SEAL_REQUIRED,
@@ -653,15 +652,7 @@ class PortfolioManager:
                 for identifier, (sealed_at, _) in sealed_actions(events, as_of).items()
             }
             # Caller-supplied barriers can only narrow the book's authorization.
-            execution_after = (
-                barriers
-                if execution_after is None
-                else {
-                    identifier: max(when, execution_after[identifier])
-                    for identifier, when in barriers.items()
-                    if identifier in execution_after
-                }
-            )
+            execution_after = _narrow_execution_barriers(execution_after, barriers)
         if mandate.fill_price_source != "post_decision_execution":
             return {
                 "results": [],
@@ -699,15 +690,7 @@ class PortfolioManager:
                     "reasons": ["pilot decision has no verified execution seal"],
                     "status": "untrusted_decision_time",
                 }
-            execution_after = (
-                barriers
-                if execution_after is None
-                else {
-                    identifier: max(when, execution_after[identifier])
-                    for identifier, when in barriers.items()
-                    if identifier in execution_after
-                }
-            )
+            execution_after = _narrow_execution_barriers(execution_after, barriers)
         live = whole and WHOLE_LIVE in packet.limitations
         if whole or _pilot_book(mandate):
             affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
@@ -1155,7 +1138,7 @@ class PortfolioManager:
             prices.append(
                 {
                     "close_price": chosen.price,
-                    "evidence_hash": evidence_hash(chosen),
+                    "evidence_hash": identity_hash(chosen),
                     "evidence_id": chosen.evidence_id,
                     "security_id": str(holding.security_id),
                 }
@@ -1359,7 +1342,6 @@ class PortfolioManager:
                 evidence.append(_evidence_context(item))
         book = _public_book(kernel, packet, as_of)
         if _pilot_book(mandate):
-            affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
             coverage_missing = not _pilot_coverage_available(self._ledger, as_of)
             if coverage_missing and kernel.state.holdings and isinstance(book, dict):
                 book.update(
@@ -1373,41 +1355,25 @@ class PortfolioManager:
                         ),
                     }
                 )
-            if affected and isinstance(book, dict):
-                book.update(
-                    {
-                        "marked": False,
-                        "holdings_market_value": None,
-                        "net_asset_value": None,
-                        "valuation": "unavailable",
-                        "valuation_reason": "unadjusted split affects "
-                        + ", ".join(sorted(affected)),
-                    }
+        if (
+            whole
+            and WHOLE_LIVE in packet.limitations
+            and kernel.state.holdings
+            and not _whole_coverage_available(packet, events, as_of)
+        ):
+            _mark_book_unavailable(
+                book, "corporate action coverage is unavailable or insufficient"
+            )
+        if whole or _pilot_book(mandate):
+            affected = _unadjusted_split_holdings(packet, events, kernel, as_of)
+            if affected:
+                _mark_book_unavailable(
+                    book, "unadjusted split affects " + ", ".join(sorted(affected))
                 )
-            if _invalidated_executions(packet, events, as_of) and isinstance(
-                book, dict
-            ):
-                book.update(
-                    {
-                        "marked": False,
-                        "holdings_market_value": None,
-                        "net_asset_value": None,
-                        "valuation": "unavailable",
-                        "valuation_reason": "an executed trade was later invalidated",
-                    }
-                )
-            if not _pilot_invalidations_agree(self._ledger, as_of) and isinstance(
-                book, dict
-            ):
-                book.update(
-                    {
-                        "marked": False,
-                        "holdings_market_value": None,
-                        "net_asset_value": None,
-                        "valuation": "unavailable",
-                        "valuation_reason": "books disagree on trade invalidations",
-                    }
-                )
+            if _invalidated_executions(packet, events, as_of):
+                _mark_book_unavailable(book, "an executed trade was later invalidated")
+        if _pilot_book(mandate) and not _pilot_invalidations_agree(self._ledger, as_of):
+            _mark_book_unavailable(book, "books disagree on trade invalidations")
         body: dict[str, Json] = {
             "as_of": as_of.isoformat(),
             "book": book,
@@ -1497,13 +1463,18 @@ class PortfolioManager:
                 "the requested time is outside the book's current session, "
                 "so an earlier mark is not used"
             )
-        price_benchmark = _price_benchmark(
-            packet, events, as_of, nav, kernel.state.session_key.local_date
-        )
-        relative_benchmark = _benchmark(packet, as_of, nav)
         if whole:
             relative_benchmark = _whole_benchmark(packet, as_of, nav)
             price_benchmark = _whole_benchmark(packet, as_of, nav, price_only=True)
+        else:
+            price_benchmark = _price_benchmark(
+                packet,
+                events,
+                as_of,
+                nav,
+                requested_session or kernel.state.session_key.local_date,
+            )
+            relative_benchmark = _benchmark(packet, as_of, nav)
         if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements:
             relative_benchmark = _paired_close_benchmark(
                 self._ledger,
@@ -1745,31 +1716,6 @@ class PortfolioManager:
         }
 
 
-def _fresh(
-    packet: ResearchPacket, mandate: SimulationMandate
-) -> tuple[
-    ResearchPacket,
-    SimulationMandate,
-    str,
-    str,
-    UUID,
-    PortfolioAccountingKernel,
-]:
-    from drift.manager.book import build_kernel
-
-    packet_hash = identity_hash(packet)
-    mandate_hash = identity_hash(mandate)
-    book_id = deterministic_memory_uuid7(f"manager-book:{packet_hash}")
-    return (
-        packet,
-        mandate,
-        packet_hash,
-        mandate_hash,
-        book_id,
-        build_kernel(packet, packet_hash),
-    )
-
-
 def _require_mandate_alignment(
     packet: ResearchPacket, mandate: SimulationMandate
 ) -> None:
@@ -1788,9 +1734,11 @@ def _append_opening(
     recorded_at: datetime | None = None,
 ) -> None:
     """Write the opening event into a ledger that does not yet have one."""
+    from drift.manager.book import build_kernel
+
     packet_hash = identity_hash(packet)
     book_id = deterministic_memory_uuid7(f"manager-book:{packet_hash}")
-    _packet, _mandate, _ph, _mh, _bid, kernel = _fresh(packet, mandate)
+    kernel = build_kernel(packet, packet_hash)
     payload: dict[str, Json] = {
         "mandate": model_json(mandate),
         "mandate_hash": identity_hash(mandate),
@@ -2206,19 +2154,31 @@ def _session_bounds(packet: ResearchPacket, day: date) -> tuple[datetime, dateti
     raise ManagerError(message)
 
 
+def _narrow_execution_barriers(
+    current: Mapping[str, datetime] | None, barriers: Mapping[str, datetime]
+) -> dict[str, datetime]:
+    if current is None:
+        return dict(barriers)
+    return {
+        identifier: max(when, current[identifier])
+        for identifier, when in barriers.items()
+        if identifier in current
+    }
+
+
 def _valid_pilot_close(
-    item: EvidenceItem, symbol: str, opening_packet: ResearchPacket | None
+    item: EvidenceItem, symbol: str, opening_packet: ResearchPacket
 ) -> bool:
     from drift.prospective.config import NY, is_session_day, session_close_utc
 
     labels = {
         row.source_label
-        for row in (opening_packet.evidence if opening_packet else ())
+        for row in opening_packet.evidence
         if row.price_role == "close"
         and row.source_label in {"alpaca-bars-v2-iex-raw", "alpaca-bars-v2-sip-raw"}
     }
     day = item.observed_at.astimezone(NY).date()
-    if opening_packet is not None and WHOLE_LIVE in opening_packet.limitations:
+    if WHOLE_LIVE in opening_packet.limitations:
         if session_for(opening_packet, item.observed_at) != day:
             return False
         close = _session_bounds(opening_packet, day)[1]
@@ -2243,10 +2203,8 @@ def _close_observation(
     as_of: datetime,
     session_open: datetime,
     session_close: datetime,
-    opening_packet: ResearchPacket | None = None,
+    opening_packet: ResearchPacket,
 ) -> EvidenceItem | str:
-    from datetime import timedelta
-
     matches = [
         item
         for item in packet.evidence
@@ -2268,7 +2226,7 @@ def _close_observation(
     fresh = [
         item
         for item in matches
-        if as_of - citation_time(item.observed_at, item.available_at)
+        if as_of - citation_clock(item.observed_at, item.available_at)
         <= timedelta(hours=mandate.max_evidence_age_hours)
     ]
     if not fresh:
@@ -2295,8 +2253,6 @@ def _observation_refusal(
     mandate: SimulationMandate,
     as_of: datetime,
 ) -> str | None:
-    from datetime import timedelta
-
     if observation is None or observation.price is None:
         return "missing_evidence: the reflection observation does not resolve"
     if observation.symbol != proposal.symbol:
@@ -2305,7 +2261,7 @@ def _observation_refusal(
         return (
             "evidence_not_yet_available: the observation is later than the reflection"
         )
-    aged = citation_time(observation.observed_at, observation.available_at)
+    aged = citation_clock(observation.observed_at, observation.available_at)
     if as_of - aged > timedelta(hours=mandate.max_evidence_age_hours):
         return "stale_evidence: the observation is older than the configured age"
     return None
@@ -2316,7 +2272,7 @@ def _evidence_context(item: EvidenceItem) -> Json:
         "available_at": item.available_at.isoformat(),
         "observed_at": item.observed_at.isoformat(),
         "evidence_id": item.evidence_id,
-        "integrity_hash": evidence_hash(item),
+        "integrity_hash": identity_hash(item),
         "kind": item.kind,
         "limitations": list(item.limitations),
         "price": item.price,
@@ -2398,21 +2354,46 @@ def _position_rows(
     return rows
 
 
-def _pilot_invalidations_agree(ledger: SQLiteLedger, as_of: datetime) -> bool:
-    """Both books must see identical invalidation notices at the cutoff."""
+def _mark_book_unavailable(book: Json, reason: str) -> None:
+    if isinstance(book, dict):
+        book.update(
+            {
+                "marked": False,
+                "holdings_market_value": None,
+                "net_asset_value": None,
+                "valuation": "unavailable",
+                "valuation_reason": reason,
+            }
+        )
+
+
+def _pilot_peer_ledgers(
+    ledger: SQLiteLedger,
+) -> list[tuple[SQLiteLedger, tuple[AuditEvent, ...]]] | None:
     if ledger.path.name not in {"terra.sqlite", "sol.sqlite"}:
-        return False
+        return None
     from drift.prospective.config import active_models
 
     names = tuple(f"{name}.sqlite" for name in active_models())
     if ledger.path.name not in names:
-        return False
-    notices: list[tuple[EvidenceItem, ...]] = []
+        return None
+    loaded: list[tuple[SQLiteLedger, tuple[AuditEvent, ...]]] = []
     for name in names:
         path = ledger.path.parent / name
         if not path.is_file():
-            return False
-        events = verified_events_cached(SQLiteLedger.open_existing(path))
+            return None
+        source = SQLiteLedger.open_existing(path)
+        loaded.append((source, verified_events_cached(source)))
+    return loaded
+
+
+def _pilot_invalidations_agree(ledger: SQLiteLedger, as_of: datetime) -> bool:
+    """Both books must see identical invalidation notices at the cutoff."""
+    peers = _pilot_peer_ledgers(ledger)
+    if peers is None:
+        return False
+    notices: list[tuple[EvidenceItem, ...]] = []
+    for _source, events in peers:
         packet = packet_through(events, until=as_of)
         notices.append(
             tuple(
@@ -2505,19 +2486,11 @@ def _pilot_coverage_available(
     required_at: datetime | None = None,
 ) -> bool:
     """Both books must agree on the latest recorded corporate-action coverage."""
-    if ledger.path.name not in {"terra.sqlite", "sol.sqlite"}:
-        return False
-    from drift.prospective.config import active_models
-
-    names = tuple(f"{name}.sqlite" for name in active_models())
-    if ledger.path.name not in names:
+    peers = _pilot_peer_ledgers(ledger)
+    if peers is None:
         return False
     states: list[tuple[datetime, str, datetime]] = []
-    for name in names:
-        path = ledger.path.parent / name
-        if not path.is_file():
-            return False
-        events = verified_events_cached(SQLiteLedger.open_existing(path))
+    for _source, events in peers:
         checks = [
             event for event in events if event.event_type == PROSPECTIVE_CA_STATUS
         ]
@@ -3136,25 +3109,19 @@ def _paired_close_benchmark(
         "series_kind": "price_only_substitute",
         "reason": "a shared post-decision close and both book valuations are required",
     }
-    if nav is None or ledger.path.name not in {"terra.sqlite", "sol.sqlite"}:
+    if nav is None:
         return unavailable
-    from drift.prospective.config import active_models
-
-    names = tuple(f"{name}.sqlite" for name in active_models())
-    if ledger.path.name not in names:
+    peers = _pilot_peer_ledgers(ledger)
+    if peers is None:
         return unavailable
+    names = tuple(source.path.name for source, _ in peers)
     if len(names) == 1:
         unavailable["reason"] = "a post-decision close and book valuation are required"
     histories: list[tuple[AuditEvent, ...]] = []
     packets: list[ResearchPacket] = []
     sources: list[SQLiteLedger] = []
     first_seals: list[datetime] = []
-    for name in names:
-        path = ledger.path.parent / name
-        if not path.is_file():
-            return unavailable
-        source = SQLiteLedger(path, create_schema=False)
-        events = verified_events_cached(source)
+    for source, events in peers:
         barriers = _execution_barriers(source, as_of)
         first: datetime | None = None
         for event in events:
@@ -3347,12 +3314,14 @@ def _price_benchmark(
         )
         and item.price is not None
     ]
+    from drift.prospective.config import NY, active_models
+
     ends = [
         item
         for item in packet.evidence
         if item.symbol == "SPY"
         and item.price_role == "close"
-        and item.observed_at.date() == session_date
+        and item.observed_at.astimezone(NY).date() == session_date
         and item.available_at <= as_of
         and item.observed_at <= as_of
         and item.price is not None
@@ -3405,8 +3374,6 @@ def _price_benchmark(
         )
     ):
         return unavailable
-    from drift.prospective.config import NY, active_models
-
     if any(
         start.observed_at.astimezone(NY).date()
         < day
