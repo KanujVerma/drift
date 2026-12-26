@@ -6,10 +6,11 @@ from uuid import UUID, uuid7
 
 import pytest
 
+from drift.domain.events import UnsignedAuditEvent
 from drift.errors import DuplicateEventError, LedgerCursorError, LedgerIntegrityError
-from drift.ledger.hashing import GENESIS_HASH
+from drift.ledger.hashing import GENESIS_HASH, compute_event_hash
 from drift.ledger.interface import AuditEventDraft
-from drift.ledger.sqlite import SQLiteLedger
+from drift.ledger.sqlite import SQLiteLedger, _verified_event_hash
 
 FIRST_TIMESTAMP = datetime(2026, 9, 1, 12, tzinfo=UTC)
 
@@ -405,6 +406,34 @@ def test_verify_chain_rejects_uppercase_event_id_storage(tmp_path: Path) -> None
 def test_audit_event_draft_has_no_hash_fields() -> None:
     assert "previous_event_hash" not in AuditEventDraft.model_fields
     assert "event_hash" not in AuditEventDraft.model_fields
+
+
+def test_verified_event_hash_matches_compute_event_hash(tmp_path: Path) -> None:
+    assert sorted(UnsignedAuditEvent.model_fields) == [
+        "deduplication_key",
+        "entity_id",
+        "entity_type",
+        "event_id",
+        "event_type",
+        "payload",
+        "previous_event_hash",
+        "schema_version",
+        "timestamp",
+    ]
+    ledger = SQLiteLedger(tmp_path / "ledger.db")
+    event = ledger.append(
+        valid_event_input(
+            event_type='evidence."quoted"\nline',
+            entity_type="evidence-\\slash",
+            deduplication_key='k-"1"',
+            payload={"nested": [1, True, None, "café"], "a": 2},
+        )
+    )
+    from drift.serialization.canonical import canonical_json
+
+    canonical_payload = canonical_json(event.payload).decode("utf-8")
+    assert _verified_event_hash(event, canonical_payload) == compute_event_hash(event)
+    assert ledger.verified_events() == (event,)
 
 
 def test_ledger_closes_every_connection_it_opens(tmp_path: Path) -> None:

@@ -4,9 +4,11 @@ Session keys are a declared simulation calendar. They are not exchange
 authority and they do not use realized-session stamp binding.
 """
 
+import hashlib
 import json
 from collections.abc import Mapping
 from datetime import date, datetime
+from types import MappingProxyType
 from typing import Literal, cast
 from uuid import UUID
 
@@ -119,13 +121,45 @@ def identity_hash(model: BaseModel) -> str:
     return content_hash(model_json(model))
 
 
+def _thaw_fast(value: object) -> tuple[bool, Json]:
+    value_type = type(value)
+    if value is None:
+        return True, None
+    if value_type is str or value_type is int or value_type is bool:
+        if isinstance(value, (bool, int, str)):
+            return True, value
+    if value_type is float and isinstance(value, float):
+        return False, None
+    if value_type is MappingProxyType or value_type is dict:
+        result: dict[str, Json] = {}
+        for key, item in cast(Mapping[object, object], value).items():
+            if type(key) is not str:
+                return False, None
+            ok, thawed = _thaw_fast(item)
+            if not ok:
+                return False, None
+            result[key] = thawed
+        return True, result
+    if value_type is tuple or value_type is list:
+        items: list[Json] = []
+        for item in cast(list[object] | tuple[object, ...], value):
+            ok, thawed = _thaw_fast(item)
+            if not ok:
+                return False, None
+            items.append(thawed)
+        return True, items
+    return False, None
+
+
 def thaw(payload: object) -> dict[str, Json]:
     """Return a plain JSON object for a ledger payload."""
-    loaded = json.loads(canonical_json(payload))
+    ok, loaded = _thaw_fast(payload)
+    if not ok:
+        loaded = json.loads(canonical_json(payload))
     if not isinstance(loaded, dict):
         message = "ledger payload is not an object"
         raise LedgerIntegrityError(message)
-    return cast(dict[str, Json], loaded)
+    return loaded
 
 
 def append_manager_event(
@@ -398,10 +432,9 @@ def apply_recorded_effect(
         raise LedgerIntegrityError(message)
 
 
-def load_inputs(
+def _load_inputs_with_opening(
     events: tuple[AuditEvent, ...],
-) -> tuple[ResearchPacket, SimulationMandate, str, str, UUID]:
-    """Load the opening packet and mandate from a verified event stream."""
+) -> tuple[ResearchPacket, SimulationMandate, str, str, UUID, dict[str, Json]]:
     if not events or events[0].event_type != OPENED:
         message = "ledger does not start with a portfolio book"
         raise LedgerIntegrityError(message)
@@ -410,10 +443,12 @@ def load_inputs(
     mandate_data = payload["mandate"]
     # Hash the stored JSON, not the model after new default fields are filled.
     # A ledger written before series_kind existed keeps its original book id.
-    packet_hash = content_hash(packet_data)
-    mandate_hash = content_hash(mandate_data)
-    packet = ResearchPacket.model_validate_json(json.dumps(packet_data))
-    mandate = SimulationMandate.model_validate_json(json.dumps(mandate_data))
+    packet_bytes = canonical_json(packet_data)
+    mandate_bytes = canonical_json(mandate_data)
+    packet_hash = hashlib.sha256(packet_bytes).hexdigest()
+    mandate_hash = hashlib.sha256(mandate_bytes).hexdigest()
+    packet = ResearchPacket.model_validate_json(packet_bytes)
+    mandate = SimulationMandate.model_validate_json(mandate_bytes)
     if payload.get("packet_hash") != packet_hash:
         message = "stored packet hash does not match the stored packet"
         raise LedgerIntegrityError(message)
@@ -424,6 +459,16 @@ def load_inputs(
     if events[0].entity_id != book_id:
         message = "book id does not match the packet hash"
         raise LedgerIntegrityError(message)
+    return packet, mandate, packet_hash, mandate_hash, book_id, payload
+
+
+def load_inputs(
+    events: tuple[AuditEvent, ...],
+) -> tuple[ResearchPacket, SimulationMandate, str, str, UUID]:
+    """Load the opening packet and mandate from a verified event stream."""
+    packet, mandate, packet_hash, mandate_hash, book_id, _ = _load_inputs_with_opening(
+        events
+    )
     return packet, mandate, packet_hash, mandate_hash, book_id
 
 
@@ -661,22 +706,16 @@ def extend_packet(
     """Return a packet with appended inputs. The opening hash is unchanged."""
     if not evidence and not benchmark:
         return packet
-    merged = json.loads(packet.model_dump_json())
-    if not isinstance(merged, dict):
-        message = "packet JSON is not an object"
-        raise LedgerIntegrityError(message)
-    evidence_rows = merged["evidence"]
-    benchmark_rows = merged["benchmark"]
-    if not isinstance(evidence_rows, list) or not isinstance(benchmark_rows, list):
-        message = "packet JSON is missing evidence or benchmark lists"
-        raise LedgerIntegrityError(message)
-    evidence_rows.extend(json.loads(item.model_dump_json()) for item in evidence)
     ordered = sorted(
         (*packet.benchmark, *benchmark),
         key=lambda point: point.available_at,
     )
-    merged["benchmark"] = [json.loads(point.model_dump_json()) for point in ordered]
-    return ResearchPacket.model_validate_json(json.dumps(merged))
+    return packet.model_copy(
+        update={
+            "evidence": packet.evidence + evidence,
+            "benchmark": tuple(ordered),
+        }
+    )
 
 
 def packet_through(
@@ -743,10 +782,11 @@ def replay(
     ResearchPacket, SimulationMandate, str, str, UUID, PortfolioAccountingKernel
 ]:
     """Rebuild the book from the ledger, optionally ignoring later events."""
-    packet, mandate, packet_hash, mandate_hash, book_id = load_inputs(events)
+    packet, mandate, packet_hash, mandate_hash, book_id, opening = (
+        _load_inputs_with_opening(events)
+    )
     packet = _extend_whole_calendar(packet, mandate, events, until)
     kernel = build_kernel(packet, packet_hash)
-    opening = thaw(events[0].payload)
     if opening.get("snapshot") != take_snapshot(kernel, packet):
         message = "opening snapshot does not match a fresh book"
         raise LedgerIntegrityError(message)
