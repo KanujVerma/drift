@@ -223,10 +223,10 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     steps:
-      - name: Check out repository
+      - name: Check out the full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install uv
@@ -247,20 +247,52 @@ jobs:
           import sys
           from pathlib import Path
 
+          weights = {
+              "tests/unit/test_prospective_pilot_safety.py": 67.5,
+              "tests/unit/test_observation_usability.py": 54.0,
+              "tests/unit/test_paper_standing.py": 34.2,
+              "tests/unit/test_semantic_attestation.py": 17.7,
+              "tests/unit/test_direct_responses.py": 15.9,
+              "tests/unit/test_prospective_whole_live.py": 12.6,
+              "tests/unit/test_supervised_gate.py": 10.6,
+              "tests/unit/test_pilot_comparison_citations.py": 10.3,
+              "tests/unit/test_prospective_whole.py": 10.0,
+              "tests/unit/test_economic_outcomes.py": 8.0,
+              "tests/unit/test_whole_extension.py": 7.6,
+              "tests/unit/test_prospective_unattended.py": 6.1,
+              "tests/unit/test_manager_cycle.py": 5.1,
+              "tests/unit/test_prospective_single_sol.py": 5.0,
+              "tests/unit/test_historical_learning.py": 4.9,
+              "tests/unit/test_economic_selection.py": 4.5,
+              "tests/unit/test_historical_current_workflow.py": 3.9,
+              "tests/unit/test_listing_semantics.py": 3.4,
+              "tests/unit/test_prospective_sources.py": 2.8,
+              "tests/unit/test_paper_portfolio.py": 2.4,
+              "tests/unit/test_universes.py": 2.2,
+              "tests/unit/test_observation_contracts.py": 1.9,
+              "tests/unit/test_prospective.py": 1.8,
+              "tests/unit/test_observation_selection.py": 1.5,
+              "tests/unit/test_paper.py": 1.2,
+              "tests/unit/test_prospective_discovery.py": 1.1,
+          }
           shard_index = int(os.environ["SHARD_INDEX"])
           shard_count = int(os.environ["SHARD_COUNT"])
           files = sorted(Path("tests").rglob("test_*.py"))
           buckets = [[] for _ in range(shard_count)]
-          sizes = [0] * shard_count
-          for path in sorted(files, key=lambda p: (-p.stat().st_size, p.as_posix())):
-              idx = sizes.index(min(sizes))
+          loads = [0.0] * shard_count
+
+          def file_weight(path: Path) -> float:
+              return weights.get(path.as_posix(), max(0.4, path.stat().st_size / 50000.0))
+
+          for path in sorted(files, key=lambda p: (-file_weight(p), p.as_posix())):
+              idx = loads.index(min(loads))
               buckets[idx].append(path.as_posix())
-              sizes[idx] += path.stat().st_size
+              loads[idx] += file_weight(path)
           union = [item for bucket in buckets for item in bucket]
           assert len(union) == len(files) and len(set(union)) == len(files)
           selected = sorted(buckets[shard_index])
           assert selected, f"Shard {shard_index} is empty"
-          print(f"Shard {shard_index}/{shard_count}: {len(selected)} files, {sizes[shard_index]} bytes")
+          print(f"Shard {shard_index}/{shard_count}: {len(selected)} files, est={loads[shard_index]:.1f}s")
           cmd = [sys.executable, "-m", "pytest"]
           if importlib.util.find_spec("xdist") is not None:
               cmd.extend(["-n", "auto", "--dist=worksteal"])
