@@ -162,6 +162,106 @@ def test_interim_proxy_eps_and_dividends() -> None:
     assert no_div["annual_dps"] == "0"
     assert no_div["basis_kind"] == "none_reported"
 
+    one_q_payload: dict[str, Any] = {
+        "cik": 2115436,
+        "facts": {
+            "us-gaap": {
+                "CommonStockDividendsPerShareDeclared": {
+                    "units": {
+                        "USD/shares": [
+                            dict(
+                                form="10-Q",
+                                accn="0002115436-26-000020",
+                                start="2026-07-01",
+                                end="2026-09-30",
+                                filed="2026-11-02",
+                                val="1.03",
+                            )
+                        ]
+                    }
+                }
+            }
+        },
+    }
+    assert dividends(report, one_q_payload)["basis_kind"] == "none_reported"
+
+    stale_10k_payload: dict[str, Any] = {
+        "cik": 2115436,
+        "facts": {
+            "us-gaap": {
+                "CommonStockDividendsPerShareDeclared": {
+                    "units": {
+                        "USD/shares": [
+                            dict(
+                                form="10-K",
+                                accn="old-fy",
+                                start="2023-01-01",
+                                end="2023-12-31",
+                                filed="2024-02-20",
+                                val="3.64",
+                            )
+                        ]
+                    }
+                }
+            }
+        },
+    }
+    assert dividends(report, stale_10k_payload)["basis_kind"] == "none_reported"
+
+
+def test_evaluate_enforces_min_cash_after(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from drift.manager import valuation as val
+
+    report, payload, _ = fixture()
+    raw = json.dumps(payload)
+    monkeypatch.setattr(
+        val,
+        "investigate",
+        lambda *args, **kwargs: {
+            "selection_as_of": "2026-12-10T15:10:00+00:00",
+            "issuers": {
+                "MSFT": {
+                    **report,
+                    "sha256": "abc",
+                    "filing": "https://sec.example/msft",
+                    "received_at": "2026-12-26T10:00:00+00:00",
+                    "older_than_150_days": False,
+                    "signals": {},
+                    "case": {
+                        "unresolved": [],
+                        "next_filing_test": "x",
+                        "counterargument": "y",
+                    },
+                }
+            },
+        },
+    )
+    monkeypatch.setattr(
+        val, "_receipt", lambda *args, **kwargs: {"sha256": "abc", "raw": raw}
+    )
+    inputs = {"context": {"mandate": {"min_cash_after": "200"}}}
+    book = {
+        "head": "h",
+        "cash": "250",
+        "fee": "1",
+        "holdings": {},
+        "closes": [
+            {
+                "symbol": "MSFT",
+                "price": "100",
+                "at": "2026-12-24T18:00:00+00:00",
+                "id": "x:MSFT:close:2026-12-24",
+            }
+        ],
+    }
+    out = val.evaluate(inputs, tmp_path, book)
+    assert out["results"]["MSFT"]["cash_after_one_share"] is None
+    assert "components" in out["results"]["MSFT"]["dividend"]
+
 
 def test_dividend_inclusive_scenarios() -> None:
     without = scenarios(D(100), D(5), D(1), 3, D(".10"), D(0))["grid"][2]

@@ -92,7 +92,7 @@ def brief(context: Row, suggestions: tuple[str, ...] = ()) -> Row:
         x["symbol"]
         for x in candidates
         if x["symbol"] in names and names[x["symbol"]].kind == "stock"
-    ][:3]
+    ]
     leader = candidates[0] if candidates else None
     questions = []
     if leader:

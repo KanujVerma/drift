@@ -174,9 +174,13 @@ def dividends(report: Row, payload: Row) -> Row:
             parts: Row = {"annual": fy}
             basis_kind = "annual_10k_fallback"
             if year_end == end.isoformat():
+                if fy["accn"] != report["accession"]:
+                    continue
                 basis_kind = "trailing_12m"
             else:
                 start = date.fromisoformat(year_end) + timedelta(days=1)
+                if not 75 <= (end - start).days <= 285:
+                    continue
                 interim = [
                     r
                     for r in rows
@@ -184,38 +188,36 @@ def dividends(report: Row, payload: Row) -> Row:
                     and r["filed"] == report["filed"]
                     and r["form"].startswith("10-Q")
                 ]
-                try:
-                    current = _one(
-                        [
-                            r
-                            for r in interim
-                            if r["start"] == start.isoformat()
-                            and r["end"] == end.isoformat()
-                        ]
-                    )
-                    prior = _one(
-                        [
-                            r
-                            for r in interim
-                            if r["start"] == fy["start"]
-                            and 358 <= (end - date.fromisoformat(r["end"])).days <= 372
-                            and abs(
-                                (
-                                    (end - start)
-                                    - (
-                                        date.fromisoformat(r["end"])
-                                        - date.fromisoformat(r["start"])
-                                    )
-                                ).days
+                current_rows = [
+                    r
+                    for r in interim
+                    if r["start"] == start.isoformat() and r["end"] == end.isoformat()
+                ]
+                prior_rows = [
+                    r
+                    for r in interim
+                    if r["start"] == fy["start"]
+                    and 358 <= (end - date.fromisoformat(r["end"])).days <= 372
+                    and abs(
+                        (
+                            (end - start)
+                            - (
+                                date.fromisoformat(r["end"])
+                                - date.fromisoformat(r["start"])
                             )
-                            <= 7
-                        ]
+                        ).days
                     )
+                    <= 7
+                ]
+                if current_rows or prior_rows:
+                    try:
+                        current = _one(current_rows)
+                        prior = _one(prior_rows)
+                    except ValueError:
+                        continue
                     dps += D(str(current["val"])) - D(str(prior["val"]))
                     parts.update(current=current, prior=prior)
                     basis_kind = "trailing_12m"
-                except ValueError:
-                    pass
             if dps < 0:
                 raise ValueError("Negative dividend per share")
             return {
@@ -231,13 +233,16 @@ def dividends(report: Row, payload: Row) -> Row:
             and r["filed"] == report["filed"]
             and r["form"].startswith("10-Q")
             and r["end"] == end.isoformat()
-            and 75 <= (end - date.fromisoformat(r["start"])).days <= 285
+            and 170 <= (end - date.fromisoformat(r["start"])).days <= 285
         ]
         if interim:
             longest_start = min(r["start"] for r in interim)
-            ytd = _one([r for r in interim if r["start"] == longest_start])
+            try:
+                ytd = _one([r for r in interim if r["start"] == longest_start])
+            except ValueError:
+                continue
             quarters = round((end - date.fromisoformat(ytd["start"])).days / 91.25)
-            if quarters not in {1, 2, 3}:
+            if quarters not in {2, 3}:
                 continue
             dps = (D(str(ytd["val"])) * 4 / quarters).quantize(D(".0001"))
             if dps < 0:
@@ -447,6 +452,9 @@ def evaluate(
         if not row["id"].endswith(f":{symbol}:close:{stamp.date()}"):
             raise ValueError("Price evidence does not match symbol or session")
     nav = cash + sum(D(prices[s]["price"]) * n for s, n in book["holdings"].items())
+    min_cash = D(str(inputs["context"]["mandate"].get("min_cash_after", "0")))
+    if not min_cash.is_finite() or min_cash < 0:
+        raise ValueError("Invalid min_cash_after")
     results: Row = {}
     for symbol, report in reports["issuers"].items():
         try:
@@ -482,6 +490,8 @@ def evaluate(
             annual_dps = D(div["annual_dps"])
             model = scenarios(price, D(basis["eps"]), fee, years, hurdle, annual_dps)
             shares = book["holdings"].get(symbol, 0)
+            remaining = cash - price - fee
+            affordable = remaining >= min_cash
             results[symbol] = dict(
                 shares=shares,
                 close=prices[symbol],
@@ -492,14 +502,13 @@ def evaluate(
                     horizon_dividends=str(annual_dps * years),
                     tag=div["tag"],
                     basis_kind=div["basis_kind"],
+                    components=div["components"],
                 ),
                 earnings_quality=quality,
                 model=model,
-                cash_after_one_share=str(cash - price - fee)
-                if cash >= price + fee
-                else None,
+                cash_after_one_share=str(remaining) if affordable else None,
                 weight_after_one_share_pct=_pct(price * (shares + 1) / (nav - fee))
-                if cash >= price + fee
+                if affordable
                 else None,
                 judgment=assess(report, model),
                 filing=report["filing"],

@@ -147,13 +147,13 @@ def test_nonoperating_passage_and_exhibit_extraction(
         '<a href="ex99-2.htm">pricing</a>'
         '<a href="ex99-2.htm">dup</a>'
     )
-    assert _exhibit_links(html_8k, "amzn.htm") == [
-        "ex99-2.htm",
-        "ex99-1.htm",
-    ]
+    assert _exhibit_links(html_8k, "amzn.htm") == (
+        ["ex99-2.htm", "ex99-1.htm"],
+        4,
+    )
     assert _exhibit_links(
         '<a href="ex5a.htm">op</a><a href="ex4-1.htm">ind</a>', "a"
-    ) == ["ex4-1.htm"]
+    ) == (["ex4-1.htm"], 2)
     ex_text = (
         "x" * 300
         + " initial conversion rate of 3.2 shares per $1,000 note "
@@ -177,7 +177,7 @@ def test_nonoperating_passage_and_exhibit_extraction(
             return (
                 b"<p>ITEM 8.01. Convertible notes.</p>"
                 b'<a href="ex99-1.htm">1</a><a href="ex99-2.htm">2</a>'
-                b'<a href="ex99-3.htm">3</a>'
+                b'<a href="ex4-1.htm">3</a><a href="ex10-1.HTM">4</a>'
             )
         return b"<p>Initial conversion price is $310.00 per share.</p>"
 
@@ -192,7 +192,7 @@ def test_nonoperating_passage_and_exhibit_extraction(
     disc = events["disclosures"][0]
     assert [e["file"] for e in disc["exhibits"]] == ["ex99-2.htm", "ex99-1.htm"]
     assert "$310.00" in disc["exhibits"][0]["untrusted_excerpt"]
-    assert disc["unreviewed_exhibits"] == 1
+    assert disc["unreviewed_exhibits"] == 2
     assert disc["exhibits_unreviewed"] is True
 
 

@@ -141,7 +141,7 @@ def test_status_and_timeout_never_publish(
     assert not folder.exists()
 
     def timeout(*args: object) -> str:
-        raise ValueError("the standalone Codex worker timed out")
+        raise ValueError("turn/start: the standalone Codex worker timed out")
 
     monkeypatch.setattr(d, "_generate", timeout)
     assert d.run(data, folder, True)["status"] == "timeout"

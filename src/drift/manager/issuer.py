@@ -184,7 +184,7 @@ def analyze(symbol: str, payload: Row, received: datetime) -> Row:
             "Check whether cash growth survives normalization of "
             "working capital and temporary spending delays."
         )
-    stale = (received.date() - end).days > 150
+    stale = (received.astimezone(UTC).date() - end).days > 150
     return dict(
         symbol=symbol,
         period=[str(start), str(end)],
@@ -297,45 +297,54 @@ def _passages(body: str) -> dict[str, str]:
     return result
 
 
-def _exhibit_links(raw_html: str, primary_doc: str) -> list[str]:
-    """Return deduplicated, non-legal-opinion exhibit HTML filenames by priority."""
-    seen: list[str] = []
+def _exhibit_links(raw_html: str, primary_doc: str) -> tuple[list[str], int]:
+    """Return prioritized non-opinion exhibit HTML filenames and total exhibit count."""
+    all_seen: list[str] = []
+    all_lower: set[str] = set()
+    primary_lower = primary_doc.lower()
+    fetchable: list[str] = []
     for name in re.findall(
         r'href=["\']([A-Za-z0-9_.-]+\.html?)["\']', raw_html, re.IGNORECASE
     ):
-        if name == primary_doc or name in seen:
+        lower = name.lower()
+        if lower == primary_lower or lower in all_lower:
             continue
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.html?", name):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.html?", name, re.IGNORECASE):
             continue
+        all_lower.add(lower)
+        all_seen.append(name)
         if re.search(r"(?:^|[^a-z])(?:exhibit|dex|ex)[-_.]?5", name, re.IGNORECASE):
             continue
-        seen.append(name)
+        fetchable.append(name)
 
     tier_99_2 = [
         n
-        for n in seen
+        for n in fetchable
         if re.search(r"(?:ex|exhibit|dex)[-_.]?99[-_.]?2(?:\D|$)", n, re.IGNORECASE)
     ]
     tier_99_1 = [
         n
-        for n in seen
+        for n in fetchable
         if n not in tier_99_2
         and re.search(r"(?:ex|exhibit|dex)[-_.]?99[-_.]?1(?:\D|$)", n, re.IGNORECASE)
     ]
     tier_99_other = [
         n
-        for n in seen
+        for n in fetchable
         if n not in tier_99_2
         and n not in tier_99_1
         and re.search(r"(?:ex|exhibit|dex)[-_.]?99", n, re.IGNORECASE)
     ]
     if tier_99_2 or tier_99_1 or tier_99_other:
-        return tier_99_2 + tier_99_1 + tier_99_other
-    return [
-        n
-        for n in seen
-        if re.search(r"(?:ex|exhibit|dex)[-_.]?4[-_.]?1(?:\D|$)", n, re.IGNORECASE)
-    ]
+        return tier_99_2 + tier_99_1 + tier_99_other, len(all_seen)
+    return (
+        [
+            n
+            for n in fetchable
+            if re.search(r"(?:ex|exhibit|dex)[-_.]?4[-_.]?1(?:\D|$)", n, re.IGNORECASE)
+        ],
+        len(all_seen),
+    )
 
 
 def _exhibit_excerpt(raw_html: str) -> str:
@@ -392,7 +401,7 @@ def _filing(folder: Path, symbol: str, report: Row, refresh: bool) -> Row:
     )
 
 
-def _event_topic(items: str, text: str) -> str:
+def _event_topic(items: str | list[str], text: str) -> str:
     if "5.07" in items:
         return "shareholder vote"
     if "5.02" in items:
@@ -456,8 +465,8 @@ def _events(folder: Path, symbol: str, report: Row, refresh: bool) -> Row:
                 received_at=receipt["received"],
                 sha256=receipt["sha256"],
             )
-            links = _exhibit_links(receipt["raw"], doc)
-            if links:
+            links, total_exhibits = _exhibit_links(receipt["raw"], doc)
+            if total_exhibits:
                 exhibits: list[Row] = []
                 fetched = 0
                 for ex_name in links[:2]:
@@ -484,7 +493,7 @@ def _events(folder: Path, symbol: str, report: Row, refresh: bool) -> Row:
                     ) as ex_error:
                         ex_entry["gap"] = str(ex_error)[:160]
                     exhibits.append(ex_entry)
-                remaining = len(links) - fetched
+                remaining = max(0, total_exhibits - fetched)
                 entry["exhibits"] = exhibits
                 entry["unreviewed_exhibits"] = remaining
                 entry["exhibits_unreviewed"] = remaining > 0
@@ -589,6 +598,8 @@ def investigate(
     plan = brief(context, suggestions)
     names = universe_by_symbol()
     ordered = [q["symbol"] for q in plan["questions"]]
+    if max_candidates < 0:
+        raise ValueError("max_candidates must be nonnegative")
     if max_candidates > 1:
         ordered.extend(plan["top_candidates"][:max_candidates])
     if all_stocks:
