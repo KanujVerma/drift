@@ -989,7 +989,7 @@ def test_worker_prefers_pinned_release_and_refuses_changed_bytes(
 
 
 def test_verify_inline_trace_streaming_matches_sha256_and_rejects_duplicates(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import hashlib
 
@@ -1005,9 +1005,71 @@ def test_verify_inline_trace_streaming_matches_sha256_and_rejects_duplicates(
             None,
         )
 
-    assert hashlib.sha256(content).hexdigest() != "0" * 64
     trace.write_bytes(b"")
     with pytest.raises(ValueError, match="incomplete"):
+        native_worker.verify_inline_trace(
+            {"path": str(trace), "id": "t", "modelProvider": "openai"},
+            {"id": "turn"},
+            "0" * 64,
+            "ans",
+            None,
+        )
+
+    trace.write_bytes(b"\xff\xfe\n")
+    with pytest.raises(ValueError):
+        native_worker.verify_inline_trace(
+            {"path": str(trace), "id": "t", "modelProvider": "openai"},
+            {"id": "turn"},
+            "0" * 64,
+            "ans",
+            None,
+        )
+
+    trace.write_bytes(b'{"a":1}\n{bad}\n')
+    with pytest.raises(ValueError):
+        native_worker.verify_inline_trace(
+            {"path": str(trace), "id": "t", "modelProvider": "openai"},
+            {"id": "turn"},
+            "0" * 64,
+            "ans",
+            None,
+        )
+
+    trace.write_bytes(b'{"a":1}\n\n')
+    with pytest.raises(ValueError):
+        native_worker.verify_inline_trace(
+            {"path": str(trace), "id": "t", "modelProvider": "openai"},
+            {"id": "turn"},
+            "0" * 64,
+            "ans",
+            None,
+        )
+
+    seen_rows: list[dict[str, Any]] = []
+
+    def consume_rows(rows: Any, *_args: object) -> None:
+        seen_rows.extend(rows)
+
+    monkeypatch.setattr(native_worker, "_verify_trace", consume_rows)
+    for payload in (
+        b'{"a":1}\n{"b":2}\n',
+        b'{"a":1}\n{"b":2}',
+        b'{"a":1}\r\n{"b":2}\r\n',
+    ):
+        seen_rows.clear()
+        trace.write_bytes(payload)
+        got = native_worker.verify_inline_trace(
+            {"path": str(trace), "id": "t", "modelProvider": "openai"},
+            {"id": "turn"},
+            "0" * 64,
+            "ans",
+            None,
+        )
+        assert got == hashlib.sha256(payload).hexdigest()
+        assert seen_rows == [{"a": 1}, {"b": 2}]
+
+    trace.write_bytes(b'{"a":1}\n{"b":1,"b":2}\n')
+    with pytest.raises(ValueError, match="duplicate JSON field"):
         native_worker.verify_inline_trace(
             {"path": str(trace), "id": "t", "modelProvider": "openai"},
             {"id": "turn"},

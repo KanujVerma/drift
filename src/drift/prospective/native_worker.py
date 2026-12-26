@@ -410,14 +410,16 @@ def verify_inline_trace(
     """Check raw tool actions as well as the exact request and terminal reply."""
     digest = hashlib.sha256()
 
-    def iter_rows() -> Iterator[dict[str, Any]]:
-        with Path(thread["path"]).open("rb") as stream:
-            for line in stream:
-                digest.update(line)
-                yield json.loads(line, object_pairs_hook=_unique_object)
+    def iter_rows(stream: Any) -> Iterator[dict[str, Any]]:
+        for line in stream:
+            digest.update(line)
+            yield json.loads(line, object_pairs_hook=_unique_object)
 
     try:
-        _verify_trace(iter_rows(), thread, turn, prompt_sha256, answer, config)
+        with Path(thread["path"]).open("rb") as stream:
+            _verify_trace(
+                iter_rows(stream), thread, turn, prompt_sha256, answer, config
+            )
     except (OSError, KeyError, TypeError, AttributeError, IndexError) as error:
         raise ValueError("native planner trace is missing or inconsistent") from error
     return digest.hexdigest()

@@ -1514,13 +1514,18 @@ def test_cent_conversion_ignores_caller_decimal_context() -> None:
 
 
 def test_sec_facts_pair_matches_separate_latest_and_full_calls() -> None:
-    from drift.prospective.collect import _sec_facts_pair, sec_facts
+    from drift.prospective.collect import _sec_facts_pair
 
     payload = {
         "facts": {
             "us-gaap": {
                 "Revenues": {
                     "units": {
+                        "EMPTY": [
+                            {
+                                "form": "10-Q",
+                            }
+                        ],
                         "USD": [
                             {
                                 "end": "2025-12-31",
@@ -1540,6 +1545,12 @@ def test_sec_facts_pair_matches_separate_latest_and_full_calls() -> None:
                                 "form": "10-Q",
                                 "val": 140,
                             },
+                            {
+                                "end": "2026-06-30",
+                                "filed": "2026-07-30",
+                                "form": "10-Q",
+                                "val": 140,
+                            },
                         ],
                         "EUR": [
                             {
@@ -1550,12 +1561,47 @@ def test_sec_facts_pair_matches_separate_latest_and_full_calls() -> None:
                             }
                         ],
                     }
-                }
+                },
+                "EarningsPerShareDiluted": {
+                    "units": {
+                        "USD": [
+                            {
+                                "end": "2025-12-31",
+                                "filed": "2026-01-30",
+                                "form": "10-K",
+                                "val": 10,
+                            },
+                            {
+                                "end": "2026-03-31",
+                                "filed": "2026-04-30",
+                                "form": "10-Q",
+                                "val": 20,
+                            },
+                            {
+                                "end": "2026-06-30",
+                                "filed": "2026-07-30",
+                                "form": "10-Q",
+                                "val": 30,
+                            },
+                        ]
+                    }
+                },
             }
         }
     }
     latest, full = _sec_facts_pair("TEST", payload)
-    assert latest == sec_facts("TEST", payload)
-    assert full == sec_facts("TEST", payload, full=True)
-    assert len(latest) == 2
-    assert len(full) == 4
+    assert [(f.concept, f.unit, f.end, f.filed, str(f.value)) for f in latest] == [
+        ("Revenues", "USD", "2026-03-31", "2026-04-30", "120"),
+        ("Revenues", "USD", "2026-06-30", "2026-07-30", "140"),
+        ("EarningsPerShareDiluted", "USD", "2026-03-31", "2026-04-30", "20"),
+        ("EarningsPerShareDiluted", "USD", "2026-06-30", "2026-07-30", "30"),
+    ]
+    assert [(f.concept, f.unit, f.end, f.filed, str(f.value)) for f in full] == [
+        ("Revenues", "USD", "2025-12-31", "2026-01-30", "100"),
+        ("Revenues", "USD", "2026-03-31", "2026-04-30", "120"),
+        ("Revenues", "USD", "2026-06-30", "2026-07-30", "140"),
+        ("Revenues", "EUR", "2026-06-30", "2026-07-30", "130"),
+        ("EarningsPerShareDiluted", "USD", "2025-12-31", "2026-01-30", "10"),
+        ("EarningsPerShareDiluted", "USD", "2026-03-31", "2026-04-30", "20"),
+        ("EarningsPerShareDiluted", "USD", "2026-06-30", "2026-07-30", "30"),
+    ]
