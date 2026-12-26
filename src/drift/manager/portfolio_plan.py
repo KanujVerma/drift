@@ -73,15 +73,15 @@ def _holding_tax_basis(
     buy_dates: dict[str, date] = {}
     events = sorted(
         (
-            datetime.fromisoformat(dec["sealed_at"]).astimezone(UTC),
-            dec,
-        )
-        for dec in (context.get("decisions") or [])
-        if dec.get("status") == "accepted"
-        and dec.get("sealed_at")
-        and dec.get("action") in {"buy", "add", "sell"}
-        and datetime.fromisoformat(dec["sealed_at"]).astimezone(UTC).date()
-        <= as_of_date
+            (datetime.fromisoformat(dec["sealed_at"]).astimezone(UTC), dec)
+            for dec in (context.get("decisions") or [])
+            if dec.get("status") == "accepted"
+            and dec.get("sealed_at")
+            and dec.get("action") in {"buy", "add", "sell"}
+            and datetime.fromisoformat(dec["sealed_at"]).astimezone(UTC).date()
+            <= as_of_date
+        ),
+        key=lambda item: (item[0], 0 if item[1]["action"] == "sell" else 1),
     )
     for stamp, dec in events:
         sym = dec["symbol"]

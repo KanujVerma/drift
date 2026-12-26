@@ -404,8 +404,9 @@ def grade_directory(
     market: Row,
     horizons: tuple[int, ...] = DEFAULT_HORIZONS,
 ) -> Row:
+    unique_horizons = tuple(dict.fromkeys(horizons))
     artifacts = _collect_artifacts(paths)
-    items = [grade_decision(path, market, horizons) for path in artifacts]
+    items = [grade_decision(path, market, unique_horizons) for path in artifacts]
     grouped: dict[str, list[tuple[str, Row]]] = {}
     pending = 0
     missing = 0
@@ -445,6 +446,11 @@ def grade_directory(
         ),
         D("0"),
     )
+    low_sample = (
+        any(b["low_sample_warning"] for b in by_bucket.values())
+        if by_bucket
+        else len(items) < 20
+    )
     return {
         "summary": {
             "artifacts_count": len(items),
@@ -452,12 +458,12 @@ def grade_directory(
             "pending_horizons": pending,
             "missing_price_horizons": missing,
             "by_kind_and_horizon": by_bucket,
-            "low_sample_warning": len(items) < 20,
+            "low_sample_warning": low_sample,
             "note": (
                 "Metrics are grouped by artifact kind and horizon so overlapping "
                 "horizons and methodologies are never pooled. Sample size under "
                 "20 unique decisions cannot prove an edge."
-                if len(items) < 20
+                if low_sample
                 else "Metrics are grouped by artifact kind and horizon."
             ),
         },

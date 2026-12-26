@@ -301,3 +301,26 @@ def test_holding_tax_basis_resets_on_sell_and_ignores_future() -> None:
     assert basis["holding_days"] == 14
     assert basis["tax_term"] == "short_term"
     assert basis["unrealized_gain_per_share"] == "10.0000"
+
+    same_stamp = [
+        {
+            "symbol": "MSFT",
+            "action": "buy",
+            "status": "accepted",
+            "sealed_at": "2026-12-03T15:39:22+00:00",
+        },
+        {
+            "symbol": "XOM",
+            "action": "buy",
+            "status": "accepted",
+            "sealed_at": "2026-12-03T15:39:22+00:00",
+        },
+    ]
+    multi = pp._holding_tax_basis(
+        {"context": {"book": {"holdings": []}, "decisions": same_stamp}},
+        {"holdings": {"MSFT": 2, "XOM": 6}},
+        {"MSFT": D("466"), "XOM": D("160")},
+        date(2026, 12, 24),
+    )
+    assert multi["MSFT"]["opened_at"] == "2026-12-03"
+    assert multi["XOM"]["opened_at"] == "2026-12-03"

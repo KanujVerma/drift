@@ -26,7 +26,7 @@ python -m drift.manager.portfolio_plan \
 
 1. **Position coverage:** Every held symbol in `book.json` must receive an explicit action. Only held symbols and researched single stocks may appear in `actions`.
 2. **Concentration and cash reserve:** Single stocks cap at `25.00%`, ETFs at `40.00%`, and invested target weights at `100.00% - min_cash_pct` (default `min_cash_pct = 10.00%`).
-3. **Deterministic share math:** `hold` keeps `current_shares` directly (within `0.50 pp` of current weight); `sell` targets `0.00%` and `0` shares; `buy`/`add`/`trim` round target notional to integer shares using `ROUND_HALF_EVEN` and verify direction strictly. If buys slightly exceed cash after fees, buys clamp down by one share (recorded as `clamped: true`).
+3. **Deterministic share math:** `hold` keeps `current_shares` directly (within `0.50 pp` of current weight); `sell` targets `0.00%` and `0` shares; `buy`/`add`/`trim` round target notional to integer shares using `ROUND_HALF_EVEN` and verify direction strictly. If buys exceed cash after fees or breach `min_cash_pct`, buys clamp down iteratively (recorded as `clamped: true`).
 4. **Short-term tax-churn guard:** Holdings held under 365 days with an unrealized gain require a non-empty `tax_justification` before any `trim` or `sell`, alongside the illustrative 35% short-term capital-gains tax estimate.
 5. **Artifacts:** Each run writes both `plan.json` (structured, trace-verified, scenario-bound) and `plan.md` (plain-English before/after table, fee and STCG estimate, objections, and exit triggers).
 
