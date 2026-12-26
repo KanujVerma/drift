@@ -249,7 +249,7 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     assert claim["status"] == "claimed"
     answer = json.dumps(plan_document(review, []))
     stamp = int(now.timestamp())
-    thread = {
+    thread: dict[str, Any] = {
         "id": str(session),
         "model": native_worker.MODEL,
         "modelProvider": "openai",
@@ -342,6 +342,30 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     with pytest.raises(ValueError, match="bootstrap instructions changed"):
         stage()
 
+    echo: dict[str, Any] = {
+        "type": "response_item",
+        "payload": {"type": "configuration_update", "reasoning": {"effort": "xhigh"}},
+    }
+    with monkeypatch.context() as linux:
+        linux.setattr(native_worker, "LINUX", True)
+
+        def check_trace(items: list[dict[str, Any]]) -> None:
+            native_worker._verify_trace(
+                items, thread, thread["turns"][0], config_hash, answer, config
+            )
+
+        config_hash = hashlib.sha256(prompt).hexdigest()
+        check_trace(rows[:6] + [echo] + rows[6:])
+        wrong = deepcopy(echo)
+        wrong["payload"]["reasoning"] = {"effort": "high"}
+        for changed in (
+            rows[:6] + [echo, echo] + rows[6:],
+            rows[:6] + [wrong] + rows[6:],
+            rows[:5] + [echo] + rows[5:],
+            rows + [echo],
+        ):
+            with pytest.raises(ValueError):
+                check_trace(changed)
     _write_trace(trace, rows)
     stage_hash = str(stage()["stage_hash"])
     assert call(state, capsys, *command)["stage_hash"] == stage_hash
@@ -986,3 +1010,57 @@ def test_worker_prefers_pinned_release_and_refuses_changed_bytes(
     pinned.write_bytes(b"unqualified")
     with pytest.raises(ValueError, match="qualified standalone Codex binary"):
         native_worker.configuration(tmp_path, uuid7(), b"")
+
+
+def test_linux_contract_keeps_original_prompt_and_restricts_citations(
+    tmp_path: Path,
+) -> None:
+    frozen = b'{"evidence":[]}'
+    fields = native_worker.WorkerConfiguration(
+        request_id=uuid7(),
+        cwd=tmp_path,
+        binary=tmp_path / "codex",
+        review_sha256=hashlib.sha256(frozen).hexdigest(),
+        instructions_sha256="a" * 64,
+        bootstrap_sha256=native_worker.BOOTSTRAP_SHA256,
+        disabled_mcp_servers=(),
+    )
+    old = fields.model_copy(update={"contract": "codex-0.175.0-driftcycle-v1"})
+    current = fields.model_copy(update={"contract": "codex-0.175.0-driftcycle-v2"})
+    assert b"Never reuse another ticker" in current.prompt(frozen)
+    assert b"Never reuse another ticker" not in old.prompt(frozen)
+    assert old.prompt(frozen).endswith(b"Do not use any tools.\n\n" + frozen)
+    assert current.prompt(frozen).endswith(b"Do not use any tools.\n\n" + frozen)
+
+
+def test_table_prompt_round_trip_and_limit(tmp_path: Path) -> None:
+    rows: list[dict[str, str | None]] = [
+        {"symbol": "ABC", "summary": "π", "price": None},
+        {"symbol": "XYZ", "summary": "no"},
+    ]
+    review = {"context": {"evidence": rows}, "instruction": "preserve"}
+    frozen = json.dumps(review).encode()
+    config = native_worker.WorkerConfiguration(
+        contract="codex-0.175.0-driftcycle-v3",
+        request_id=uuid7(),
+        cwd=tmp_path,
+        binary=tmp_path / "codex",
+        review_sha256=hashlib.sha256(frozen).hexdigest(),
+        instructions_sha256="a" * 64,
+        bootstrap_sha256=native_worker.BOOTSTRAP_SHA256,
+        disabled_mcp_servers=(),
+    )
+    packed = json.loads(config.prompt(frozen).split(b"\n\n", 2)[2])
+    table = packed["context"]["evidence"]
+    packed["context"]["evidence"] = [
+        dict(zip(table["columns"], row, strict=True)) for row in table["rows"]
+    ]
+    assert table["absent"] == {"1": ["price"]}
+    del packed["context"]["evidence"][1]["price"]
+    assert packed == review
+    rows[0]["summary"] = "x" * 1048576
+    huge = json.dumps(review).encode()
+    with pytest.raises(ValueError, match="before claim"):
+        config.model_copy(
+            update={"review_sha256": hashlib.sha256(huge).hexdigest()}
+        ).prompt(huge)

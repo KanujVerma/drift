@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, Never
 
@@ -228,30 +228,6 @@ def run_flow(flow_id: str, flow: Flow, scratch: Path) -> dict[str, object]:
     }
 
 
-def _run_buffered_check(
-    name: str, argv: list[str], *, cwd: Path = ROOT
-) -> tuple[int, str]:
-    completed = subprocess.run(
-        argv,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        check=False,
-    )
-    return completed.returncode, completed.stdout
-
-
-def _emit_check(name: str, returncode: int, output: str) -> int:
-    print(f"Checking {name}", file=sys.stderr, flush=True)
-    if output:
-        sys.stderr.write(output)
-        if not output.endswith("\n"):
-            sys.stderr.write("\n")
-        sys.stderr.flush()
-    return returncode
-
-
 def local_check(name: str, argv: list[str], *, cwd: Path = ROOT) -> int:
     print(f"Checking {name}", file=sys.stderr, flush=True)
     return subprocess.run(argv, cwd=cwd, stdout=sys.stderr, check=False).returncode
@@ -270,63 +246,32 @@ def install_signin(signin: Path) -> int:
     )
 
 
-def _install_signin_buffered(signin: Path) -> tuple[int, str]:
-    shutil.copytree(
-        ROOT / "tools" / "chatgpt-signin",
-        signin,
-        ignore=shutil.ignore_patterns("node_modules", "dist"),
+def run_captured_check(
+    name: str, argv: list[str], *, cwd: Path = ROOT
+) -> tuple[int, str]:
+    result = subprocess.run(
+        argv,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
     )
-    return _run_buffered_check(
-        "sign-in dependencies",
-        ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-        cwd=signin,
-    )
+    return result.returncode, result.stdout
 
 
-def _run_parallel_checks(
-    specs: list[tuple[str, str, list[str], Path]],
-) -> dict[str, int]:
-    results: dict[str, int] = {}
-    with ThreadPoolExecutor(max_workers=len(specs)) as executor:
-        futures: list[tuple[str, str, Future[tuple[int, str]]]] = [
-            (key, name, executor.submit(_run_buffered_check, name, argv, cwd=cwd))
-            for key, name, argv, cwd in specs
-        ]
-        for key, name, future in futures:
-            returncode, output = future.result()
-            results[key] = _emit_check(name, returncode, output)
-    return results
-
-
-def full_checks(
-    scratch: Path,
-    signin: Path | None,
-    *,
-    include_lint: bool = False,
-) -> dict[str, int]:
-    specs: list[tuple[str, str, list[str], Path]] = []
-    if include_lint:
-        specs.extend(
-            [
-                (
-                    "ruff",
-                    "Ruff lint",
-                    [sys.executable, "-m", "ruff", "check", "."],
-                    ROOT,
-                ),
-                (
-                    "format",
-                    "Ruff format",
-                    [sys.executable, "-m", "ruff", "format", "--check", "."],
-                    ROOT,
-                ),
-            ]
-        )
+def full_checks(scratch: Path, signin: Path | None) -> dict[str, int]:
+    tasks: list[tuple[str, str, list[str], Path]] = []
     if signin is not None:
-        specs.append(("signin-tests", "sign-in tests", ["npm", "test"], signin))
-    specs.extend(
+        tasks.append(("signin-tests", "sign-in tests", ["npm", "test"], signin))
+    tasks.extend(
         [
-            ("pytest", "pytest", [sys.executable, "-m", "pytest"], ROOT),
+            (
+                "pytest",
+                "pytest",
+                [sys.executable, "-m", "pytest", "-n", "auto", "--dist=worksteal"],
+                ROOT,
+            ),
             (
                 "mypy",
                 "mypy",
@@ -341,7 +286,24 @@ def full_checks(
             ),
         ]
     )
-    return _run_parallel_checks(specs)
+    checks: dict[str, int] = {}
+    with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+        futures = {
+            key: (label, executor.submit(run_captured_check, label, argv, cwd=cwd))
+            for key, label, argv, cwd in tasks
+        }
+        for key, (label, future) in futures.items():
+            code, output = future.result()
+            print(f"Checking {label}", file=sys.stderr, flush=True)
+            if output:
+                print(
+                    output,
+                    end="" if output.endswith("\n") else "\n",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            checks[key] = code
+    return checks
 
 
 def main() -> int:
@@ -386,65 +348,37 @@ def main() -> int:
             scratch = Path(temporary).resolve()
             signin = None
             checks: dict[str, int] = {}
-            needs_js = needs_javascript_parser(ROOT, tracked, changed)
-            package = scratch / "chatgpt-signin"
-            signin_future: Future[tuple[int, str]] | None = None
-            with ThreadPoolExecutor(max_workers=len(feature_map.flows) + 2) as executor:
-                if needs_js:
-                    checks["signin-dependencies"] = install_signin(package)
-                    if checks["signin-dependencies"] == 0:
-                        signin = package
-                elif args.full:
-                    signin_future = executor.submit(_install_signin_buffered, package)
-                violations_future = executor.submit(
-                    check_repository, ROOT, base, tracked, changed, signin
-                )
+            if args.full or needs_javascript_parser(ROOT, tracked, changed):
+                package = scratch / "chatgpt-signin"
+                checks["signin-dependencies"] = install_signin(package)
+                if checks["signin-dependencies"] == 0:
+                    signin = package
+            violations = check_repository(ROOT, base, tracked, changed, signin)
+            proof["repository_rules"] = violations
+            with ThreadPoolExecutor(
+                max_workers=min(8, len(feature_map.flows))
+            ) as executor:
                 flow_futures = {
                     name: executor.submit(run_flow, name, flow, scratch)
                     for name, flow in feature_map.flows.items()
                 }
-                violations = violations_future.result()
-                flows = {name: future.result() for name, future in flow_futures.items()}
-                if signin_future is not None:
-                    returncode, output = signin_future.result()
-                    checks["signin-dependencies"] = _emit_check(
-                        "sign-in dependencies", returncode, output
-                    )
-                    if returncode == 0:
-                        signin = package
-            proof["repository_rules"] = violations
+                flows = {
+                    name: flow_futures[name].result() for name in feature_map.flows
+                }
             proof["flows"] = flows
             checks["whitespace"] = local_check(
                 "Git whitespace", ["git", "diff", "--check", base]
             )
-            if args.full:
-                checks.update(full_checks(scratch, signin, include_lint=True))
-            elif args.docs_only:
-                checks.update(
-                    _run_parallel_checks(
-                        [
-                            (
-                                "ruff",
-                                "Ruff lint",
-                                [sys.executable, "-m", "ruff", "check", "."],
-                                ROOT,
-                            ),
-                            (
-                                "format",
-                                "Ruff format",
-                                [
-                                    sys.executable,
-                                    "-m",
-                                    "ruff",
-                                    "format",
-                                    "--check",
-                                    ".",
-                                ],
-                                ROOT,
-                            ),
-                        ]
-                    )
+            if args.full or args.docs_only:
+                checks["ruff"] = local_check(
+                    "Ruff lint", [sys.executable, "-m", "ruff", "check", "."]
                 )
+                checks["format"] = local_check(
+                    "Ruff format",
+                    [sys.executable, "-m", "ruff", "format", "--check", "."],
+                )
+            if args.full:
+                checks.update(full_checks(scratch, signin))
             checks["tracked_tree_unchanged"] = int(git(ROOT, *tracked_diff) != before)
             proof["checks"] = checks
         proof["scratch_removed"] = not scratch.exists()

@@ -32,7 +32,7 @@ exclude = ["/tools/chatgpt-signin/node_modules", "/tools/chatgpt-signin/dist"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["-n", "auto", "--dist=loadscope"]
+addopts = ["-n", "auto", "--dist=worksteal"]
 
 [tool.ruff]
 target-version = "py314"
