@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
@@ -408,16 +408,19 @@ def verify_inline_trace(
     config: WorkerConfiguration | None,
 ) -> str:
     """Check raw tool actions as well as the exact request and terminal reply."""
+    digest = hashlib.sha256()
+
+    def iter_rows() -> Iterator[dict[str, Any]]:
+        with Path(thread["path"]).open("rb") as stream:
+            for line in stream:
+                digest.update(line)
+                yield json.loads(line, object_pairs_hook=_unique_object)
+
     try:
-        raw = Path(thread["path"]).read_bytes()
-        rows = [
-            json.loads(line, object_pairs_hook=_unique_object)
-            for line in raw.splitlines()
-        ]
-        _verify_trace(rows, thread, turn, prompt_sha256, answer, config)
+        _verify_trace(iter_rows(), thread, turn, prompt_sha256, answer, config)
     except (OSError, KeyError, TypeError, AttributeError, IndexError) as error:
         raise ValueError("native planner trace is missing or inconsistent") from error
-    return hashlib.sha256(raw).hexdigest()
+    return digest.hexdigest()
 
 
 def _environment_receipt(text: str, config: WorkerConfiguration) -> dict[str, str]:
@@ -436,7 +439,7 @@ def _environment_receipt(text: str, config: WorkerConfiguration) -> dict[str, st
 
 
 def _verify_trace(
-    rows: list[dict[str, Any]],
+    rows: Iterable[dict[str, Any]],
     thread: dict[str, Any],
     turn: dict[str, Any],
     prompt_sha256: str,

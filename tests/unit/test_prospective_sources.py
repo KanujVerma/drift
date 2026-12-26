@@ -1511,3 +1511,51 @@ def test_cent_conversion_ignores_caller_decimal_context() -> None:
 
     with localcontext(Context(prec=1)):
         assert cents("102.225") == "102.23"
+
+
+def test_sec_facts_pair_matches_separate_latest_and_full_calls() -> None:
+    from drift.prospective.collect import _sec_facts_pair, sec_facts
+
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {
+                                "end": "2025-12-31",
+                                "filed": "2026-01-30",
+                                "form": "10-K",
+                                "val": 100,
+                            },
+                            {
+                                "end": "2026-03-31",
+                                "filed": "2026-04-30",
+                                "form": "10-Q",
+                                "val": 120,
+                            },
+                            {
+                                "end": "2026-06-30",
+                                "filed": "2026-07-30",
+                                "form": "10-Q",
+                                "val": 140,
+                            },
+                        ],
+                        "EUR": [
+                            {
+                                "end": "2026-06-30",
+                                "filed": "2026-07-30",
+                                "form": "10-Q",
+                                "val": 130,
+                            }
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    latest, full = _sec_facts_pair("TEST", payload)
+    assert latest == sec_facts("TEST", payload)
+    assert full == sec_facts("TEST", payload, full=True)
+    assert len(latest) == 2
+    assert len(full) == 4

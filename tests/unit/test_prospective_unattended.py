@@ -986,3 +986,32 @@ def test_worker_prefers_pinned_release_and_refuses_changed_bytes(
     pinned.write_bytes(b"unqualified")
     with pytest.raises(ValueError, match="qualified standalone Codex binary"):
         native_worker.configuration(tmp_path, uuid7(), b"")
+
+
+def test_verify_inline_trace_streaming_matches_sha256_and_rejects_duplicates(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    trace = tmp_path / "trace.jsonl"
+    content = b'{"a":1,"a":2}\n'
+    trace.write_bytes(content)
+    with pytest.raises(ValueError, match="duplicate JSON field"):
+        native_worker.verify_inline_trace(
+            {"path": str(trace), "id": "t", "modelProvider": "openai"},
+            {"id": "turn"},
+            "0" * 64,
+            "ans",
+            None,
+        )
+
+    assert hashlib.sha256(content).hexdigest() != "0" * 64
+    trace.write_bytes(b"")
+    with pytest.raises(ValueError, match="incomplete"):
+        native_worker.verify_inline_trace(
+            {"path": str(trace), "id": "t", "modelProvider": "openai"},
+            {"id": "turn"},
+            "0" * 64,
+            "ans",
+            None,
+        )
