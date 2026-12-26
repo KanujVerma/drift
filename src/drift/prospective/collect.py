@@ -347,17 +347,19 @@ def sec_filings(symbol: str, payload: object) -> tuple[Filing, ...]:
     return tuple(rows[:12])
 
 
-def sec_facts(symbol: str, payload: object, *, full: bool = False) -> tuple[Fact, ...]:
-    """Latest revenue and diluted EPS rows. Ambiguous rows are kept and labeled."""
+def _sec_facts_pair(
+    symbol: str, payload: object
+) -> tuple[tuple[Fact, ...], tuple[Fact, ...]]:
     if not isinstance(payload, dict):
-        return ()
+        return (), ()
     facts = payload.get("facts")
     if not isinstance(facts, dict):
-        return ()
+        return (), ()
     gaap = facts.get("us-gaap")
     if not isinstance(gaap, dict):
-        return ()
-    chosen: list[Fact] = []
+        return (), ()
+    latest_chosen: list[Fact] = []
+    full_chosen: list[Fact] = []
     for concept in (
         "RevenueFromContractWithCustomerExcludingAssessedTax",
         "Revenues",
@@ -370,6 +372,7 @@ def sec_facts(symbol: str, payload: object, *, full: bool = False) -> tuple[Fact
         units = block.get("units")
         if not isinstance(units, dict):
             continue
+        latest_taken = False
         for unit, rows in units.items():
             if not isinstance(unit, str) or not isinstance(rows, list):
                 continue
@@ -406,18 +409,26 @@ def sec_facts(symbol: str, payload: object, *, full: bool = False) -> tuple[Fact
                         else None,
                     )
                 )
-            # Keep complete latest period groups so duplicates cannot crowd a
-            # conflicting value out of the screen before it is checked.
-            keys = list(dict.fromkeys((f.end, f.start, f.filed) for f in candidates))
-            latest = set(keys[-2:])
-            chosen.extend(
-                dict.fromkeys(
-                    f for f in candidates if full or (f.end, f.start, f.filed) in latest
+            full_chosen.extend(dict.fromkeys(candidates))
+            if not latest_taken:
+                keys = list(
+                    dict.fromkeys((f.end, f.start, f.filed) for f in candidates)
                 )
-            )
-            if candidates and not full:
-                break
-    return tuple(chosen)
+                latest = set(keys[-2:])
+                latest_chosen.extend(
+                    dict.fromkeys(
+                        f for f in candidates if (f.end, f.start, f.filed) in latest
+                    )
+                )
+                if candidates:
+                    latest_taken = True
+    return tuple(latest_chosen), tuple(full_chosen)
+
+
+def sec_facts(symbol: str, payload: object, *, full: bool = False) -> tuple[Fact, ...]:
+    """Latest revenue and diluted EPS rows. Ambiguous rows are kept and labeled."""
+    latest_facts, full_facts = _sec_facts_pair(symbol, payload)
+    return full_facts if full else latest_facts
 
 
 def rss_headlines(
@@ -912,12 +923,13 @@ def collect_live(
         if error is not None:
             gaps.append(f"{symbol} companyfacts: {error}")
         else:
-            found_facts = sec_facts(symbol, company)
+            found_facts, full_facts = _sec_facts_pair(symbol, company)
             if not found_facts:
                 gaps.append(f"{symbol} companyfacts: no revenue or EPS rows")
             facts.extend(found_facts)
-            dispute_facts.extend(sec_facts(symbol, company, full=True))
+            dispute_facts.extend(full_facts)
             sources.append(f"sec-companyfacts:{symbol}")
+        del company
         rss_url = (
             "https://feeds.finance.yahoo.com/rss/2.0/headline?s="
             f"{urllib.parse.quote(symbol)}&region=US&lang=en-US"
