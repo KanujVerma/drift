@@ -992,6 +992,8 @@ def test_verify_inline_trace_streaming_matches_sha256_and_rejects_duplicates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import hashlib
+    import json
+    from collections.abc import Iterable
 
     trace = tmp_path / "trace.jsonl"
     content = b'{"a":1,"a":2}\n'
@@ -1015,42 +1017,33 @@ def test_verify_inline_trace_streaming_matches_sha256_and_rejects_duplicates(
             None,
         )
 
-    trace.write_bytes(b"\xff\xfe\n")
-    with pytest.raises(ValueError):
-        native_worker.verify_inline_trace(
-            {"path": str(trace), "id": "t", "modelProvider": "openai"},
-            {"id": "turn"},
-            "0" * 64,
-            "ans",
-            None,
-        )
+    seen_rows: list[dict[str, object]] = []
 
-    trace.write_bytes(b'{"a":1}\n{bad}\n')
-    with pytest.raises(ValueError):
-        native_worker.verify_inline_trace(
-            {"path": str(trace), "id": "t", "modelProvider": "openai"},
-            {"id": "turn"},
-            "0" * 64,
-            "ans",
-            None,
-        )
-
-    trace.write_bytes(b'{"a":1}\n\n')
-    with pytest.raises(ValueError):
-        native_worker.verify_inline_trace(
-            {"path": str(trace), "id": "t", "modelProvider": "openai"},
-            {"id": "turn"},
-            "0" * 64,
-            "ans",
-            None,
-        )
-
-    seen_rows: list[dict[str, Any]] = []
-
-    def consume_rows(rows: Any, *_args: object) -> None:
+    def consume_rows(rows: Iterable[dict[str, object]], *_args: object) -> None:
         seen_rows.extend(rows)
 
     monkeypatch.setattr(native_worker, "_verify_trace", consume_rows)
+    trace.write_bytes(b"\x80\n")
+    with pytest.raises(UnicodeDecodeError):
+        native_worker.verify_inline_trace(
+            {"path": str(trace), "id": "t", "modelProvider": "openai"},
+            {"id": "turn"},
+            "0" * 64,
+            "ans",
+            None,
+        )
+
+    for bad_payload in (b'{"a":1}\n{bad}\n', b'{"a":1}\n\n'):
+        trace.write_bytes(bad_payload)
+        with pytest.raises(json.JSONDecodeError):
+            native_worker.verify_inline_trace(
+                {"path": str(trace), "id": "t", "modelProvider": "openai"},
+                {"id": "turn"},
+                "0" * 64,
+                "ans",
+                None,
+            )
+
     for payload in (
         b'{"a":1}\n{"b":2}\n',
         b'{"a":1}\n{"b":2}',
