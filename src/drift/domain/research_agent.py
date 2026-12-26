@@ -46,34 +46,32 @@ class ProposalValidationStatus(StrEnum):
     REJECTED_INSUFFICIENT_CRITERIA = "rejected_insufficient_criteria"
 
 
+def _hash_excluding(unsigned: Mapping[str, Any], field: str) -> SHA256Hash:
+    d = dict(unsigned)
+    d.pop(field, None)
+    return content_hash(d)
+
+
 def compute_context_packet_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     """Compute deterministic SHA-256 hash for a ResearchContextPacketV1."""
-    d = dict(unsigned)
-    d.pop("context_hash", None)
-    return content_hash(d)
+    return _hash_excluding(unsigned, "context_hash")
 
 
 def compute_hypothesis_proposal_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     """Compute deterministic SHA-256 hash for a HypothesisProposalV1."""
-    d = dict(unsigned)
-    d.pop("proposal_hash", None)
-    return content_hash(d)
+    return _hash_excluding(unsigned, "proposal_hash")
 
 
 def compute_experiment_specification_proposal_hash(
     unsigned: Mapping[str, Any],
 ) -> SHA256Hash:
     """Compute deterministic SHA-256 hash for an ExperimentSpecificationProposalV1."""
-    d = dict(unsigned)
-    d.pop("specification_hash", None)
-    return content_hash(d)
+    return _hash_excluding(unsigned, "specification_hash")
 
 
 def compute_proposal_validation_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     """Compute deterministic SHA-256 hash for a ProposalValidationResultV1."""
-    d = dict(unsigned)
-    d.pop("validation_hash", None)
-    return content_hash(d)
+    return _hash_excluding(unsigned, "validation_hash")
 
 
 class ResearchContextPacketV1(FrozenModel):

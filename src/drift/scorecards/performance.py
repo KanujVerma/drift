@@ -32,10 +32,18 @@ from drift.domain.scorecards import (
 )
 
 FOUR_PLACES = Decimal("0.0001")
-SIX_PLACES = Decimal("0.000001")
 ZERO = Decimal("0")
 ONE = Decimal("1")
 TWO = Decimal("2")
+
+
+def _extract_navs(
+    equity_series: Sequence[Decimal | SessionEquityPointV1],
+) -> list[Decimal]:
+    return [
+        item.net_asset_value if isinstance(item, SessionEquityPointV1) else item
+        for item in equity_series
+    ]
 
 
 def _quantize_decimal(val: Decimal, precision: Decimal = FOUR_PLACES) -> Decimal:
@@ -58,12 +66,7 @@ def compute_return_and_risk(
     if not equity_series or initial_nav <= ZERO:
         return (ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO)
 
-    navs: list[Decimal] = []
-    for item in equity_series:
-        if isinstance(item, SessionEquityPointV1):
-            navs.append(item.net_asset_value)
-        else:
-            navs.append(item)
+    navs = _extract_navs(equity_series)
 
     t = len(navs)
     ending_nav = navs[-1]
@@ -164,12 +167,7 @@ def compute_drawdown_profile(
             is_recovered=True,
         )
 
-    navs: list[Decimal] = []
-    for item in equity_series:
-        if isinstance(item, SessionEquityPointV1):
-            navs.append(item.net_asset_value)
-        else:
-            navs.append(item)
+    navs = _extract_navs(equity_series)
 
     hwm = initial_nav
     mdd = ZERO
@@ -223,9 +221,7 @@ def compute_drawdown_profile(
         peak_to_trough = 0
         recovery_sessions = 0
 
-    current_dd = (navs[-1] - hwm) / hwm if hwm > ZERO else ZERO
-    if current_dd > ZERO:
-        current_dd = ZERO
+    current_dd = (navs[-1] - hwm) / hwm
 
     return DrawdownProfileV1(
         maximum_drawdown=_quantize_decimal(mdd),

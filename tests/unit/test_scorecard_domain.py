@@ -2,17 +2,13 @@
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
 from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
+from scorecard_test_support import make_run_identity_v2
 
 from drift.domain.economic_common import ActionKind
-from drift.domain.evaluator_bundles import (
-    EvaluationRunIdentityV2,
-    evaluation_run_identity_v2_hash,
-)
 from drift.domain.evaluator_results import (
     ExcludedDisposalV1,
     RealizedPnLCompletenessV1,
@@ -40,27 +36,6 @@ SCORECARD_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd01")
 SCORECARD_ID_2 = UUID("018f3a5b-6c7d-7890-8123-456789abcd02")
 COMPOSITE_ID = UUID("018f3a5b-6c7d-7890-8123-456789abcd03")
 CREATED_AT = datetime(2026, 1, 15, 21, 0, 0, tzinfo=UTC)
-
-
-def make_run_identity_v2(**overrides: Any) -> EvaluationRunIdentityV2:
-    fields = {
-        "strategy_hash": "a" * 64,
-        "strategy_parameters_hash": "b" * 64,
-        "protocol_hash": "c" * 64,
-        "cost_model_hash": "d" * 64,
-        "admission_hash": "e" * 64,
-        "bundle_hash": "f" * 64,
-        "evaluator_evidence_hash": "1" * 64,
-        "code_version_hash": "2" * 64,
-        "environment_closure_hash": "3" * 64,
-        "run_identity_hash": "0" * 64,
-        **overrides,
-    }
-    draft = EvaluationRunIdentityV2.model_construct(schema_version="2", **fields)
-    expected = evaluation_run_identity_v2_hash(draft)
-    return EvaluationRunIdentityV2.model_validate(
-        {**fields, "run_identity_hash": expected}
-    )
 
 
 def make_sample_ic_summary() -> InformationCoefficientSummaryV1:

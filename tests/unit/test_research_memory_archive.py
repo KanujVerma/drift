@@ -172,3 +172,39 @@ def test_archive_falsified_hypotheses_and_postmortems(tmp_path: Path) -> None:
 
     assert archive.get_postmortems_by_category(FailureCategory.NEGATIVE_ALPHA) == []
     assert len(archive.get_postmortems()) == 2
+
+
+def test_archive_parameter_search_frontier_and_tags_error(tmp_path: Path) -> None:
+    import pytest
+
+    from drift.domain.research_memory import build_parameter_search_space
+
+    ledger = SQLiteLedger(tmp_path / "archive.sqlite3")
+    recorder = ResearchMemoryRecorder(ledger)
+    space = build_parameter_search_space(
+        search_space_id=UUID("018f3a5b-6c7d-7890-8123-456789abcd09"),
+        strategy_type="b4_momentum",
+        dimension_names=("formation_sessions", "skip_sessions"),
+        created_at=TIMESTAMP,
+    )
+    recorder.record_parameter_search_space(space)
+
+    archive = ResearchMemoryArchive(ledger)
+    assert archive.get_parameter_search_frontier("b4_momentum") == [space]
+    assert archive.get_parameter_search_frontier("b5_low_volatility") == []
+    with pytest.raises(NotImplementedError, match="tags filtering"):
+        archive.find_falsified_hypotheses(tags=("momentum",))
+
+
+def test_research_memory_exception_hierarchy() -> None:
+    import drift.memory as memory
+    import drift.memory.hypothesis as hypothesis
+    import drift.memory.recorder as recorder
+
+    assert issubclass(memory.HypothesisNotFoundError, memory.ResearchMemoryError)
+    assert issubclass(memory.InvalidStateTransitionError, memory.ResearchMemoryError)
+    assert (
+        hypothesis.ResearchMemoryError
+        is memory.ResearchMemoryError
+        is recorder.ResearchMemoryError
+    )

@@ -173,17 +173,7 @@ def perform_daily(
     supplied = proposals or {}
     if deciding:
         for name, path in supplied.items():
-            recorded[name] = _apply_saved_review(
-                state, role, name, path, collection, as_of
-            )
-            outcome = recorded[name]
-            if role == "observation" and isinstance(outcome, dict):
-                proposal_id = outcome.get("proposal_id")
-                if isinstance(proposal_id, str):
-                    ledger = SQLiteLedger(root / f"{name}.sqlite", create_schema=False)
-                    for event in verified_events_cached(ledger):
-                        if event.deduplication_key == f"prospective-seal:{proposal_id}":
-                            as_of = max(as_of, event.timestamp)
+            recorded[name] = _apply_saved_review(state, role, name, path, as_of)
     else:
         recorded = dict.fromkeys(supplied, "not_a_decision_session")
     ingested = ingest_new(state, role, collection)
@@ -492,6 +482,80 @@ def pending_observation_reviews(state: Path) -> list[str]:
     return pending
 
 
+def _price_feed_labels(
+    items: tuple[EvidenceItem, ...] | list[EvidenceItem],
+) -> set[str]:
+    return {
+        _price_feed_label(item.source_label) for item in items if item.price is not None
+    }
+
+
+def _direct_request_events(
+    events: tuple[AuditEvent, ...], identifier: str, review_hash: str
+) -> tuple[list[AuditEvent], list[AuditEvent]]:
+    attempt_key = f"prospective-request-attempt:{identifier}"
+    attempts = [
+        event
+        for event in events
+        if event.deduplication_key == attempt_key
+        or (
+            event.event_type == PROSPECTIVE_REQUEST_ATTEMPT
+            and (
+                thaw(event.payload).get("proposal_id") == identifier
+                or thaw(event.payload).get("review_hash") == review_hash
+            )
+        )
+    ]
+    completion_key = f"prospective-request-completion:{identifier}"
+    attempt_hashes = {event.event_hash for event in attempts}
+    completions = [
+        event
+        for event in events
+        if event.deduplication_key == completion_key
+        or (
+            event.event_type == PROSPECTIVE_REQUEST_COMPLETION
+            and (
+                thaw(event.payload).get("proposal_id") == identifier
+                or thaw(event.payload).get("review_hash") == review_hash
+                or thaw(event.payload).get("attempt_hash") in attempt_hashes
+            )
+        )
+    ]
+    return attempts, completions
+
+
+def _review_artifact_files(
+    context: dict[str, Json], prompt: str, receipt: dict[str, Json]
+) -> dict[str, str]:
+    return {
+        "context.json": json.dumps(context, indent=2, sort_keys=True),
+        "prompt.txt": prompt,
+        "receipt.json": json.dumps(receipt, indent=2, sort_keys=True),
+    }
+
+
+def _saved_context_rows(context: dict[str, Json]) -> dict[str, dict[str, Json]]:
+    rows: dict[str, dict[str, Json]] = {}
+    for section, id_key in (("evidence", "evidence_id"), ("decisions", "outcome_id")):
+        section_rows = context.get(section)
+        if isinstance(section_rows, list):
+            for row in section_rows:
+                if isinstance(row, dict) and isinstance(row.get(id_key), str):
+                    rows[str(row[id_key])] = row
+    return rows
+
+
+def _require_stage_session(
+    events: tuple[AuditEvent, ...], review: AuditEvent, now: datetime
+) -> None:
+    if (
+        now < max(e.timestamp for e in events)
+        or observation_date(now) != observation_date(review.timestamp)
+        or submission_is_late(review.timestamp, now)
+    ):
+        raise ValueError("stage is outside the review session")
+
+
 @serialized
 def stored_price_feed(state: Path, role: str) -> Literal["sip", "iex"] | None:
     """Read the one feed already present in the books before any new download."""
@@ -503,11 +567,7 @@ def stored_price_feed(state: Path, role: str) -> Literal["sip", "iex"] | None:
             continue
         ledger = SQLiteLedger(path, create_schema=False)
         packet = packet_through(verified_events_cached(ledger))
-        labels.update(
-            _price_feed_label(item.source_label)
-            for item in packet.evidence
-            if item.price is not None
-        )
+        labels.update(_price_feed_labels(packet.evidence))
     if len(labels) > 1:
         raise ValueError("the books contain incompatible price feeds")
     if labels == {"alpaca-bars-v2-sip-raw"}:
@@ -532,11 +592,7 @@ def _validate_opening_feed(packet: ResearchPacket) -> None:
     window = active_window()
     if window is None or window.mode != "single-sol":
         return
-    feeds = {
-        _price_feed_label(item.source_label)
-        for item in packet.evidence
-        if item.price is not None
-    }
+    feeds = _price_feed_labels(packet.evidence)
     if len(feeds) != 1 or not any(
         item.kind == "observation"
         and item.price_role == "close"
@@ -715,34 +771,9 @@ def _rejection_stage_provenance_matches(
     if not isinstance(identifier, str):
         return False
     stage_data = thaw(stage.payload)
-    attempts = [
-        e
-        for e in events
-        if e.deduplication_key == f"prospective-request-attempt:{identifier}"
-        or (
-            e.event_type == PROSPECTIVE_REQUEST_ATTEMPT
-            and (
-                thaw(e.payload).get("proposal_id") == identifier
-                or thaw(e.payload).get("review_hash") == review.event_hash
-            )
-        )
-    ]
-    completions = [
-        e
-        for e in events
-        if e.deduplication_key == f"prospective-request-completion:{identifier}"
-        or (
-            e.event_type == PROSPECTIVE_REQUEST_COMPLETION
-            and (
-                thaw(e.payload).get("proposal_id") == identifier
-                or thaw(e.payload).get("review_hash") == review.event_hash
-                or any(
-                    thaw(e.payload).get("attempt_hash") == a.event_hash
-                    for a in attempts
-                )
-            )
-        )
-    ]
+    attempts, completions = _direct_request_events(
+        events, identifier, review.event_hash
+    )
     if not attempts and not completions:
         return (
             "completion_hash" not in stage_data and "runtime_evidence" not in stage_data
@@ -1107,6 +1138,7 @@ def _complete_interrupted_review_pair(state: Path, pending: list[str]) -> None:
         proposal_id=proposal_id,
         as_of=cutoff.isoformat(),
         context_path=str(context_path),
+        comparison_claims=True,
     )
     _packet, _rules, _ph, _mh, book_id, _kernel = replay(other_events)
     event = append_manager_event(
@@ -1181,11 +1213,7 @@ def _restore_review_files(folder: Path, name: str, event: AuditEvent) -> None:
         "proposal_id": identifier,
     }
     _archive_review(folder, identifier, context, prompt, receipt)
-    desired = {
-        "context.json": json.dumps(context, indent=2, sort_keys=True),
-        "prompt.txt": prompt,
-        "receipt.json": json.dumps(receipt, indent=2, sort_keys=True),
-    }
+    desired = _review_artifact_files(context, prompt, receipt)
     ledger = SQLiteLedger(folder.parent / f"{name}.sqlite", create_schema=False)
     events = verified_events_cached(ledger)
     resolved = set(_execution_barriers(ledger, event.timestamp)) | _resolved_review_ids(
@@ -1215,11 +1243,9 @@ def _restore_review_files(folder: Path, name: str, event: AuditEvent) -> None:
             "model_identity": identity,
             "proposal_id": old_id,
         }
-        for key, value in {
-            "context.json": json.dumps(old_context, indent=2, sort_keys=True),
-            "prompt.txt": old_prompt,
-            "receipt.json": json.dumps(old_receipt, indent=2, sort_keys=True),
-        }.items():
+        for key, value in _review_artifact_files(
+            old_context, old_prompt, old_receipt
+        ).items():
             allowed[key].add(value)
     # Validate all current files before replacing any. A partially written JSON
     # artifact is preserved separately; valid unknown content is never replaced.
@@ -1285,11 +1311,7 @@ def _archive_review(
         raise ValueError("invalid review identifier") from error
     root = folder / "reviews" / identifier
     root.mkdir(parents=True, exist_ok=True)
-    files = {
-        "context.json": json.dumps(context, indent=2, sort_keys=True),
-        "prompt.txt": prompt,
-        "receipt.json": json.dumps(receipt, indent=2, sort_keys=True),
-    }
+    files = _review_artifact_files(context, prompt, receipt)
     for name, body in files.items():
         _atomic_write(root / name, body, immutable=True)
 
@@ -1319,11 +1341,7 @@ def ingest_new(state: Path, role: str, collection: Collection) -> dict[str, obje
     root = book_dir(state, role)
     _refuse_legacy_writes(root)
     results: dict[str, object] = {}
-    incoming = {
-        _price_feed_label(item.source_label)
-        for item in new_items(set(), collection)
-        if item.price is not None
-    }
+    incoming = _price_feed_labels(new_items(set(), collection))
     if len(incoming) > 1:
         raise ValueError("collection contains more than one price feed")
     for name in active_models():
@@ -1332,11 +1350,7 @@ def ingest_new(state: Path, role: str, collection: Collection) -> dict[str, obje
             continue
         ledger = SQLiteLedger(path, create_schema=False)
         packet = packet_through(verified_events_cached(ledger))
-        stored = {
-            _price_feed_label(item.source_label)
-            for item in packet.evidence
-            if item.price is not None
-        }
+        stored = _price_feed_labels(packet.evidence)
         if len(stored) > 1 or (incoming and stored and incoming != stored):
             raise ValueError(f"{name} price feed differs from the collection")
     for name in active_models():
@@ -1505,57 +1519,37 @@ def export_contexts(state: Path, role: str, as_of: datetime) -> dict[str, str]:
             if not isinstance(receipt, dict) or not isinstance(
                 receipt.get("proposal_id"), str
             ):
-                if pending is None:
-                    raise ValueError(f"{name} review receipt is invalid")
-            else:
-                outcome_id = f"outcome:{receipt['proposal_id']}"
-                if outcome_id not in completed:
-                    written[name] = str(context_path)
-                    continue
-        if pending is not None:
-            event, payload = pending
-            saved_context = payload.get("context")
-            saved_id = payload.get("proposal_id")
-            if (
-                not isinstance(saved_context, dict)
-                or not isinstance(saved_id, str)
-                or payload.get("model_identity") != identity
-            ):
-                raise ValueError(f"{name} saved review is invalid")
-            context = saved_context
-            proposal_id = saved_id
-            review_as_of = event.timestamp
-        else:
-            proposal_id = str(
-                deterministic_memory_uuid7(
-                    f"prospective-v02:{role}:{name}:{as_of.isoformat()}"
-                )
+                raise ValueError(f"{name} review receipt is invalid")
+            outcome_id = f"outcome:{receipt['proposal_id']}"
+            if outcome_id not in completed:
+                written[name] = str(context_path)
+                continue
+        proposal_id = str(
+            deterministic_memory_uuid7(
+                f"prospective-v02:{role}:{name}:{as_of.isoformat()}"
             )
-            from drift.prospective.discovery import review_context
+        )
+        from drift.prospective.discovery import review_context
 
-            if not isinstance(context, dict):
-                raise ValueError("book context is not an object")
-            from drift.prospective.suggestions import visible_suggestions
+        if not isinstance(context, dict):
+            raise ValueError("book context is not an object")
+        from drift.prospective.suggestions import visible_suggestions
 
-            context["external_suggestions"] = cast(
-                Json, visible_suggestions(state, as_of)
-            )
-            context = cast(
-                Json, review_context(cast(dict[str, object], context), as_of)
-            )
+        context["external_suggestions"] = cast(Json, visible_suggestions(state, as_of))
+        context = cast(Json, review_context(cast(dict[str, object], context), as_of))
         prompt = review_prompt(
             identity=identity,
             proposal_id=proposal_id,
             as_of=review_as_of.astimezone(UTC).isoformat(),
             context_path=str(context_path),
-            comparison_claims=role == "observation" and pending is None,
+            comparison_claims=role == "observation",
         )
         new_receipt: dict[str, Json] = {
             "as_of": review_as_of.astimezone(UTC).isoformat(),
             "model_identity": identity,
             "proposal_id": proposal_id,
         }
-        if role == "observation" and pending is None:
+        if role == "observation":
             if as_of < max(event.timestamp for event in events):
                 raise ValueError("review clock is before the latest ledger event")
             _packet, _rules, _ph, _mh, book_id, _kernel = replay(events)
@@ -1725,12 +1719,7 @@ def stage_proposal(state: Path, name: str, proposal_path: Path | None = None) ->
     activate_supervision(state, name)
     events = verified_events_cached(ledger)
     now = datetime.now(UTC)
-    if (
-        now < max(e.timestamp for e in events)
-        or observation_date(now) != observation_date(review.timestamp)
-        or submission_is_late(review.timestamp, now)
-    ):
-        raise ValueError("stage is outside the review session")
+    _require_stage_session(events, review, now)
     _packet, _rules, _ph, _mh, book_id, _kernel = replay(events)
     return append_manager_event(
         ledger,
@@ -1792,16 +1781,7 @@ def record_supervisor_review(
         context = thaw(review.payload).get("context") if review else None
         if not isinstance(context, dict):
             raise ValueError("saved review context is invalid")
-        rows: dict[str, dict[str, Json]] = {}
-        for section, id_key in (
-            ("evidence", "evidence_id"),
-            ("decisions", "outcome_id"),
-        ):
-            section_rows = context.get(section)
-            if isinstance(section_rows, list):
-                for row in section_rows:
-                    if isinstance(row, dict) and isinstance(row.get(id_key), str):
-                        rows[str(row[id_key])] = row
+        rows = _saved_context_rows(context)
         for evidence_id, judgment in citations.items():
             if (
                 not isinstance(judgment, dict)
@@ -2108,18 +2088,9 @@ def apply_proposal(
         raise ValueError("review is not bound to this book")
     review = reviews[0]
     attempt_key = f"prospective-request-attempt:{receipt_id}"
-    attempts = [
-        event
-        for event in events
-        if event.deduplication_key == attempt_key
-        or (
-            event.event_type == PROSPECTIVE_REQUEST_ATTEMPT
-            and (
-                thaw(event.payload).get("proposal_id") == receipt_id
-                or thaw(event.payload).get("review_hash") == review.event_hash
-            )
-        )
-    ]
+    attempts, completions = _direct_request_events(
+        events, receipt_id, review.event_hash
+    )
     if runtime_evidence is None and attempts:
         raise ValueError(
             "direct request attempted; resolve the review under supervision"
@@ -2148,19 +2119,6 @@ def apply_proposal(
         ):
             raise ValueError("direct runtime evidence does not match request attempt")
         completion_key = f"prospective-request-completion:{receipt_id}"
-        completions = [
-            event
-            for event in events
-            if event.deduplication_key == completion_key
-            or (
-                event.event_type == PROSPECTIVE_REQUEST_COMPLETION
-                and (
-                    thaw(event.payload).get("proposal_id") == receipt_id
-                    or thaw(event.payload).get("review_hash") == review.event_hash
-                    or thaw(event.payload).get("attempt_hash") == attempt.event_hash
-                )
-            )
-        ]
         if len(completions) != 1:
             raise ValueError("direct runtime evidence requires one request completion")
         completion = completions[0]
@@ -2195,15 +2153,7 @@ def apply_proposal(
         )
     ):
         raise ValueError("saved review context does not match the ledger")
-    visible: set[str] = set()
-    for key, id_key in (("evidence", "evidence_id"), ("decisions", "outcome_id")):
-        rows = saved_context.get(key)
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, dict):
-                    value = row.get(id_key)
-                    if isinstance(value, str):
-                        visible.add(value)
+    visible = set(_saved_context_rows(saved_context))
     if not set(proposal.evidence_ids) <= visible:
         raise ValueError("proposal cites evidence outside the saved review context")
     trusted = _execution_barriers(ledger, max(event.timestamp for event in events))
@@ -2622,7 +2572,6 @@ def review_prompt(
     proposal_id: str,
     as_of: str,
     context_path: str,
-    same_symbol_guidance: bool = False,
     exit_condition_guidance: bool = False,
     comparison_claims: bool = False,
 ) -> str:
@@ -2690,15 +2639,6 @@ def review_prompt(
             "and comparing cash without unsupported citations remains valid.",
             "",
         ]
-    if same_symbol_guidance:
-        lines.append(
-            "When proposing a buy or sell, every ID in evidence_ids must refer "
-            "to the proposed trade's own symbol. Do not list SPY or other "
-            "companies' evidence IDs for that trade. You may compare alternatives "
-            "when explaining allocation, but comparisons do not replace evidence "
-            "about the traded symbol. If the symbol-specific evidence is "
-            "insufficient, hold."
-        )
     if exit_condition_guidance:
         lines.append(
             "Recorded exit conditions are review signals, not automatic orders. "
@@ -2713,7 +2653,6 @@ def _apply_saved_review(
     role: str,
     name: str,
     proposal_path: Path,
-    collection: Collection,
     now: datetime,
 ) -> Json | str:
     """Apply the proposal for the receipt already on disk.
@@ -2729,19 +2668,8 @@ def _apply_saved_review(
     if not isinstance(receipt_as_of, str):
         return "missing_receipt"
     issued = datetime.fromisoformat(receipt_as_of)
-    del collection
     if submission_is_late(issued, now):
-        if role != "observation":
-            return "late_submission"
-        identifier = loaded.get("proposal_id") if isinstance(loaded, dict) else None
-        ledger = SQLiteLedger(
-            book_dir(state, role) / f"{name}.sqlite", create_schema=False
-        )
-        if not any(
-            event.deduplication_key == f"proposal:{identifier}"
-            for event in verified_events_cached(ledger)
-        ):
-            return "late_submission"
+        return "late_submission"
     return apply_proposal(state, role, name, proposal_path)
 
 

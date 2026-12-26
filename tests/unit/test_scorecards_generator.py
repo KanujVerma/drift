@@ -4,18 +4,18 @@ Covers M5-5 (Issue 197).
 """
 
 from collections.abc import Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
 from uuid import UUID
 
 import pytest
-
-from drift.domain.evaluator_bundles import (
-    EvaluationRunIdentityV2,
-    evaluation_run_identity_v2_hash,
+from scorecard_test_support import (
+    SESSION_KEY_1,
+    SESSION_KEY_2,
+    make_run_identity_v2,
 )
+
 from drift.domain.evaluator_results import (
     EvaluationSummaryMetricsV1,
     RealizedPnLCompletenessV1,
@@ -30,7 +30,6 @@ from drift.domain.scorecards import (
     StrategyScorecardV1,
     build_prediction_scorecard,
 )
-from drift.domain.sessions import SessionKeyV1
 from drift.ledger.sqlite import SQLiteLedger
 from drift.scorecards.generator import (
     ScorecardGeneratorHarness,
@@ -43,33 +42,6 @@ from drift.scorecards.predictive import (
 )
 
 CREATED_AT = datetime(2026, 1, 15, 21, 0, 0, tzinfo=UTC)
-SESSION_KEY_1 = SessionKeyV1(
-    mic="XNYS", session_scope="regular", local_date=date(2026, 1, 5)
-)
-SESSION_KEY_2 = SessionKeyV1(
-    mic="XNYS", session_scope="regular", local_date=date(2026, 1, 6)
-)
-
-
-def make_run_identity_v2(**overrides: Any) -> EvaluationRunIdentityV2:
-    fields = {
-        "strategy_hash": "a" * 64,
-        "strategy_parameters_hash": "b" * 64,
-        "protocol_hash": "c" * 64,
-        "cost_model_hash": "d" * 64,
-        "admission_hash": "e" * 64,
-        "bundle_hash": "f" * 64,
-        "evaluator_evidence_hash": "1" * 64,
-        "code_version_hash": "2" * 64,
-        "environment_closure_hash": "3" * 64,
-        "run_identity_hash": "0" * 64,
-        **overrides,
-    }
-    draft = EvaluationRunIdentityV2.model_construct(schema_version="2", **fields)
-    expected = evaluation_run_identity_v2_hash(draft)
-    return EvaluationRunIdentityV2.model_validate(
-        {**fields, "run_identity_hash": expected}
-    )
 
 
 def make_sample_evaluation_metrics() -> EvaluationSummaryMetricsV1:

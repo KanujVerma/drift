@@ -867,3 +867,59 @@ def test_whole_late_settlement_respects_trade_and_receipt_deadlines(
     assert [
         event for event in ledger.verified_events() if event.event_type == FILL
     ] == fills
+
+
+@pytest.mark.parametrize("kind", ["split", "invalidation"])
+def test_whole_context_invalidates_unadjusted_split_and_invalidated_execution(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    from drift.manager.service import PortfolioManager
+    from drift.prospective.whole import BOOK
+
+    state = open_book(tmp_path, capsys)
+    decided = START + timedelta(minutes=1)
+    stage = approve(state, capsys, decided, [("AAPL", "buy", 1)])
+    call(state, capsys, "resume-stage", stage, *clock(decided))
+    traded = decided + timedelta(minutes=1)
+    trade = alpaca_evidence("AAPL", traded.isoformat().replace("+00:00", "Z"), traded)
+    close_at = packet().sessions[0].closed_at
+    ingest(state, capsys, items=(trade,))
+    ingest(state, capsys, items=(evidence("AAPL", "close", close_at, price="102"),))
+    assert call(state, capsys, "settle", *clock(close_at))["report"]["cash"] == "9899"
+    manager = PortfolioManager.recover(state / BOOK)
+    mark_result = manager.mark(close_at)
+    assert isinstance(mark_result, dict) and mark_result["status"] == "marked", (
+        mark_result
+    )
+    marked = manager.context(close_at)
+    assert isinstance(marked, dict) and isinstance(marked["book"], dict)
+    assert marked["book"]["marked"] is True
+    assert marked["book"]["valuation"] == "marked"
+
+    notice_at = packet().sessions[1].opened_at
+    notice = (
+        evidence("AAPL", "research", notice_at).model_copy(
+            update={
+                "evidence_id": f"alpaca:split:AAPL:{notice_at.date()}",
+                "source_label": "alpaca-corporate-action",
+                "kind": "news",
+            }
+        )
+        if kind == "split"
+        else evidence("AAPL", "research", notice_at).model_copy(
+            update={
+                "evidence_id": f"alpaca:trade-invalid:{trade.evidence_id}:canceled",
+                "source_label": "alpaca-trade-invalidation",
+                "kind": "news",
+            }
+        )
+    )
+    ingest(state, capsys, items=(notice,))
+    invalidated = PortfolioManager.recover(state / BOOK).context(notice_at)
+    assert isinstance(invalidated, dict) and isinstance(invalidated["book"], dict)
+    book = invalidated["book"]
+    assert book["marked"] is False
+    assert book["valuation"] == "unavailable"
+    assert book["net_asset_value"] is None
+    expected = "unadjusted split affects AAPL" if kind == "split" else "invalidated"
+    assert expected in str(book["valuation_reason"])

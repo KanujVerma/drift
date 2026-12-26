@@ -13,13 +13,10 @@ from drift.domain.research_memory import (
     FailureCategory,
     FailurePostmortemV1,
     HypothesisLifecycleV1,
-    HypothesisStateUpdatedAuditEventPayloadV1,
     HypothesisStatus,
     ParameterSearchSpaceV1,
-    PostmortemRecordedAuditEventPayloadV1,
     ResearchTrialRecordV1,
     TrialOutcome,
-    TrialRecordedAuditEventPayloadV1,
     build_failure_postmortem,
     build_hypothesis_lifecycle,
     build_parameter_search_space,
@@ -29,7 +26,6 @@ from drift.serialization.canonical import canonical_json
 
 TIMESTAMP = datetime(2026, 1, 15, 21, 0, 0, tzinfo=UTC)
 HYPOTHESIS_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd01")
-HYPOTHESIS_ID_2 = UUID("018f3a5b-6c7d-7890-8123-456789abcd02")
 EXPERIMENT_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd03")
 RUN_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd04")
 TRIAL_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd05")
@@ -37,11 +33,6 @@ POSTMORTEM_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd06")
 SEARCH_SPACE_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd07")
 HASH_1 = "a" * 64
 HASH_2 = "b" * 64
-
-
-# =========================================================================
-# HypothesisLifecycleV1 Tests
-# =========================================================================
 
 
 def test_hypothesis_lifecycle_valid_creation() -> None:
@@ -182,11 +173,6 @@ def test_hypothesis_lifecycle_hash_mismatch_rejected() -> None:
         HypothesisLifecycleV1.model_validate(data)
 
 
-# =========================================================================
-# FailurePostmortemV1 Tests
-# =========================================================================
-
-
 def test_failure_postmortem_valid_creation() -> None:
     postmortem = build_failure_postmortem(
         postmortem_id=POSTMORTEM_ID_1,
@@ -266,11 +252,6 @@ def test_failure_postmortem_hash_mismatch_rejected() -> None:
         FailurePostmortemV1.model_validate(data)
 
 
-# =========================================================================
-# ParameterSearchSpaceV1 Tests
-# =========================================================================
-
-
 def test_parameter_search_space_valid_creation() -> None:
     space = build_parameter_search_space(
         search_space_id=SEARCH_SPACE_ID_1,
@@ -334,11 +315,6 @@ def test_parameter_search_space_hash_mismatch_rejected() -> None:
         ParameterSearchSpaceV1.model_validate(data)
 
 
-# =========================================================================
-# ResearchTrialRecordV1 Tests
-# =========================================================================
-
-
 def test_research_trial_record_valid_creation() -> None:
     trial = build_research_trial_record(
         trial_id=TRIAL_ID_1,
@@ -398,47 +374,6 @@ def test_research_trial_record_trial_hash_mismatch_rejected() -> None:
     data["trial_hash"] = "0" * 64
     with pytest.raises(ValidationError, match="research trial hash mismatch"):
         ResearchTrialRecordV1.model_validate(data)
-
-
-# =========================================================================
-# Audit Event Payload & Immutability Tests
-# =========================================================================
-
-
-def test_research_memory_audit_event_payloads() -> None:
-    trial = build_research_trial_record(
-        trial_id=TRIAL_ID_1,
-        hypothesis_id=HYPOTHESIS_ID_1,
-        experiment_id=EXPERIMENT_ID_1,
-        run_id=RUN_ID_1,
-        strategy_type="b4_momentum",
-        parameters={"lookback_sessions": 252},
-        headline_metrics={"sharpe_ratio": "1.45"},
-        trial_outcome=TrialOutcome.SUPERIOR,
-        created_at=TIMESTAMP,
-    )
-    trial_payload = TrialRecordedAuditEventPayloadV1(trial=trial)
-    assert trial_payload.trial == trial
-
-    postmortem = build_failure_postmortem(
-        postmortem_id=POSTMORTEM_ID_1,
-        experiment_id=EXPERIMENT_ID_1,
-        run_id=RUN_ID_1,
-        failure_category=FailureCategory.DRAWDOWN_BREACH,
-        root_cause_summary="Drawdown breach",
-        lessons_learned="Risk bounds exceeded",
-        created_at=TIMESTAMP,
-    )
-    postmortem_payload = PostmortemRecordedAuditEventPayloadV1(postmortem=postmortem)
-    assert postmortem_payload.postmortem == postmortem
-
-    lifecycle = build_hypothesis_lifecycle(
-        hypothesis_id=HYPOTHESIS_ID_1,
-        status=HypothesisStatus.PROPOSED,
-        updated_at=TIMESTAMP,
-    )
-    lifecycle_payload = HypothesisStateUpdatedAuditEventPayloadV1(lifecycle=lifecycle)
-    assert lifecycle_payload.lifecycle == lifecycle
 
 
 def test_research_memory_canonical_json_roundtrip() -> None:

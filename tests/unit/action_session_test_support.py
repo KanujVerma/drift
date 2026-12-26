@@ -1,15 +1,15 @@
 """Genuine M1c and session fixtures for action-to-session mapping tests."""
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from economic_test_support import (
     HASH_A,
     EconomicHarness,
+    _fixture_artifact_references,
     cash_component,
     economic_dataset,
     effect_record,
@@ -138,7 +138,32 @@ DateRole = Literal[
 ]
 
 ACTION_LISTING_ID = economic_uid(24)
-FOREIGN_LISTING_ID = economic_uid(25)
+
+
+def _split_share_component(ratio: tuple[str, str]) -> ShareComponentV1:
+    return ShareComponentV1(
+        kind="shares",
+        component_id="same-security-split",
+        recipient=EconomicRecipientV1(kind="security", security_id=economic_uid(21)),
+        ratio=PositiveRatioV1(numerator=ratio[0], denominator=ratio[1]),
+        ratio_meaning="resulting_per_predecessor",
+        unit_basis=EconomicShareBasisV1(
+            security_id=economic_uid(21),
+            share_basis="predecessor_pre_action",
+        ),
+        fraction_treatment=FractionTreatmentV1(kind="unknown"),
+        applicability="ordinary_passive_holder",
+        conditions=(),
+    )
+
+
+def _reseal_payload_hash[T: BaseModel](model_cls: type[T], values: dict[str, Any]) -> T:
+    provisional = model_cls.model_construct(**values)
+    revision = values["revision"]
+    values["revision"] = revision.model_copy(
+        update={"payload_hash": content_hash(assertion_version_payload(provisional))}
+    )
+    return model_cls.model_validate(values)
 
 
 @dataclass(frozen=True)
@@ -191,7 +216,6 @@ def _split_terms(
     role: DateRole,
     *,
     ratio: tuple[str, str] = ("2", "1"),
-    known_at: str = "2026-11-20T00:00:00Z",
     action_kind: ActionKind = ActionKind.FORWARD_SPLIT,
     source_id: str = "terms-source",
     listing_id: UUID | None = ACTION_LISTING_ID,
@@ -201,23 +225,10 @@ def _split_terms(
     base = terms_record(
         suffix,
         action_kind=action_kind,
-        known_at=known_at,
+        known_at="2026-11-20T00:00:00Z",
         scheduled_at=(basis if "T" in basis else f"{basis}T12:00:00Z"),
     )
-    component = ShareComponentV1(
-        kind="shares",
-        component_id="same-security-split",
-        recipient=EconomicRecipientV1(kind="security", security_id=economic_uid(21)),
-        ratio=PositiveRatioV1(numerator=ratio[0], denominator=ratio[1]),
-        ratio_meaning="resulting_per_predecessor",
-        unit_basis=EconomicShareBasisV1(
-            security_id=economic_uid(21),
-            share_basis="predecessor_pre_action",
-        ),
-        fraction_treatment=FractionTreatmentV1(kind="unknown"),
-        applicability="ordinary_passive_holder",
-        conditions=(),
-    )
+    component = _split_share_component(ratio)
     components = (component, cash_component()) if extra_component else (component,)
     values = {name: getattr(base, name) for name in type(base).model_fields}
     values["source_key"] = base.source_key.model_copy(update={"source_id": source_id})
@@ -248,11 +259,9 @@ def _split_effect(
     effect_kind: Literal["occurred", "cancelled_action", "unknown"] = "occurred",
     occurrence_id: str = "split-occurrence-1",
     ratio: tuple[str, str] = ("2", "1"),
-    known_at: str | None = None,
     unresolved_terms: bool = False,
     action_kind: ActionKind = ActionKind.FORWARD_SPLIT,
     source_id: str = "effect-source",
-    listing_id: UUID = ACTION_LISTING_ID,
     extra_component: bool = False,
 ) -> EconomicEffectVersionV1:
     effective_at = basis if "T" in basis else f"{basis}T12:00:00Z"
@@ -260,7 +269,7 @@ def _split_effect(
         suffix,
         kind=effect_kind,
         effective_at=effective_at,
-        known_at=effective_at if known_at is None else known_at,
+        known_at=effective_at,
     )
     if effect_kind != "occurred":
         values = {name: getattr(base, name) for name in type(base).model_fields}
@@ -268,23 +277,10 @@ def _split_effect(
         values["source_key"] = base.source_key.model_copy(
             update={"source_id": source_id}
         )
-        values["listing_id"] = listing_id
+        values["listing_id"] = ACTION_LISTING_ID
         values["payload"] = base.payload.model_copy(update={"action_kind": action_kind})
         return rebind_record_evidence(type(base), values)
-    component = ShareComponentV1(
-        kind="shares",
-        component_id="same-security-split",
-        recipient=EconomicRecipientV1(kind="security", security_id=economic_uid(21)),
-        ratio=PositiveRatioV1(numerator=ratio[0], denominator=ratio[1]),
-        ratio_meaning="resulting_per_predecessor",
-        unit_basis=EconomicShareBasisV1(
-            security_id=economic_uid(21),
-            share_basis="predecessor_pre_action",
-        ),
-        fraction_treatment=FractionTreatmentV1(kind="unknown"),
-        applicability="ordinary_passive_holder",
-        conditions=(),
-    )
+    component = _split_share_component(ratio)
     association = (
         EconomicAssociationV1(kind="unknown", reason="terms association omitted")
         if unresolved_terms
@@ -293,7 +289,7 @@ def _split_effect(
     components = (component, cash_component()) if extra_component else (component,)
     values = {name: getattr(base, name) for name in type(base).model_fields}
     values["source_key"] = base.source_key.model_copy(update={"source_id": source_id})
-    values["listing_id"] = listing_id
+    values["listing_id"] = ACTION_LISTING_ID
     values["occurrence"] = EconomicOccurrenceV1(
         kind="identified",
         native_occurrence_id=occurrence_id,
@@ -396,11 +392,7 @@ def _realized_session(
         "methodology_hashes": (AUTHORITY_HASH,),
         "compared_schedule_hash": None,
     }
-    provisional = RealizedSessionVersionV1.model_construct(**values)  # type: ignore[arg-type]
-    values["revision"] = revision.model_copy(
-        update={"payload_hash": content_hash(assertion_version_payload(provisional))}
-    )
-    return RealizedSessionVersionV1.model_validate(values)
+    return _reseal_payload_hash(RealizedSessionVersionV1, values)
 
 
 def _with_contradicted_schedule_offsets(
@@ -422,11 +414,7 @@ def _with_contradicted_schedule_offsets(
             ),
         }
     )
-    provisional = ScheduledSessionVersionV1.model_construct(**values)
-    values["revision"] = revision.model_copy(
-        update={"payload_hash": content_hash(assertion_version_payload(provisional))}
-    )
-    return ScheduledSessionVersionV1.model_validate(values)
+    return _reseal_payload_hash(ScheduledSessionVersionV1, values)
 
 
 def _session_inputs(
@@ -474,6 +462,11 @@ def _session_inputs(
             _with_contradicted_schedule_offsets(item) for item in schedules
         )
     if corrected_schedule_state is not None:
+        predecessor = next(
+            item
+            for item in schedules
+            if item.session_key.local_date == date(2026, 11, 27)
+        )
         schedules = (
             *schedules,
             schedule_record(
@@ -483,7 +476,7 @@ def _session_inputs(
                 support,
                 retained,
                 suffix=5090,
-                predecessor=schedules[1],
+                predecessor=predecessor,
             ),
         )
         schedules = tuple(
@@ -519,7 +512,12 @@ def _session_inputs(
         _realized_session(date(2026, 11, 30), opened=True, suffix=5220),
     )
     if emergency_date == date(2026, 11, 27):
-        emergency = realized_records[0]
+        emergency_index = next(
+            index
+            for index, record in enumerate(realized_records)
+            if record.session_key.local_date == date(2026, 11, 27)
+        )
+        emergency = realized_records[emergency_index]
         assert emergency.revision.availability[0].upper_bound is not None
         companion = {
             "schema_version": "1",
@@ -550,77 +548,41 @@ def _session_inputs(
         values["source_evidence_hashes"] = tuple(
             sorted((*emergency.source_evidence_hashes, companion_hash))
         )
-        provisional = type(emergency).model_construct(**values)
-        values["revision"] = emergency.revision.model_copy(
-            update={
-                "payload_hash": content_hash(assertion_version_payload(provisional))
-            }
+        emergency = _reseal_payload_hash(type(emergency), values)
+        realized_records = (
+            *realized_records[:emergency_index],
+            emergency,
+            *realized_records[emergency_index + 1 :],
         )
-        emergency = type(emergency).model_validate(values)
-        realized_records = (emergency, realized_records[1])
     realized = session_dataset("realized_session", realized_records, support)
-    bindings = (
+    start_date = date(2026, 11, 25) if include_prior_open else date(2026, 11, 26)
+    binding_specs: tuple[
+        tuple[
+            Literal["scheduled_session", "session_coverage", "realized_session"],
+            M1dDatasetInput[SessionInputRecordV1],
+            str,
+        ],
+        ...,
+    ] = (
+        ("scheduled_session", scheduled, methodology_hash),
+        ("session_coverage", coverage, methodology_hash),
+        ("realized_session", realized, AUTHORITY_HASH),
+    )
+    bindings = tuple(
         ObservationSourceBindingV1(
-            dataset_role="scheduled_session",
+            dataset_role=role,
             source_id="calendar-source",
             contract_hash=None,
             venue=ListingVenue.XNYS,
             listing_id=ACTION_LISTING_ID,
-            start_date=(
-                date(2026, 11, 25) if include_prior_open else date(2026, 11, 26)
-            ),
+            start_date=start_date,
             end_date=date(2026, 11, 30),
-            manifest_hashes=(manifest_hash(scheduled.manifest),),
-            methodology_hashes=(methodology_hash,),
-        ),
-        ObservationSourceBindingV1(
-            dataset_role="session_coverage",
-            source_id="calendar-source",
-            contract_hash=None,
-            venue=ListingVenue.XNYS,
-            listing_id=ACTION_LISTING_ID,
-            start_date=(
-                date(2026, 11, 25) if include_prior_open else date(2026, 11, 26)
-            ),
-            end_date=date(2026, 11, 30),
-            manifest_hashes=(manifest_hash(coverage.manifest),),
-            methodology_hashes=(methodology_hash,),
-        ),
-        ObservationSourceBindingV1(
-            dataset_role="realized_session",
-            source_id="calendar-source",
-            contract_hash=None,
-            venue=ListingVenue.XNYS,
-            listing_id=ACTION_LISTING_ID,
-            start_date=(
-                date(2026, 11, 25) if include_prior_open else date(2026, 11, 26)
-            ),
-            end_date=date(2026, 11, 30),
-            manifest_hashes=(manifest_hash(realized.manifest),),
-            methodology_hashes=(AUTHORITY_HASH,),
-        ),
+            manifest_hashes=(manifest_hash(dataset.manifest),),
+            methodology_hashes=(method_hash,),
+        )
+        for role, dataset, method_hash in binding_specs
     )
     return (scheduled, coverage, realized), support, retained, bindings
-
-
-def _artifact_references(value: object) -> tuple[ArtifactReference, ...]:
-    references: list[ArtifactReference] = []
-
-    def visit(item: object) -> None:
-        if isinstance(item, ArtifactReference):
-            references.append(item)
-        elif isinstance(item, BaseModel):
-            for name in type(item).model_fields:
-                visit(getattr(item, name))
-        elif isinstance(item, Mapping):
-            for nested in item.values():
-                visit(nested)
-        elif isinstance(item, tuple | list):
-            for nested in item:
-                visit(nested)
-
-    visit(value)
-    return tuple(references)
 
 
 def _validated_action_economic_case(
@@ -760,17 +722,17 @@ def _validated_action_economic_case(
         record.listing_id for record in owned_records if record.listing_id is not None
     }
     listing_assignments = tuple(
-        identity_assignment(
-            7100 + index * 10,
-            24 if listing_id == ACTION_LISTING_ID else 25,
-            identity_kind="listing",
+        (
+            base := identity_assignment(
+                7100 + index * 10,
+                24 if listing_id == ACTION_LISTING_ID else 25,
+                identity_kind="listing",
+            )
         ).model_copy(
             update={
-                "identity": identity_assignment(
-                    7100 + index * 10,
-                    24 if listing_id == ACTION_LISTING_ID else 25,
-                    identity_kind="listing",
-                ).identity.model_copy(update={"venue": ListingVenue.XNYS})
+                "identity": base.identity.model_copy(
+                    update={"venue": ListingVenue.XNYS}
+                )
             }
         )
         for index, listing_id in enumerate(sorted(listing_ids, key=str))
@@ -805,7 +767,7 @@ def _validated_action_economic_case(
     datasets = (*fact_inputs, *coverage_inputs)
     references_by_hash: dict[str, ArtifactReference] = {}
     for dataset in datasets:
-        for reference in _artifact_references(
+        for reference in _fixture_artifact_references(
             (
                 dataset.records,
                 dataset.manifest.source,
@@ -948,56 +910,36 @@ def action_session_case(
     effects: tuple[EconomicEffectVersionV1, ...] = (
         () if omit_effect else (primary_effect,)
     )
-    if occurrence_group_case in {"cancelled_conflict", "cancelled_neutral"}:
-        cancelled_one = _identified_neutral_effect(
-            _split_effect(
-                neutral_suffix,
-                primary,
-                basis,
-                effect_kind="cancelled_action",
-                source_id=effect_source_id,
-            ),
-            "split-occurrence-1",
-            effect_source_id,
-        )
-        if occurrence_group_case == "cancelled_conflict":
-            effects = (*effects, cancelled_one)
-        else:
-            cancelled_two = _identified_neutral_effect(
+    if occurrence_group_case in {
+        "cancelled_conflict",
+        "cancelled_neutral",
+        "cash_conflict",
+        "cash_neutral",
+    }:
+        is_cancelled = occurrence_group_case.startswith("cancelled_")
+
+        def _neutral(suffix: int) -> EconomicEffectVersionV1:
+            base_effect = (
                 _split_effect(
-                    neutral_suffix + 1,
+                    suffix,
                     primary,
                     basis,
                     effect_kind="cancelled_action",
                     source_id=effect_source_id,
-                ),
-                "split-occurrence-1",
-                effect_source_id,
+                )
+                if is_cancelled
+                else effect_record(suffix, effective_at=basis, known_at=basis)
             )
-            effects = (cancelled_one, cancelled_two)
-    elif occurrence_group_case in {"cash_conflict", "cash_neutral"}:
-        cash_one = _identified_neutral_effect(
-            effect_record(
-                neutral_suffix,
-                effective_at=basis,
-                known_at=basis,
-            ),
-            "split-occurrence-1",
-            effect_source_id,
+            return _identified_neutral_effect(
+                base_effect, "split-occurrence-1", effect_source_id
+            )
+
+        first_neutral = _neutral(neutral_suffix)
+        effects = (
+            (*effects, first_neutral)
+            if occurrence_group_case.endswith("_conflict")
+            else (first_neutral, _neutral(neutral_suffix + 1))
         )
-        if occurrence_group_case == "cash_conflict":
-            effects = (*effects, cash_one)
-        else:
-            cash_two = _identified_neutral_effect(
-                effect_record(
-                    neutral_suffix + 1,
-                    effective_at=basis,
-                    known_at=basis,
-                ),
-                "split-occurrence-1",
-                effect_source_id,
-            )
-            effects = (cash_one, cash_two)
     if include_cash_only_effect:
         cash_effect = effect_record(
             6070,

@@ -172,49 +172,36 @@ class HardRiskGatekeeper:
                     self._session_start_nav = nav
                     self._current_session_key = portfolio_state.session_key
 
-                # Session Drawdown Check
-                if nav < self._session_start_nav:
-                    loss = self._session_start_nav - nav
-                    session_dd_bps = int(
-                        (loss / self._session_start_nav) * BPS_DENOMINATOR
-                    )
-                    if session_dd_bps >= self._policy.max_session_drawdown_basis_points:
-                        limit_bps = self._policy.max_session_drawdown_basis_points
-                        self._journal.trip_kill_switch(
-                            reason=(
-                                f"session_drawdown_breached: {session_dd_bps} bps >= "
-                                f"limit {limit_bps} bps"
-                            ),
-                            tripped_at=evaluation_time,
-                        )
-                        return self._record_verdict(
-                            order_id=order_id,
-                            status=RiskVerdictStatus.KILL_SWITCH_ACTIVE,
-                            reason="session_drawdown_breached: kill switch tripped",
-                            evaluated_at=evaluation_time,
-                        )
-
-                # Trailing Peak Drawdown Check
-                if nav < self._peak_nav:
-                    trailing_loss = self._peak_nav - nav
-                    trailing_dd_bps = int(
-                        (trailing_loss / self._peak_nav) * BPS_DENOMINATOR
-                    )
-                    limit_tr = self._policy.max_trailing_drawdown_basis_points
-                    if trailing_dd_bps >= limit_tr:
-                        self._journal.trip_kill_switch(
-                            reason=(
-                                f"trailing_drawdown_breached: {trailing_dd_bps} bps >= "
-                                f"limit {limit_tr} bps"
-                            ),
-                            tripped_at=evaluation_time,
-                        )
-                        return self._record_verdict(
-                            order_id=order_id,
-                            status=RiskVerdictStatus.KILL_SWITCH_ACTIVE,
-                            reason="trailing_drawdown_breached: kill switch tripped",
-                            evaluated_at=evaluation_time,
-                        )
+                for kind, peak_nav, limit_bps in (
+                    (
+                        "session",
+                        self._session_start_nav,
+                        self._policy.max_session_drawdown_basis_points,
+                    ),
+                    (
+                        "trailing",
+                        self._peak_nav,
+                        self._policy.max_trailing_drawdown_basis_points,
+                    ),
+                ):
+                    if nav < peak_nav:
+                        dd_bps = int(((peak_nav - nav) / peak_nav) * BPS_DENOMINATOR)
+                        if dd_bps >= limit_bps:
+                            self._journal.trip_kill_switch(
+                                reason=(
+                                    f"{kind}_drawdown_breached: {dd_bps} bps >= "
+                                    f"limit {limit_bps} bps"
+                                ),
+                                tripped_at=evaluation_time,
+                            )
+                            return self._record_verdict(
+                                order_id=order_id,
+                                status=RiskVerdictStatus.KILL_SWITCH_ACTIVE,
+                                reason=(
+                                    f"{kind}_drawdown_breached: kill switch tripped"
+                                ),
+                                evaluated_at=evaluation_time,
+                            )
 
         # 5. Order Size Limits
         if order.quantity > self._policy.max_order_quantity:

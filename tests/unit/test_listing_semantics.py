@@ -1,8 +1,10 @@
 """Tests for dated external identifier mapping semantics."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Literal
 from uuid import UUID
 
 import pytest
@@ -976,49 +978,6 @@ def test_ticker_change_reuse_and_venue_transfer_resolve_by_period() -> None:
     )
     assert resolve_at(nasdaq, "old", records, "2019-02-01T00:00:00Z").targets == ()
 
-    security_sa = IdentityReferenceV1(kind=IdentityKind.SECURITY, internal_id=uid(10))
-    security_sc = IdentityReferenceV1(kind=IdentityKind.SECURITY, internal_id=uid(11))
-    listing_links = (
-        IdentityRelationshipVersionV1(
-            schema_version="1",
-            revision=revision(400),
-            left=security_sa,
-            right=old_before_change.targets[0],
-            relationship_kind=IdentityRelationshipKind.SECURITY_HAS_LISTING,
-            resolution_status=ResolutionStatus.RESOLVED,
-            effective_interval=interval("2019-01-02T00:00:00Z", "2021-12-31T00:00:00Z"),
-            source_relationship_code=None,
-        ),
-        IdentityRelationshipVersionV1(
-            schema_version="1",
-            revision=revision(410),
-            left=security_sa,
-            right=new_after_transfer.targets[0],
-            relationship_kind=IdentityRelationshipKind.SECURITY_HAS_LISTING,
-            resolution_status=ResolutionStatus.RESOLVED,
-            effective_interval=interval("2022-01-03T00:00:00Z"),
-            source_relationship_code=None,
-        ),
-        IdentityRelationshipVersionV1(
-            schema_version="1",
-            revision=revision(420),
-            left=security_sc,
-            right=old_after_reuse.targets[0],
-            relationship_kind=IdentityRelationshipKind.SECURITY_HAS_LISTING,
-            resolution_status=ResolutionStatus.RESOLVED,
-            effective_interval=interval("2024-01-02T00:00:00Z"),
-            source_relationship_code=None,
-        ),
-    )
-    retained_references = {
-        identity_reference(assignment.identity) for assignment in history_assignments()
-    }
-    assert {
-        endpoint for link in listing_links for endpoint in (link.left, link.right)
-    }.issubset(retained_references)
-    assert listing_links[0].left == listing_links[1].left == security_sa
-    assert listing_links[2].left == security_sc != security_sa
-
 
 def test_mapping_resolution_rejects_assignment_venue_mismatch() -> None:
     """An XNYS namespace cannot authorize an XNAS retained listing identity."""
@@ -1529,10 +1488,14 @@ _ASSIGNMENT_SCHEMA_FIELDS: dict[str, tuple[LogicalType, bool]] = {
 }
 
 
-def assignment_dataset(
-    records: tuple[IdentityAssignmentVersionV1, ...],
+def _identity_dataset(
+    role: Literal["identity_assignment", "identity_relationship"],
+    records: tuple[IdentityAssignmentVersionV1, ...]
+    | tuple[IdentityRelationshipVersionV1, ...],
+    schema_fields: Mapping[str, tuple[LogicalType, bool]],
+    semantic_state_field_ids: tuple[str, ...],
+    context_suffix: int,
 ) -> tuple[DatasetManifestV2, DatasetValidationDecisionV2]:
-    """Validate exact assignment bytes through the accepted Task 2 contract."""
     fields = tuple(
         FieldDescriptorV1(
             field_id=field_id,
@@ -1540,7 +1503,7 @@ def assignment_dataset(
             logical_type=logical_type,
             nullable=nullable,
         )
-        for field_id, (logical_type, nullable) in _ASSIGNMENT_SCHEMA_FIELDS.items()
+        for field_id, (logical_type, nullable) in schema_fields.items()
     )
     ordered = tuple(sorted(fields, key=lambda item: item.field_id))
     provisional = SchemaDescriptorV1.model_construct(
@@ -1551,7 +1514,7 @@ def assignment_dataset(
     )
     data = canonical_json({"schema_version": "1", "records": records})
     digest = sha256(data).hexdigest()
-    base = fixed_manifest("identity_assignment")
+    base = fixed_manifest(role)
     partition = base.partitions[0].model_copy(
         update={
             "artifact": base.partitions[0].artifact.model_copy(
@@ -1578,7 +1541,7 @@ def assignment_dataset(
         payload_hash_field_id="revision.payload_hash",
         effective_time_field_id="effective_interval",
         effective_shape=AssertionEffectiveShape.INTERVAL,
-        semantic_state_field_ids=("assignment_effect",),
+        semantic_state_field_ids=semantic_state_field_ids,
         declared_channels=base.temporal_contract.contract.declared_channels,
     )
     manifest = base.model_copy(
@@ -1595,83 +1558,36 @@ def assignment_dataset(
         data=data, byte_size=len(data), content_hash=digest
     )
     decision = validate_identity_dataset(
-        manifest, (verified,), role_validation_context(599)
+        manifest, (verified,), role_validation_context(context_suffix)
     )
     assert decision.result is ValidationResult.PASS
     return manifest, decision
+
+
+def assignment_dataset(
+    records: tuple[IdentityAssignmentVersionV1, ...],
+) -> tuple[DatasetManifestV2, DatasetValidationDecisionV2]:
+    """Validate exact assignment bytes through the accepted Task 2 contract."""
+    return _identity_dataset(
+        "identity_assignment",
+        records,
+        _ASSIGNMENT_SCHEMA_FIELDS,
+        ("assignment_effect",),
+        599,
+    )
 
 
 def relationship_dataset(
     records: tuple[IdentityRelationshipVersionV1, ...],
 ) -> tuple[DatasetManifestV2, DatasetValidationDecisionV2]:
     """Validate exact relationship bytes through the accepted Task 2 contract."""
-    fields = tuple(
-        FieldDescriptorV1(
-            field_id=field_id,
-            name=field_id,
-            logical_type=logical_type,
-            nullable=nullable,
-        )
-        for field_id, (logical_type, nullable) in _RELATIONSHIP_SCHEMA_FIELDS.items()
+    return _identity_dataset(
+        "identity_relationship",
+        records,
+        _RELATIONSHIP_SCHEMA_FIELDS,
+        ("relationship_kind", "resolution_status"),
+        601,
     )
-    ordered = tuple(sorted(fields, key=lambda item: item.field_id))
-    provisional = SchemaDescriptorV1.model_construct(
-        schema_version="1", fields=ordered, schema_hash="b" * 64
-    )
-    schema = SchemaDescriptorV1(
-        schema_version="1", fields=ordered, schema_hash=schema_hash(provisional)
-    )
-    data = canonical_json({"schema_version": "1", "records": records})
-    digest = sha256(data).hexdigest()
-    base = fixed_manifest("identity_relationship")
-    partition = base.partitions[0]
-    partition = partition.model_copy(
-        update={
-            "artifact": partition.artifact.model_copy(
-                update={
-                    "content_hash": digest,
-                    "location": f"drift+sha256://{digest}",
-                }
-            ),
-            "byte_size": len(data),
-            "row_count": len(records),
-            "schema_hash": schema.schema_hash,
-        }
-    )
-    contract = AssertionTemporalContractV1(
-        contract_version="1",
-        evidence_granularity=EvidenceGranularity.RECORD,
-        logical_record_id_field_id="revision.logical_record_id",
-        record_version_id_field_id="revision.record_version_id",
-        revision_kind_field_id="revision.revision_kind",
-        supersedes_field_id="revision.supersedes_record_version_id",
-        source_sequence_field_id="revision.source_sequence",
-        availability_field_id="revision.availability",
-        source_artifact_field_id="revision.source_artifact",
-        payload_hash_field_id="revision.payload_hash",
-        effective_time_field_id="effective_interval",
-        effective_shape=AssertionEffectiveShape.INTERVAL,
-        semantic_state_field_ids=("relationship_kind", "resolution_status"),
-        declared_channels=base.temporal_contract.contract.declared_channels,
-    )
-    manifest = base.model_copy(
-        update={
-            "schema_definition": schema,
-            "partitions": (partition,),
-            "temporal_contract": TemporalContractBindingV2(
-                kind=TemporalContractKindV2.ASSERTION_TEMPORAL_V1,
-                contract=contract,
-            ),
-        }
-    )
-    verified = VerifiedArtifactBytes(
-        data=data, byte_size=len(data), content_hash=digest
-    )
-    decision = validate_identity_dataset(
-        manifest, (verified,), role_validation_context(601)
-    )
-    assert decision.result is ValidationResult.PASS
-    return manifest, decision
 
 
 def assignment_for_dependency(

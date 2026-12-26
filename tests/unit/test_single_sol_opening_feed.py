@@ -86,14 +86,20 @@ def non_price_collection(now: datetime) -> Collection:
     )
 
 
-def test_missing_opening_feed_refuses_then_recovers(
+def _configure_opening_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> datetime:
     received = datetime(2026, 11, 27, 20, tzinfo=UTC)
     monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), received))
     monkeypatch.setattr(window, "_clock", lambda: received)
     window.configure_window(tmp_path)
-    now = datetime(2026, 11, 30, 16, tzinfo=UTC)
+    return datetime(2026, 11, 30, 16, tzinfo=UTC)
+
+
+def test_missing_opening_feed_refuses_then_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = _configure_opening_window(tmp_path, monkeypatch)
     bar = Bar(
         "AAPL",
         datetime(2026, 11, 25, 15, tzinfo=UTC),
@@ -123,11 +129,7 @@ def test_missing_opening_feed_refuses_then_recovers(
 def test_mixed_feed_refused_and_existing_bad_book_preserved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    received = datetime(2026, 11, 27, 20, tzinfo=UTC)
-    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), received))
-    monkeypatch.setattr(window, "_clock", lambda: received)
-    window.configure_window(tmp_path)
-    now = datetime(2026, 11, 30, 16, tzinfo=UTC)
+    now = _configure_opening_window(tmp_path, monkeypatch)
     bar = Bar(
         "AAPL",
         datetime(2026, 11, 25, 15, tzinfo=UTC),
@@ -169,11 +171,7 @@ def test_mixed_feed_refused_and_existing_bad_book_preserved(
 def test_later_close_can_enable_trade_but_not_repair_mark_feed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    received = datetime(2026, 11, 27, 20, tzinfo=UTC)
-    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), received))
-    monkeypatch.setattr(window, "_clock", lambda: received)
-    window.configure_window(tmp_path)
-    now = datetime(2026, 11, 30, 16, tzinfo=UTC)
+    now = _configure_opening_window(tmp_path, monkeypatch)
     bar = Bar(
         "AAPL",
         datetime(2026, 11, 25, 15, tzinfo=UTC),

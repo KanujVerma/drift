@@ -852,3 +852,178 @@ def test_research_brief_ignores_caller_decimal_context() -> None:
     expected = research_brief(context, when)
     with localcontext(Context(prec=1)):
         assert research_brief(context, when) == expected
+
+
+def test_headlines_orders_undated_and_offset_timestamps_chronologically() -> None:
+    from drift.research.compact import _headlines
+
+    as_of = datetime(2026, 6, 10, 18, 0, tzinfo=UTC)
+    rows: list[dict[str, object]] = [
+        {
+            "evidence_id": "undated-old",
+            "symbol": "CAT",
+            "kind": "news",
+            "summary": "Old undated headline",
+            "observed_at": None,
+            "available_at": "2026-06-01T12:00:00+00:00",
+        },
+        {
+            "evidence_id": "dated-1",
+            "symbol": "CAT",
+            "kind": "news",
+            "summary": "Latest in UTC despite earlier local clock",
+            "observed_at": "2026-06-09T06:00:00-05:00",
+            "available_at": "2026-06-09T11:00:00+00:00",
+        },
+        {
+            "evidence_id": "dated-2",
+            "symbol": "CAT",
+            "kind": "news",
+            "summary": "Oldest dated headline",
+            "observed_at": "2026-06-09T08:00:00+00:00",
+            "available_at": "2026-06-09T08:00:00+00:00",
+        },
+        {
+            "evidence_id": "dated-3",
+            "symbol": "CAT",
+            "kind": "news",
+            "summary": "Second oldest dated headline",
+            "observed_at": "2026-06-09T09:00:00+00:00",
+            "available_at": "2026-06-09T09:00:00+00:00",
+        },
+        {
+            "evidence_id": "dated-4",
+            "symbol": "CAT",
+            "kind": "news",
+            "summary": "Second newest dated headline",
+            "observed_at": "2026-06-09T10:00:00+00:00",
+            "available_at": "2026-06-09T10:00:00+00:00",
+        },
+    ]
+    compact = compact_evidence(
+        rows, symbols=frozenset({"CAT"}), deep=frozenset({"CAT"}), as_of=as_of
+    )
+    ids = {item["evidence_id"] for item in compact}
+    assert ids == {"dated-1", "dated-3", "dated-4"}
+    assert [row["evidence_id"] for row in _headlines(rows, "CAT", as_of)] == [
+        "dated-3",
+        "dated-4",
+        "dated-1",
+    ]
+
+
+def test_research_brief_refuses_withdrawn_superseded_and_disputed_eps_facts() -> None:
+    import hashlib
+    import json
+
+    days = _days(5)
+    as_of = decision_time(days[-1])
+    closes = [_close_row("CAT", day, 100 + idx) for idx, day in enumerate(days)]
+
+    withdrawn = {
+        **_fact("2026-02-01", "5"),
+        "observed_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+        "available_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+        "limitations": ["withdrawn by issuer"],
+    }
+    withdrawn_brief = research_brief(
+        cast(Json, {"book": {"cash": "10000"}, "evidence": [*closes, withdrawn]}),
+        as_of,
+        policy="research",
+    )
+    withdrawn_line = next(
+        line for line in withdrawn_brief.splitlines() if "diluted EPS" in line
+    )
+    assert "withdrawn, not citable" in withdrawn_line
+    assert "citable until superseded" not in withdrawn_line
+
+    older = {
+        **_fact("2026-02-01", "4"),
+        "observed_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+        "available_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+    }
+    newer = {
+        **_fact("2026-08-01", "5"),
+        "observed_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+        "available_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+    }
+    superseded_brief = research_brief(
+        cast(Json, {"book": {"cash": "10000"}, "evidence": [*closes, older, newer]}),
+        as_of,
+        policy="research",
+    )
+    superseded_line = next(
+        line for line in superseded_brief.splitlines() if "diluted EPS" in line
+    )
+    assert "superseded, not citable" in superseded_line
+    assert "citable until superseded" not in superseded_line
+
+    group = hashlib.sha256(
+        json.dumps(
+            [
+                "CAT",
+                "EarningsPerShareDiluted",
+                "2025-12-31",
+                "2025-01-01",
+                "2026-02-01",
+                "USD",
+            ]
+        ).encode()
+    ).hexdigest()
+    disputed = {
+        **_fact("2026-02-01", "5"),
+        "evidence_id": (
+            "sec:fact:CAT:EarningsPerShareDiluted:2025-12-31:"
+            "2025-01-01:2026-02-01:10-K:USD:accn=0001"
+        ),
+        "source_label": "sec-companyfacts-pilot",
+        "observed_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+        "available_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+    }
+    notice: dict[str, object] = {
+        "evidence_id": f"sec:fact-dispute:{group}:1",
+        "kind": "news",
+        "symbol": "CAT",
+        "source_label": "sec-companyfacts-dispute",
+        "summary": "Conflicting values reported for diluted EPS.",
+        "limitations": ["fixture"],
+        "observed_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+        "available_at": f"{days[-2].isoformat()}T21:00:00+00:00",
+    }
+    disputed_brief = research_brief(
+        cast(
+            Json, {"book": {"cash": "10000"}, "evidence": [*closes, disputed, notice]}
+        ),
+        as_of,
+        policy="research",
+    )
+    disputed_line = next(
+        line for line in disputed_brief.splitlines() if "diluted EPS" in line
+    )
+    assert "not citable" in disputed_line
+    assert "citable until superseded" not in disputed_line
+
+
+def test_screen_ignores_malformed_fact_end_date() -> None:
+    days = _days(70)
+    closes = _series("CAT", days, start=100, step=1, volume=1_000_000)
+    rows = {
+        row.symbol: row
+        for row in screen(
+            closes,
+            as_of=days[-2],
+            universe=frozenset({"CAT"}),
+            authorized=frozenset({"CAT"}),
+            facts=(
+                FactPoint(
+                    symbol="CAT",
+                    day=days[10],
+                    summary=(
+                        "EarningsPerShareDiluted 5 USD period end 2026-02-30 "
+                        "period start 2025-01-01 form 10-K filed 2026-03-01."
+                    ),
+                ),
+            ),
+        )
+    }
+    assert rows["CAT"].price_over_eps is None

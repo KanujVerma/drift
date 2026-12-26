@@ -56,31 +56,37 @@ class ProposalValidator:
         rejection_reasons: list[str] = []
 
         # 1. Circular Lineage / Ancestor Check
+        def reject(status: ProposalValidationStatus) -> ProposalValidationResultV1:
+            return build_proposal_validation_result(
+                validation_id=val_id,
+                proposal_id=hypothesis.proposal_id,
+                status=status,
+                is_accepted=False,
+                rejection_reasons=tuple(rejection_reasons),
+                evaluated_at=as_of_time,
+            )
+
+        def check_positive_int_params(label: str, field_names: tuple[str, ...]) -> None:
+            for field_name in field_names:
+                if field_name in params:
+                    val = params[field_name]
+                    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                        rejection_reasons.append(
+                            f"{label} parameter '{field_name}' must be positive "
+                            f"integer, got {val}"
+                        )
+
         if hypothesis.parent_hypothesis_id is not None:
             if hypothesis.parent_hypothesis_id == hypothesis.proposal_id:
                 rejection_reasons.append("Hypothesis parent cannot reference itself")
-                return build_proposal_validation_result(
-                    validation_id=val_id,
-                    proposal_id=hypothesis.proposal_id,
-                    status=ProposalValidationStatus.REJECTED_CIRCULAR_LINEAGE,
-                    is_accepted=False,
-                    rejection_reasons=tuple(rejection_reasons),
-                    evaluated_at=as_of_time,
-                )
+                return reject(ProposalValidationStatus.REJECTED_CIRCULAR_LINEAGE)
             parent = self.archive._hypotheses.get(hypothesis.parent_hypothesis_id)
             if parent is None:
                 rejection_reasons.append(
                     f"Parent hypothesis {hypothesis.parent_hypothesis_id} "
                     f"does not exist in archive"
                 )
-                return build_proposal_validation_result(
-                    validation_id=val_id,
-                    proposal_id=hypothesis.proposal_id,
-                    status=ProposalValidationStatus.REJECTED_CIRCULAR_LINEAGE,
-                    is_accepted=False,
-                    rejection_reasons=tuple(rejection_reasons),
-                    evaluated_at=as_of_time,
-                )
+                return reject(ProposalValidationStatus.REJECTED_CIRCULAR_LINEAGE)
 
         # 2. Falsification Criteria Stringency Check
         if hypothesis.min_annualized_sharpe < MIN_REQUIRED_SHARPE:
@@ -99,14 +105,7 @@ class ProposalValidator:
                 f"exceeds maximum permitted {MAX_ALLOWED_TURNOVER}"
             )
         if rejection_reasons:
-            return build_proposal_validation_result(
-                validation_id=val_id,
-                proposal_id=hypothesis.proposal_id,
-                status=ProposalValidationStatus.REJECTED_INSUFFICIENT_CRITERIA,
-                is_accepted=False,
-                rejection_reasons=tuple(rejection_reasons),
-                evaluated_at=as_of_time,
-            )
+            return reject(ProposalValidationStatus.REJECTED_INSUFFICIENT_CRITERIA)
 
         # 2b. Hypothesis and Experiment Target Strategy Alignment
         if hypothesis.target_strategy_type != experiment.strategy_type:
@@ -114,14 +113,7 @@ class ProposalValidator:
                 f"Experiment strategy_type '{experiment.strategy_type}' does not match "
                 f"hypothesis target_strategy_type '{hypothesis.target_strategy_type}'"
             )
-            return build_proposal_validation_result(
-                validation_id=val_id,
-                proposal_id=hypothesis.proposal_id,
-                status=ProposalValidationStatus.REJECTED_OUT_OF_BOUNDS,
-                is_accepted=False,
-                rejection_reasons=tuple(rejection_reasons),
-                evaluated_at=as_of_time,
-            )
+            return reject(ProposalValidationStatus.REJECTED_OUT_OF_BOUNDS)
 
         # 3. Parameter Deduplication Check
         if self.archive.is_parameter_region_evaluated(
@@ -131,14 +123,7 @@ class ProposalValidator:
                 f"Parameter set {experiment.parameters_hash} for strategy "
                 f"'{experiment.strategy_type}' has already been evaluated"
             )
-            return build_proposal_validation_result(
-                validation_id=val_id,
-                proposal_id=hypothesis.proposal_id,
-                status=ProposalValidationStatus.REJECTED_DUPLICATE_PARAMETERS,
-                is_accepted=False,
-                rejection_reasons=tuple(rejection_reasons),
-                evaluated_at=as_of_time,
-            )
+            return reject(ProposalValidationStatus.REJECTED_DUPLICATE_PARAMETERS)
 
         # 4. Forbidden Variation Check
         forbidden_variations: list[str] = []
@@ -152,14 +137,7 @@ class ProposalValidator:
                         f"Proposal violates diagnosed failure variation: '{forbidden}'"
                     )
         if rejection_reasons:
-            return build_proposal_validation_result(
-                validation_id=val_id,
-                proposal_id=hypothesis.proposal_id,
-                status=ProposalValidationStatus.REJECTED_FORBIDDEN_VARIATION,
-                is_accepted=False,
-                rejection_reasons=tuple(rejection_reasons),
-                evaluated_at=as_of_time,
-            )
+            return reject(ProposalValidationStatus.REJECTED_FORBIDDEN_VARIATION)
 
         # 5. Parameter Search Space Bounds and Constraints Check
         space = self.search_spaces.get(experiment.strategy_type)
@@ -188,7 +166,12 @@ class ProposalValidator:
             strat_key = experiment.strategy_type.strip().lower()
             params = experiment.proposed_parameters
             if strat_key in ("b1", "b1_single_buy_and_hold", "b1_market_cap_weight"):
-                sec_val = params.get("target_security_id") or params.get("security_id")
+                sec_val = (
+                    params["target_security_id"]
+                    if "target_security_id" in params
+                    and params["target_security_id"] is not None
+                    else params.get("security_id")
+                )
                 if sec_val is not None:
                     if isinstance(sec_val, str):
                         try:
@@ -204,40 +187,23 @@ class ProposalValidator:
                             f"got {type(sec_val)}"
                         )
             elif strat_key in ("b4", "b4_momentum"):
-                for field_name in ("formation_sessions", "min_eligible_count"):
-                    if field_name in params:
-                        val = params[field_name]
-                        if not isinstance(val, int) or val <= 0:
-                            rejection_reasons.append(
-                                f"B4 parameter '{field_name}' must be positive "
-                                f"integer, got {val}"
-                            )
+                check_positive_int_params(
+                    "B4", ("formation_sessions", "min_eligible_count")
+                )
                 if "skip_sessions" in params:
                     val = params["skip_sessions"]
-                    if not isinstance(val, int) or val < 0:
+                    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                         rejection_reasons.append(
                             "B4 parameter 'skip_sessions' must be non-negative "
                             f"integer, got {val}"
                         )
             elif strat_key in ("b5", "b5_low_volatility"):
-                for field_name in ("lookback_returns", "min_eligible_count"):
-                    if field_name in params:
-                        val = params[field_name]
-                        if not isinstance(val, int) or val <= 0:
-                            rejection_reasons.append(
-                                f"B5 parameter '{field_name}' must be positive "
-                                f"integer, got {val}"
-                            )
+                check_positive_int_params(
+                    "B5", ("lookback_returns", "min_eligible_count")
+                )
 
         if rejection_reasons:
-            return build_proposal_validation_result(
-                validation_id=val_id,
-                proposal_id=hypothesis.proposal_id,
-                status=ProposalValidationStatus.REJECTED_OUT_OF_BOUNDS,
-                is_accepted=False,
-                rejection_reasons=tuple(rejection_reasons),
-                evaluated_at=as_of_time,
-            )
+            return reject(ProposalValidationStatus.REJECTED_OUT_OF_BOUNDS)
 
         # Passed all gate checks
         return build_proposal_validation_result(

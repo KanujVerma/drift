@@ -82,9 +82,7 @@ class FailurePostmortemEngine:
         root_cause = override_root_cause or self._synthesize_root_cause(
             category, scorecard, strat
         )
-        lessons = override_lessons_learned or self._synthesize_lessons_learned(
-            category, scorecard, strat
-        )
+        lessons = override_lessons_learned or self._synthesize_lessons_learned(category)
 
         # Evidence hashes
         evidence_hashes: list[SHA256Hash] = [
@@ -195,12 +193,7 @@ class FailurePostmortemEngine:
             case _:
                 return f"Experiment failed due to {category.value}."
 
-    def _synthesize_lessons_learned(
-        self,
-        category: FailureCategory,
-        scorecard: StrategyScorecardV1 | ModelScorecardV1,
-        strat: StrategyScorecardV1 | None,
-    ) -> str:
+    def _synthesize_lessons_learned(self, category: FailureCategory) -> str:
         """Derive actionable guidance for future trial iterations."""
         match category:
             case FailureCategory.DATA_DEFECT:

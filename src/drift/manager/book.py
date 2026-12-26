@@ -193,22 +193,6 @@ def simulation_session_key(day: date) -> SessionKeyV1:
     return SessionKeyV1(mic=SIMULATION_MIC, session_scope="regular", local_date=day)
 
 
-def _session_key(day: date) -> SessionKeyV1:
-    return simulation_session_key(day)
-
-
-def apply_fill_json(kernel: PortfolioAccountingKernel, fill: Json) -> None:
-    """Apply one recorded fill payload to a kernel."""
-    _apply_fill(kernel, fill)
-
-
-def apply_mark_json(
-    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool = False
-) -> None:
-    """Apply one recorded mark payload to a kernel."""
-    _apply_mark(kernel, mark, allow_empty=allow_empty)
-
-
 def _evaluation_session(
     *,
     day: date,
@@ -231,7 +215,7 @@ def _evaluation_session(
     )
     draft = EvaluationSessionV1.model_construct(
         schema_version="1",
-        session_key=_session_key(day),
+        session_key=simulation_session_key(day),
         opened_at=opened_at,
         closed_at=closed_at,
         authority="scheduled_reconstruction",
@@ -326,7 +310,7 @@ def build_kernel(packet: ResearchPacket, packet_hash: str) -> PortfolioAccountin
     """Open a cash-only exploratory book on the declared calendar."""
     first = packet.sessions[0]
     state = initial_portfolio_state(
-        session_key=_session_key(first.local_date),
+        session_key=simulation_session_key(first.local_date),
         initial_cash=parse_money(packet.portfolio_context.cash),
         admission=_admission(packet_hash),
     )
@@ -345,10 +329,11 @@ def _apply_advances(kernel: PortfolioAccountingKernel, advances: Json) -> None:
         if not isinstance(item, str):
             message = "advance date must be text"
             raise LedgerIntegrityError(message)
-        kernel.advance_session(_session_key(date.fromisoformat(item)))
+        kernel.advance_session(simulation_session_key(date.fromisoformat(item)))
 
 
-def _apply_fill(kernel: PortfolioAccountingKernel, fill: Json) -> None:
+def apply_fill_json(kernel: PortfolioAccountingKernel, fill: Json) -> None:
+    """Apply one recorded fill payload to a kernel."""
     if not isinstance(fill, dict):
         message = "fill must be an object"
         raise LedgerIntegrityError(message)
@@ -379,9 +364,10 @@ def _apply_fill(kernel: PortfolioAccountingKernel, fill: Json) -> None:
     )
 
 
-def _apply_mark(
-    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool
+def apply_mark_json(
+    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool = False
 ) -> None:
+    """Apply one recorded mark payload to a kernel."""
     if not isinstance(mark, list):
         message = "mark must be a list"
         raise LedgerIntegrityError(message)
@@ -423,10 +409,10 @@ def apply_recorded_effect(
     _apply_advances(kernel, payload.get("advances", []))
     fill = payload.get("fill")
     if fill is not None:
-        _apply_fill(kernel, fill)
+        apply_fill_json(kernel, fill)
     mark = payload.get("mark")
     if mark is not None:
-        _apply_mark(kernel, mark, allow_empty=WHOLE_LIVE in packet.limitations)
+        apply_mark_json(kernel, mark, allow_empty=WHOLE_LIVE in packet.limitations)
     expected = payload.get("snapshot")
     actual = take_snapshot(kernel, packet)
     if expected != actual:
@@ -898,8 +884,3 @@ def advance_dates(packet: ResearchPacket, current: date, target: date) -> list[s
         if current < session.local_date <= target:
             dates.append(session.local_date.isoformat())
     return dates
-
-
-def evidence_hash(item: BaseModel) -> str:
-    """Consistency hash of one evidence item. This is not origin authentication."""
-    return identity_hash(item)

@@ -22,12 +22,13 @@ from drift.domain.research_memory import (
     build_hypothesis_lifecycle,
 )
 from drift.domain.scorecards import ModelScorecardV1, StrategyScorecardV1
-from drift.errors import DriftError
-from drift.memory.recorder import ResearchMemoryRecorder
-
-
-class ResearchMemoryError(DriftError):
-    """Base error for structured research memory operations."""
+from drift.memory.archive import extract_trial_sharpe_ratio
+from drift.memory.recorder import (
+    ResearchMemoryError as ResearchMemoryError,
+)
+from drift.memory.recorder import (
+    ResearchMemoryRecorder,
+)
 
 
 class InvalidStateTransitionError(ResearchMemoryError):
@@ -199,15 +200,7 @@ class HypothesisManager:
 
         # 4. Check min Sharpe ratio
         if criteria is not None and criteria.min_sharpe_ratio is not None:
-            sharpe_val: Decimal | None = None
-            if (
-                isinstance(trial.headline_metrics, Mapping)
-                and "sharpe_ratio" in trial.headline_metrics
-            ):
-                try:
-                    sharpe_val = Decimal(str(trial.headline_metrics["sharpe_ratio"]))
-                except Exception:
-                    sharpe_val = None
+            sharpe_val = extract_trial_sharpe_ratio(trial)
             if sharpe_val is not None and sharpe_val < criteria.min_sharpe_ratio:
                 falsification_triggered = True
                 falsification_reasons.append(
@@ -230,7 +223,6 @@ class HypothesisManager:
                     f"({criteria.min_mean_ic})"
                 )
 
-        # If falsification triggered, transition to FALSIFIED
         if falsification_triggered:
             evidence_hashes = [trial.trial_hash]
             if scorecard is not None:
@@ -245,15 +237,7 @@ class HypothesisManager:
 
         # Check validation criteria
         if criteria is not None and criteria.min_validation_sharpe is not None:
-            sharpe_val = None
-            if (
-                isinstance(trial.headline_metrics, Mapping)
-                and "sharpe_ratio" in trial.headline_metrics
-            ):
-                try:
-                    sharpe_val = Decimal(str(trial.headline_metrics["sharpe_ratio"]))
-                except Exception:
-                    sharpe_val = None
+            sharpe_val = extract_trial_sharpe_ratio(trial)
 
             if (
                 sharpe_val is not None

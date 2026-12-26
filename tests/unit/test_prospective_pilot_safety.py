@@ -1,16 +1,17 @@
 """Regression tests for prospective review recovery and reporting."""
 
 import json
+from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from uuid import UUID
 
 import pytest
 
 from drift.ledger.sqlite import SQLiteLedger
-from drift.manager.book import append_manager_event, thaw
+from drift.manager.book import Json, append_manager_event, thaw
 from drift.manager.evidence_validity import CitationRow, citation_refusal
 from drift.manager.models import (
     EvidenceItem,
@@ -60,6 +61,25 @@ def collection(when: datetime) -> Collection:
     )
 
 
+def fixed_clock(value: datetime | Callable[[], datetime]) -> type[datetime]:
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            current = value() if callable(value) else value
+            return cls(
+                current.year,
+                current.month,
+                current.day,
+                current.hour,
+                current.minute,
+                current.second,
+                current.microsecond,
+                tzinfo=current.tzinfo,
+            )
+
+    return FixedClock
+
+
 def approve_fixture(
     state: Path, name: str, path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -91,7 +111,7 @@ def approve_fixture(
             if isinstance(row, dict) and isinstance(row.get("outcome_id"), str)
         }
     )
-    citations: Any = {
+    citations: dict[str, Json] = {
         identifier: {
             "purpose": "support"
             if rows[identifier]["symbol"] == proposal.symbol
@@ -102,10 +122,7 @@ def approve_fixture(
     }
     at = max(event.timestamp for event in events) + timedelta(microseconds=1)
 
-    class ReviewClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return at
+    ReviewClock = fixed_clock(lambda: at)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", ReviewClock)
@@ -530,11 +547,7 @@ def test_cli_restores_committed_review_after_receipt_write_interruption(
     early_path.write_text(early_proposal.model_dump_json())
     approve_fixture(tmp_path, "terra", early_path, monkeypatch)
 
-    class EarlyClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return when + timedelta(seconds=30)
+    EarlyClock = fixed_clock(lambda: when + timedelta(seconds=30))
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", EarlyClock)
@@ -542,11 +555,7 @@ def test_cli_restores_committed_review_after_receipt_write_interruption(
             apply_proposal(tmp_path, "observation", "terra", early_path)
     recovered_at = when + timedelta(minutes=1)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return recovered_at
+    Clock = fixed_clock(lambda: recovered_at)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", Clock)
@@ -598,11 +607,7 @@ def test_cli_restores_committed_review_after_receipt_write_interruption(
     proposal_path.write_text(proposal.model_dump_json())
     approve_fixture(tmp_path, "sol", proposal_path, monkeypatch)
 
-    class SubmitClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return recovered_at + timedelta(seconds=1)
+    SubmitClock = fixed_clock(lambda: recovered_at + timedelta(seconds=1))
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", SubmitClock)
@@ -658,10 +663,7 @@ def test_day_two_recovers_review_before_refreshing_old_files(
     second = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
     perform_daily(tmp_path, "observation", first, collection(first))
 
-    class FirstClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return first + timedelta(minutes=1)
+    FirstClock = fixed_clock(lambda: first + timedelta(minutes=1))
 
     for name in MODELS:
         folder = tmp_path / "observation" / name
@@ -728,10 +730,7 @@ def test_day_two_recovers_review_before_refreshing_old_files(
         with pytest.raises(OSError, match="interrupted"):
             perform_daily(tmp_path, "observation", second, collection(second))
 
-    class SecondClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return second + timedelta(minutes=1)
+    SecondClock = fixed_clock(lambda: second + timedelta(minutes=1))
 
     with monkeypatch.context() as patcher:
         patcher.setattr(run, "datetime", SecondClock)
@@ -835,11 +834,7 @@ def test_expired_review_does_not_block_other_books_pending_fill(
     approve_fixture(tmp_path, "terra", path, monkeypatch)
     submitted = friday + timedelta(minutes=1)
 
-    class SubmitClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return submitted
+    SubmitClock = fixed_clock(lambda: submitted)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", SubmitClock)
@@ -860,11 +855,7 @@ def test_expired_review_does_not_block_other_books_pending_fill(
         ),
     )
 
-    class MondayClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return monday
+    MondayClock = fixed_clock(lambda: monday)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.__main__.datetime", MondayClock)
@@ -941,10 +932,7 @@ def test_next_daily_requests_and_executes_timestamped_alpaca_trade(
         tmp_path, "observation", issued, replace(collection(issued), bars=(bar,))
     )
 
-    class SubmitClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return submitted_at
+    SubmitClock = fixed_clock(lambda: submitted_at)
 
     for index, name in enumerate(MODELS):
         submitted_at = issued + timedelta(minutes=index + 1)
@@ -1024,10 +1012,7 @@ def test_next_daily_requests_and_executes_timestamped_alpaca_trade(
         calls.append(kwargs)
         return market
 
-    class MondayClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return monday
+    MondayClock = fixed_clock(lambda: monday)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.__main__.datetime", MondayClock)
@@ -1097,10 +1082,7 @@ def test_next_daily_requests_and_executes_timestamped_alpaca_trade(
             "; benchmark begins after both first decisions while books were in cash"
         )
 
-        class LaterSubmitClock(datetime):
-            @classmethod
-            def now(cls, tz: object = None) -> Any:
-                return after_close + timedelta(minutes=1)
+        LaterSubmitClock = fixed_clock(lambda: after_close + timedelta(minutes=1))
 
         for name in MODELS:
             folder = tmp_path / "observation" / name
@@ -1211,11 +1193,7 @@ def test_expired_unanswered_review_has_explicit_ledger_resolution(
     original = (root / "receipt.json").read_bytes()
     monday = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return monday
+    Clock = fixed_clock(lambda: monday)
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     result = resolve_expired_review(
@@ -1255,11 +1233,7 @@ def test_review_resolution_refuses_before_cutoff_or_wrong_identifier(
     ledger_path = tmp_path / "observation" / "sol.sqlite"
     before = sha256(ledger_path.read_bytes()).hexdigest()
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return friday + timedelta(minutes=5)
+    Clock = fixed_clock(lambda: friday + timedelta(minutes=5))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     with pytest.raises(ValueError, match="not passed"):
@@ -1337,11 +1311,7 @@ def test_submission_records_after_review_and_seals_after_durable_decision(
     approve_fixture(tmp_path, "terra", path, monkeypatch)
     clocks = iter((submitted - timedelta(seconds=1), submitted, submitted, sealed))
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return next(clocks)
+    Clock = fixed_clock(lambda: next(clocks))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     result = apply_proposal(tmp_path, "observation", "terra", path)
@@ -1379,11 +1349,7 @@ def test_submission_records_after_review_and_seals_after_durable_decision(
     next_path = tmp_path / "next-proposal.json"
     next_path.write_text(next_proposal.model_dump_json(), encoding="utf-8")
 
-    class LaterClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return sealed + timedelta(minutes=1)
+    LaterClock = fixed_clock(lambda: sealed + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", LaterClock)
     second_result = apply_proposal(tmp_path, "observation", "terra", next_path)
@@ -1452,11 +1418,7 @@ def test_daily_submits_using_wall_clock_and_keeps_books_independent(
     approve_fixture(tmp_path, "terra", path, monkeypatch)
     times = iter(issued + timedelta(minutes=5, seconds=i) for i in range(4))
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return next(times)
+    Clock = fixed_clock(lambda: next(times))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     now = issued + timedelta(minutes=5)
@@ -1549,10 +1511,7 @@ def test_submission_refuses_clock_behind_newly_ingested_evidence(
     if not retry_in_session:
         from drift.prospective.run import resolve_expired_review
 
-        class AfterCutoff(datetime):
-            @classmethod
-            def now(cls, tz: object = None) -> Any:
-                return datetime(2026, 11, 30, 15, 0, tzinfo=UTC)
+        AfterCutoff = fixed_clock(lambda: datetime(2026, 11, 30, 15, 0, tzinfo=UTC))
 
         monkeypatch.setattr("drift.prospective.run.datetime", AfterCutoff)
         expired = resolve_expired_review(
@@ -1618,11 +1577,7 @@ def test_decision_without_same_session_commit_seal_remains_unverified(
         )
     )
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return next(clocks)
+    Clock = fixed_clock(lambda: next(clocks))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     with pytest.raises(ValueError, match="seal.*session"):
@@ -1682,11 +1637,7 @@ def test_execution_ignores_print_before_seal_and_uses_later_print(
     approve_fixture(tmp_path, "terra", proposal_path, monkeypatch)
     clocks = iter((submitted - timedelta(seconds=1), submitted, submitted, sealed))
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return next(clocks)
+    Clock = fixed_clock(lambda: next(clocks))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     result = apply_proposal(tmp_path, "observation", "terra", proposal_path)
@@ -1763,11 +1714,7 @@ def test_two_books_trade_new_authorized_symbol_independently(
     )
     times = iter(issued + timedelta(minutes=5, seconds=i) for i in range(8))
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return next(times)
+    Clock = fixed_clock(lambda: next(times))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     for name, quantity in (("terra", 1), ("sol", 2)):
@@ -1876,11 +1823,7 @@ def test_duplicate_recovers_decision_after_interrupted_seal(
     approve_fixture(tmp_path, "terra", path, monkeypatch)
     clocks = iter(issued + timedelta(minutes=5, seconds=second) for second in range(5))
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return next(clocks)
+    Clock = fixed_clock(lambda: next(clocks))
 
     monkeypatch.setattr(run, "datetime", Clock)
     original = append_manager_event
@@ -1935,10 +1878,7 @@ def test_expired_interrupted_submission_has_terminal_resolution(
     path.write_text(proposal.model_dump_json())
     approve_fixture(tmp_path, "terra", path, monkeypatch)
 
-    class BeforeCutoff(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=5)
+    BeforeCutoff = fixed_clock(lambda: issued + timedelta(minutes=5))
 
     original = append_manager_event
 
@@ -1953,10 +1893,7 @@ def test_expired_interrupted_submission_has_terminal_resolution(
         with pytest.raises(OSError, match="interrupted"):
             apply_proposal(tmp_path, "observation", "terra", path)
 
-    class AfterCutoff(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return datetime(2026, 11, 30, 15, 0, tzinfo=UTC)
+    AfterCutoff = fixed_clock(lambda: datetime(2026, 11, 30, 15, 0, tzinfo=UTC))
 
     with monkeypatch.context() as patcher:
         patcher.setattr(run, "datetime", AfterCutoff)
@@ -2059,11 +1996,7 @@ def test_daily_recovers_interrupted_shared_ingest(
 
     from drift.prospective.__main__ import _run
 
-    class RecoveryClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return later
+    RecoveryClock = fixed_clock(lambda: later)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.__main__.datetime", RecoveryClock)
@@ -2191,10 +2124,7 @@ def test_unverified_legacy_pending_observation_trades_are_not_executed(
     assert isinstance(ingested, dict) and ingested["status"] == "ingested"
     from drift.prospective.run import activate_supervision
 
-    class CutoverClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return later
+    CutoverClock = fixed_clock(lambda: later)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", CutoverClock)
@@ -2257,11 +2187,7 @@ def test_split_after_fill_blocks_valuation_until_adjusted(
     approve_fixture(tmp_path, "terra", path, monkeypatch)
     submitted = issued + timedelta(minutes=1)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return submitted
+    Clock = fixed_clock(lambda: submitted)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", Clock)
@@ -2354,11 +2280,7 @@ def test_pending_buy_is_not_filled_after_a_split(
     approve_fixture(tmp_path, "terra", path, monkeypatch)
     submitted = issued + timedelta(minutes=1)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return submitted
+    Clock = fixed_clock(lambda: submitted)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", Clock)
@@ -2428,11 +2350,7 @@ def test_corporate_action_outage_blocks_direct_manager_execution(
     approve_fixture(tmp_path, "terra", path, monkeypatch)
     submitted = issued + timedelta(minutes=1)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return submitted
+    Clock = fixed_clock(lambda: submitted)
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", Clock)
@@ -2478,10 +2396,7 @@ def test_interrupted_corporate_action_gap_blocks_both_books_and_recovers(
     first = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
     perform_daily(tmp_path, "observation", first, collection(first))
 
-    class CutoverClock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return first + timedelta(seconds=1)
+    CutoverClock = fixed_clock(lambda: first + timedelta(seconds=1))
 
     with monkeypatch.context() as patcher:
         patcher.setattr("drift.prospective.run.datetime", CutoverClock)
@@ -2565,11 +2480,7 @@ def test_new_submission_refuses_a_book_with_unreconciled_legacy_decision(
     path.write_text(proposed.model_dump_json(), encoding="utf-8")
     approve_fixture(tmp_path, "terra", path, monkeypatch)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return issued + timedelta(minutes=5)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=5))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     with pytest.raises(ValueError, match="unreconciled legacy"):
@@ -2633,11 +2544,7 @@ def test_observation_submission_refuses_wall_clock_before_review(
     approve_fixture(tmp_path, "terra", path, monkeypatch)
     submitted = issued + timedelta(minutes=5)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            del tz
-            return issued - timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued - timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     with pytest.raises(ValueError, match="before the saved review"):
@@ -3187,10 +3094,7 @@ def test_pilot_benchmark_rejects_intraday_close(
         tmp_path, "observation", issued, replace(collection(issued), bars=(bar,))
     )
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     for name in MODELS:
         receipt = json.loads(
@@ -3275,10 +3179,7 @@ def test_canceled_trade_after_interrupted_ingest_cannot_fill(
         tmp_path, "observation", issued, replace(collection(issued), bars=(bar,))
     )
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     for name in MODELS:
         folder = tmp_path / "observation" / name
@@ -3529,10 +3430,7 @@ def test_sequential_decisions_compare_after_intervening_fill(
         path.write_text(proposal.model_dump_json())
         approve_fixture(tmp_path, name, path, monkeypatch)
 
-        class Clock(datetime):
-            @classmethod
-            def now(cls, tz: object = None) -> Any:
-                return at
+        Clock = fixed_clock(lambda: at)
 
         with monkeypatch.context() as patcher:
             patcher.setattr("drift.prospective.run.datetime", Clock)
@@ -3665,3 +3563,66 @@ def test_sequential_decisions_compare_after_intervening_fill(
         comparison = report["benchmark_relative"]
         assert isinstance(comparison, dict)
         assert comparison["status"] == "unavailable"
+
+
+def test_complete_interrupted_review_pair_includes_comparison_claims_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective.run import (
+        _complete_interrupted_review_pair,
+        review_prompt,
+    )
+
+    friday = datetime(2026, 11, 27, 18, 10, tzinfo=UTC)
+    Clock = fixed_clock(lambda: friday)
+    monkeypatch.setattr("drift.prospective.run.datetime", Clock)
+    names = tuple(MODELS)
+    if len(names) < 2:
+        pytest.skip("paired review requires two active models")
+    first, second = names[0], names[1]
+    open_books(
+        tmp_path, "observation", build_packet(collection(friday), readiness=False)
+    )
+
+    from drift.manager import book as manager_book
+    from drift.prospective import run as prospective_run
+
+    real_append = manager_book.append_manager_event
+
+    def fail_second_review(*args: Any, **kwargs: Any) -> Any:
+        if (
+            kwargs.get("event_type") == "manager.prospective_review"
+            and args[0].path.name == f"{second}.sqlite"
+        ):
+            raise RuntimeError("interrupted before peer review write")
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(prospective_run, "append_manager_event", fail_second_review)
+    with pytest.raises(RuntimeError, match="interrupted before peer review write"):
+        export_contexts(tmp_path, "observation", friday)
+    monkeypatch.setattr(prospective_run, "append_manager_event", real_append)
+
+    _complete_interrupted_review_pair(tmp_path, [first])
+
+    peer_ledger = SQLiteLedger.open_existing(
+        tmp_path / "observation" / f"{second}.sqlite"
+    )
+    peer_review = next(
+        event
+        for event in reversed(peer_ledger.verified_events())
+        if event.event_type == "manager.prospective_review"
+    )
+    payload = thaw(peer_review.payload)
+    expected = review_prompt(
+        identity=MODELS[second],
+        proposal_id=str(payload["proposal_id"]),
+        as_of=str(payload["context_as_of"]),
+        context_path=str(tmp_path / "observation" / second / "context.json"),
+        comparison_claims=True,
+    )
+    assert payload["prompt"] == expected
+    assert (
+        "Cross-symbol citations require a validated comparison_claims array."
+        in expected
+    )
+    assert (tmp_path / "observation" / second / "prompt.txt").read_text() == expected

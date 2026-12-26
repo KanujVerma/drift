@@ -13,6 +13,7 @@ from drift.memory.postmortem import (
 )
 from drift.memory.recorder import (
     HYPOTHESIS_ENTITY_TYPE,
+    PARAMETER_SEARCH_SPACE_ENTITY_TYPE,
     POSTMORTEM_ENTITY_TYPE,
     TRIAL_ENTITY_TYPE,
     ResearchMemoryError,
@@ -23,6 +24,7 @@ from drift.memory.recorder import (
 __all__ = [
     "FORBIDDEN_VARIATION_TEMPLATES",
     "HYPOTHESIS_ENTITY_TYPE",
+    "PARAMETER_SEARCH_SPACE_ENTITY_TYPE",
     "POSTMORTEM_ENTITY_TYPE",
     "TRIAL_ENTITY_TYPE",
     "FailurePostmortemEngine",

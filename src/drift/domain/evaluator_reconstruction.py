@@ -14,13 +14,10 @@ proof of the absence of halts, and never promotion-grade evidence.
 """
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from functools import wraps
 from typing import Literal, Self
 from uuid import UUID
 
@@ -39,7 +36,6 @@ from drift.domain.common import (
     UTCDateTime,
 )
 from drift.domain.evaluator_lanes import (
-    ALPACA_LIMITATION_BOUNDED_COHORT,
     ALPACA_LIMITATION_COHORT_LISTING_ROLE,
     ALPACA_LIMITATION_RETROSPECTIVE_RECONSTRUCTION,
     ALPACA_LIMITATION_UNVERSIONED_BARS,
@@ -86,7 +82,8 @@ def _exact_reconstruction_value(value: object) -> tuple[object, int] | None:
     """Lossless typed key; no caller equality or claimed digest is trusted."""
     cls = type(value)
     if cls is str:
-        return (str, value), 128 + 4 * len(value)  # type: ignore[arg-type]
+        assert isinstance(value, str)
+        return (str, value), 128 + 4 * len(value)
     if cls in (type(None), bool, int):
         return (cls, value), 192
     if cls is Decimal:
@@ -137,28 +134,22 @@ _OBSERVATION_VALIDATION_REUSE: ContextVar[_ObservationValidationReuse | None] = 
 )
 
 
-@contextmanager
-def _reconstruction_validation_scope() -> Iterator[_ObservationValidationReuse]:
-    """Never share successes across independent roots, arms, reads or failures."""
-    cache = _ObservationValidationReuse()
-    token = _OBSERVATION_VALIDATION_REUSE.set(cache)
-    try:
-        yield cache
-    finally:
-        _OBSERVATION_VALIDATION_REUSE.reset(token)
-        cache.entries.clear()
-        cache.retained_bytes = 0
-
-
-def _with_reconstruction_validation_reuse[**P, T](
-    function: Callable[P, T],
-) -> Callable[P, T]:
-    @wraps(function)
-    def scoped(*args: P.args, **kwargs: P.kwargs) -> T:
-        with _reconstruction_validation_scope():
-            return function(*args, **kwargs)
-
-    return scoped
+def _canonicalize_retrospective_limitations(
+    values: tuple[str, ...], label: str
+) -> tuple[str, ...]:
+    if len(set(values)) != len(values):
+        raise ValueError(f"{label} limitations must be unique")
+    required = (
+        ALPACA_LIMITATION_RETROSPECTIVE_RECONSTRUCTION,
+        ALPACA_LIMITATION_UNVERSIONED_BARS,
+    )
+    if not set(required).issubset(values):
+        raise ValueError(
+            f"a reconstructed {label} requires its retrospective limitations"
+            if label != "reconstruction"
+            else "reconstruction requires its retrospective limitations"
+        )
+    return tuple(sorted(values))
 
 
 def cohort_authorization_hash(cohort: ExploratoryCohortAuthorizationV1) -> SHA256Hash:
@@ -357,15 +348,7 @@ class ExploratoryReconstructedSessionObservationV1(FrozenModel):
     @field_validator("acknowledged_limitations")
     @classmethod
     def canonicalize_limitations(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        if len(set(values)) != len(values):
-            raise ValueError("reconstruction limitations must be unique")
-        required = (
-            ALPACA_LIMITATION_RETROSPECTIVE_RECONSTRUCTION,
-            ALPACA_LIMITATION_UNVERSIONED_BARS,
-        )
-        if not set(required).issubset(values):
-            raise ValueError("reconstruction requires its retrospective limitations")
-        return tuple(sorted(values))
+        return _canonicalize_retrospective_limitations(values, "reconstruction")
 
     @model_validator(mode="after")
     def validate_reconstruction(self, info: ValidationInfo) -> Self:
@@ -415,20 +398,6 @@ def exploratory_reconstruction_hash(
     dump = observation.model_dump(mode="python")
     dump.pop("reconstruction_hash", None)
     return content_hash(dump)
-
-
-def cohort_required_limitations(
-    cohort: ExploratoryCohortAuthorizationV1,
-) -> tuple[NonBlankStr, ...]:
-    """Return the limitation any exploratory run over this cohort must bind."""
-    return (ALPACA_LIMITATION_BOUNDED_COHORT,)
-
-
-def exploratory_required_limitations(
-    observation: ExploratoryReconstructedSessionObservationV1,
-) -> tuple[NonBlankStr, ...]:
-    """Return the limitations the exploratory reconstruction always binds."""
-    return observation.acknowledged_limitations
 
 
 class ExploratoryCohortListingRoleV1(FrozenModel):

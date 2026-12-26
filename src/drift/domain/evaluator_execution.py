@@ -27,7 +27,6 @@ from drift.errors import DriftError
 from drift.serialization.canonical import content_hash
 
 ZERO = Decimal("0")
-BASIS_POINT_DENOMINATOR = Decimal("10000")
 
 
 class IndeterminateExecutionError(DriftError):
@@ -349,6 +348,7 @@ class RebalanceOutcomeV2(FrozenModel):
 
 def _validate_outcome(outcome: RebalanceOutcomeV1 | RebalanceOutcomeV2) -> None:
     """Hold the all-or-nothing shape both outcome versions share."""
+    plan = outcome.plan
     if outcome.classification == "rejected":
         if outcome.rejection is None:
             raise ValueError("a rejected rebalance requires its rejection")
@@ -356,12 +356,25 @@ def _validate_outcome(outcome: RebalanceOutcomeV1 | RebalanceOutcomeV2) -> None:
             raise ValueError("a rejected rebalance must commit zero fills")
         if not outcome.halt_stepping:
             raise ValueError("a rejected rebalance must halt session stepping")
-        if outcome.rejection.session_key != outcome.plan.session_key:
+        if plan.is_funded:
+            raise ValueError("a rejected rebalance requires an unfunded plan")
+        rejection = outcome.rejection
+        if rejection.session_key != plan.session_key:
             raise ValueError("rejection and plan must share a session")
+        if (
+            rejection.current_cash != plan.current_cash
+            or rejection.gross_sell_proceeds != plan.gross_sell_proceeds
+            or rejection.sell_transaction_costs != plan.sell_transaction_costs
+            or rejection.required_cash != plan.required_cash
+            or rejection.projected_cash != plan.projected_cash
+        ):
+            raise ValueError("rejection solvency figures must match the plan")
         return
     if outcome.rejection is not None:
         raise ValueError("an executed rebalance must not carry a rejection")
     if outcome.halt_stepping:
         raise ValueError("an executed rebalance must not halt session stepping")
-    if outcome.committed_fills != outcome.plan.planned_fills:
+    if not plan.is_funded:
+        raise ValueError("an executed rebalance requires a funded plan")
+    if outcome.committed_fills != plan.planned_fills:
         raise ValueError("an executed rebalance must commit every planned fill")

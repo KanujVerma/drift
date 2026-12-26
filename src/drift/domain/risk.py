@@ -59,11 +59,6 @@ class RiskVerdictStatus(StrEnum):
     KILL_SWITCH_ACTIVE = "kill_switch_active"
 
 
-# =========================================================================
-# Content Hash Functions
-# =========================================================================
-
-
 def compute_risk_policy_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     """Compute canonical content hash for RiskPolicyV1."""
     d = dict(unsigned)
@@ -86,11 +81,6 @@ def compute_risk_verdict_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     d = dict(unsigned)
     d.pop("verdict_hash", None)
     return content_hash(d)
-
-
-# =========================================================================
-# Domain Models
-# =========================================================================
 
 
 class RiskPolicyV1(FrozenModel):
@@ -176,11 +166,6 @@ class RiskVerdictV1(FrozenModel):
         if self.verdict_hash != expected:
             raise ValueError("risk verdict hash mismatch")
         return self
-
-
-# =========================================================================
-# Builders
-# =========================================================================
 
 
 def build_risk_policy(

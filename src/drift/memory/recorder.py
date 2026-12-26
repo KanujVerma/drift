@@ -13,6 +13,7 @@ from drift.domain.common import _freeze_json
 from drift.domain.events import AuditEvent
 from drift.domain.research_memory import (
     HYPOTHESIS_STATE_EVENT_TYPE,
+    PARAMETER_SEARCH_SPACE_EVENT_TYPE,
     POSTMORTEM_EVENT_TYPE,
     RESEARCH_MEMORY_SCHEMA_VERSION,
     TRIAL_EVENT_TYPE,
@@ -20,6 +21,8 @@ from drift.domain.research_memory import (
     FailurePostmortemV1,
     HypothesisLifecycleV1,
     HypothesisStateUpdatedAuditEventPayloadV1,
+    ParameterSearchSpaceRecordedAuditEventPayloadV1,
+    ParameterSearchSpaceV1,
     PostmortemRecordedAuditEventPayloadV1,
     ResearchTrialRecordV1,
     TrialRecordedAuditEventPayloadV1,
@@ -32,9 +35,11 @@ from drift.ledger.interface import AuditEventDraft, Ledger
 TRIAL_ENTITY_TYPE = "trial"
 POSTMORTEM_ENTITY_TYPE = "postmortem"
 HYPOTHESIS_ENTITY_TYPE = "hypothesis_lifecycle"
+PARAMETER_SEARCH_SPACE_ENTITY_TYPE = "parameter_search_space"
 
 __all__ = [
     "HYPOTHESIS_ENTITY_TYPE",
+    "PARAMETER_SEARCH_SPACE_ENTITY_TYPE",
     "POSTMORTEM_ENTITY_TYPE",
     "TRIAL_ENTITY_TYPE",
     "ResearchMemoryError",
@@ -124,6 +129,29 @@ class ResearchMemoryRecorder:
             timestamp=lifecycle.updated_at,
             entity_type=HYPOTHESIS_ENTITY_TYPE,
             entity_id=lifecycle.hypothesis_id,
+            payload=_freeze_json(payload.model_dump(mode="python")),
+            deduplication_key=dedup,
+        )
+        return self.ledger.append(draft)
+
+    def record_parameter_search_space(
+        self,
+        search_space: ParameterSearchSpaceV1,
+        *,
+        event_id: UUID | None = None,
+    ) -> AuditEvent:
+        """Atomically record and seal a parameter search space into the ledger."""
+        payload = ParameterSearchSpaceRecordedAuditEventPayloadV1(
+            search_space=search_space
+        )
+        dedup = f"m6:parameter_search_space:{search_space.search_space_id}"
+        draft = AuditEventDraft(
+            schema_version=RESEARCH_MEMORY_SCHEMA_VERSION,
+            event_id=event_id or deterministic_memory_uuid7(dedup),
+            event_type=PARAMETER_SEARCH_SPACE_EVENT_TYPE,
+            timestamp=search_space.created_at,
+            entity_type=PARAMETER_SEARCH_SPACE_ENTITY_TYPE,
+            entity_id=search_space.search_space_id,
             payload=_freeze_json(payload.model_dump(mode="python")),
             deduplication_key=dedup,
         )

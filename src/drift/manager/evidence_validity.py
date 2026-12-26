@@ -118,15 +118,6 @@ def citation_refusal(
         return f"unsupported_evidence: {row.evidence_id} lacks a source accession"
     if (
         row.source_label == "sec-companyfacts-pilot"
-        and len(parts) == 7
-        and parts[:2] == ["sec", "fact"]
-        and _DATE.fullmatch(parts[4])
-        and _DATE.fullmatch(parts[5])
-        and parts[6].isdigit()
-    ):
-        return f"unsupported_evidence: {row.evidence_id} lacks period and unit identity"
-    if (
-        row.source_label == "sec-companyfacts-pilot"
         and len(parts) >= 9
         and parts[:2] == ["sec", "fact"]
         and parts[3]

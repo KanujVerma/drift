@@ -1,5 +1,6 @@
 """Behavioral tests for orthogonal observation missingness and usability."""
 
+import json
 from dataclasses import replace
 from decimal import Decimal
 from typing import Literal
@@ -442,9 +443,9 @@ def test_research_eligibility_never_claims_tradability() -> None:
     result = h.assess(completed_query(h))
     assert isinstance(result, ObservationAssessmentV1)
 
-    dumped = result.model_dump(mode="python")
-    assert "tradable" not in dumped
-    assert "no_trade" not in dumped
+    serialized = json.dumps(result.model_dump(mode="json"))
+    assert "tradable" not in serialized
+    assert "no_trade" not in serialized
     assert result.eligibility.classification == "eligible"
 
 

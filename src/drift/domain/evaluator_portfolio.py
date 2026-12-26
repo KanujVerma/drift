@@ -427,10 +427,7 @@ def _validate_book(state: PortfolioStateV1 | PortfolioStateV2) -> None:
     # derived from the source-scoped economic occurrence and is independent
     # of every revisable date, so the same id is the same entitlement and
     # paying it twice creates cash from nothing.
-    if len(set(state.settled_claim_ids)) != len(state.settled_claim_ids):
-        raise ValueError("settled claim ids must be unique")
-    if tuple(sorted(state.settled_claim_ids)) != state.settled_claim_ids:
-        raise ValueError("settled claim ids must be canonically sorted")
+    _require_canonical_ids(state.settled_claim_ids, "settled claim ids")
     replayed = set(state.settled_claim_ids) & set(claim_ids)
     if replayed:
         raise ValueError(

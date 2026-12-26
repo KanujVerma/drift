@@ -69,61 +69,47 @@ class SimulatedOrderStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
-# =========================================================================
-# Content Hash Functions
-# =========================================================================
+def _compute_hash_without(
+    unsigned: Mapping[str, Any],
+    excluded_field: str,
+    money_fields: tuple[str, ...] = (),
+) -> SHA256Hash:
+    d = dict(unsigned)
+    d.pop(excluded_field, None)
+    for field in money_fields:
+        value = d.get(field)
+        if isinstance(value, Decimal):
+            d[field] = canonical_money(value)
+    return content_hash(d)
 
 
 def compute_market_execution_eligibility_hash(
     unsigned: Mapping[str, Any],
 ) -> SHA256Hash:
     """Compute canonical content hash for MarketExecutionEligibilityV1."""
-    d = dict(unsigned)
-    d.pop("eligibility_hash", None)
-    return content_hash(d)
+    return _compute_hash_without(unsigned, "eligibility_hash")
 
 
 def compute_simulated_order_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     """Compute canonical content hash for SimulatedOrderV1."""
-    d = dict(unsigned)
-    d.pop("order_hash", None)
-    if d.get("limit_price") is not None and isinstance(d["limit_price"], Decimal):
-        d["limit_price"] = canonical_money(d["limit_price"])
-    return content_hash(d)
+    return _compute_hash_without(unsigned, "order_hash", ("limit_price",))
 
 
 def compute_simulated_fill_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     """Compute canonical content hash for SimulatedFillV1."""
-    d = dict(unsigned)
-    d.pop("fill_hash", None)
-    if d.get("fill_price") is not None and isinstance(d["fill_price"], Decimal):
-        d["fill_price"] = canonical_money(d["fill_price"])
-    if d.get("transaction_costs") is not None and isinstance(
-        d["transaction_costs"], Decimal
-    ):
-        d["transaction_costs"] = canonical_money(d["transaction_costs"])
-    return content_hash(d)
+    return _compute_hash_without(
+        unsigned, "fill_hash", ("fill_price", "transaction_costs")
+    )
 
 
 def compute_simulated_rejection_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     """Compute canonical content hash for SimulatedRejectionV1."""
-    d = dict(unsigned)
-    d.pop("rejection_hash", None)
-    return content_hash(d)
+    return _compute_hash_without(unsigned, "rejection_hash")
 
 
 def compute_execution_reconciliation_hash(unsigned: Mapping[str, Any]) -> SHA256Hash:
     """Compute canonical content hash for ExecutionReconciliationV1."""
-    d = dict(unsigned)
-    d.pop("reconciliation_hash", None)
-    if d.get("cash") is not None and isinstance(d["cash"], Decimal):
-        d["cash"] = canonical_money(d["cash"])
-    return content_hash(d)
-
-
-# =========================================================================
-# Domain Models
-# =========================================================================
+    return _compute_hash_without(unsigned, "reconciliation_hash", ("cash",))
 
 
 class MarketExecutionEligibilityV1(FrozenModel):
@@ -261,11 +247,6 @@ class ExecutionReconciliationV1(FrozenModel):
         if self.reconciliation_hash != expected:
             raise ValueError("execution reconciliation hash mismatch")
         return self
-
-
-# =========================================================================
-# Builders
-# =========================================================================
 
 
 def build_market_execution_eligibility(

@@ -3,7 +3,6 @@
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
 
 import pytest
 from test_prospective_pilot_safety import collection
@@ -104,11 +103,18 @@ def test_original_books_are_readable_and_do_not_advance_unsealed_decisions(
     assert CENT_BASIS_ALLOCATION not in packet.limitations
     assert any(event.event_type == "manager.decision" for event in events)
     assert all(event.event_type != "manager.prospective_seal" for event in events)
-    report: Any = status_report(tmp_path, "observation", when + timedelta(minutes=3))
-    assert set(report["reports"]) == {"terra", "sol"}
-    assert report["reports"]["sol"]["cash"] == "9899"
-    assert report["decision_records"]["terra"] == 1
-    assert report["trusted_decision_records"]["terra"] == 0
+    report = status_report(tmp_path, "observation", when + timedelta(minutes=3))
+    reports = report["reports"]
+    assert isinstance(reports, dict)
+    assert set(reports) == {"terra", "sol"}
+    sol_report = reports["sol"]
+    assert isinstance(sol_report, dict)
+    assert sol_report["cash"] == "9899"
+    decision_records = report["decision_records"]
+    trusted_records = report["trusted_decision_records"]
+    assert isinstance(decision_records, dict) and isinstance(trusted_records, dict)
+    assert decision_records["terra"] == 1
+    assert trusted_records["terra"] == 0
     assert report["legacy_read_only_books"] == ["terra", "sol"]
     manager = PortfolioManager.recover(root / "terra.sqlite")
     with pytest.raises(ValueError, match="legacy.*read.only"):

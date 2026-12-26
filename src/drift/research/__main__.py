@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
@@ -121,11 +120,7 @@ def prepare(state: Path, *, now: datetime | None = None) -> dict[str, object]:
     bars, price_note, price_gaps = collect_prices(symbols, PRICE_START, end)
     statements, statement_gaps = collect_statements(state)
     suggestions = _suggestions(state)
-    counts = Counter(bar.symbol for bar in bars)
-    schedule = tuple(symbol for symbol in symbols if counts[symbol] >= 64)
-    if not schedule:
-        schedule = tuple(symbol for symbol in symbols if counts[symbol] > 0)
-    decision_day, settlement_day = choose_sessions(bars, schedule)
+    decision_day, settlement_day = choose_sessions(bars)
     from drift.historical.replay import decision_time
 
     cutoff = decision_time(decision_day)
@@ -259,7 +254,7 @@ def ingest_one(state: Path, batch_path: Path) -> dict[str, object]:
 
 def review(state: Path) -> dict[str, object]:
     """Rewrite the prompt from shares the ledger already holds."""
-    from drift.historical.replay import decision_time, historical_session
+    from drift.historical.replay import decision_time
     from drift.research.book import later_weekday, review_prompts
 
     receipt = _receipt(state)

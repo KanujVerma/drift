@@ -17,11 +17,12 @@ from uuid import UUID
 import pytest
 from pydantic import ValidationError
 
+from drift.domain.common import FrozenModel
 from drift.domain.hypotheses import Hypothesis
 from drift.domain.research_memory import (
     FailureCategory,
     HypothesisStatus,
-    ParameterSearchSpaceV1,
+    ResearchTrialRecordV1,
     TrialOutcome,
     build_failure_postmortem,
     build_hypothesis_lifecycle,
@@ -39,7 +40,6 @@ from drift.memory.recorder import ResearchMemoryRecorder
 
 TIMESTAMP = datetime(2026, 1, 15, 21, 0, 0, tzinfo=UTC)
 HYPOTHESIS_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd01")
-HYPOTHESIS_ID_2 = UUID("018f3a5b-6c7d-7890-8123-456789abcd02")
 EXPERIMENT_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd03")
 RUN_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd04")
 TRIAL_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd05")
@@ -51,45 +51,8 @@ POSTMORTEM_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd06")
 # =========================================================================
 
 
-def test_adversarial_bit_flip_tampering_hypothesis_lifecycle() -> None:
-    valid_lc = build_hypothesis_lifecycle(
-        hypothesis_id=HYPOTHESIS_ID_1,
-        status=HypothesisStatus.PROPOSED,
-        updated_at=TIMESTAMP,
-    )
-    raw = valid_lc.model_dump(mode="python")
-
-    # Flip the first hex character of the lifecycle hash
-    first_char = raw["lifecycle_hash"][0]
-    flipped_char = "0" if first_char != "0" else "1"
-    raw["lifecycle_hash"] = flipped_char + raw["lifecycle_hash"][1:]
-
-    with pytest.raises(ValidationError, match="hash mismatch"):
-        valid_lc.__class__.model_validate(raw)
-
-
-def test_adversarial_bit_flip_tampering_postmortem() -> None:
-    valid_pm = build_failure_postmortem(
-        postmortem_id=POSTMORTEM_ID_1,
-        experiment_id=EXPERIMENT_ID_1,
-        run_id=RUN_ID_1,
-        failure_category=FailureCategory.DRAWDOWN_BREACH,
-        root_cause_summary="Drawdown exceeded 20%",
-        lessons_learned="Stop loss required",
-        created_at=TIMESTAMP,
-    )
-    raw = valid_pm.model_dump(mode="python")
-
-    first_char = raw["postmortem_hash"][0]
-    flipped_char = "0" if first_char != "0" else "1"
-    raw["postmortem_hash"] = flipped_char + raw["postmortem_hash"][1:]
-
-    with pytest.raises(ValidationError, match="hash mismatch"):
-        valid_pm.__class__.model_validate(raw)
-
-
-def test_adversarial_bit_flip_tampering_trial_record() -> None:
-    valid_trial = build_research_trial_record(
+def _sample_trial() -> ResearchTrialRecordV1:
+    return build_research_trial_record(
         trial_id=TRIAL_ID_1,
         hypothesis_id=HYPOTHESIS_ID_1,
         experiment_id=EXPERIMENT_ID_1,
@@ -100,33 +63,55 @@ def test_adversarial_bit_flip_tampering_trial_record() -> None:
         trial_outcome=TrialOutcome.SUPERIOR,
         created_at=TIMESTAMP,
     )
-    raw = valid_trial.model_dump(mode="python")
 
-    first_char = raw["trial_hash"][0]
-    flipped_char = "0" if first_char != "0" else "1"
-    raw["trial_hash"] = flipped_char + raw["trial_hash"][1:]
 
+def _tamper_hash(model: FrozenModel, hash_field: str) -> dict[str, object]:
+    raw: dict[str, object] = model.model_dump(mode="python")
+    value = str(raw[hash_field])
+    raw[hash_field] = ("0" if value[0] != "0" else "1") + value[1:]
+    return raw
+
+
+@pytest.mark.parametrize(
+    ("kind", "hash_field"),
+    [
+        ("lifecycle", "lifecycle_hash"),
+        ("postmortem", "postmortem_hash"),
+        ("trial", "trial_hash"),
+        ("space", "search_space_hash"),
+    ],
+)
+def test_adversarial_bit_flip_tampering(kind: str, hash_field: str) -> None:
+    model: FrozenModel
+    if kind == "lifecycle":
+        model = build_hypothesis_lifecycle(
+            hypothesis_id=HYPOTHESIS_ID_1,
+            status=HypothesisStatus.PROPOSED,
+            updated_at=TIMESTAMP,
+        )
+    elif kind == "postmortem":
+        model = build_failure_postmortem(
+            postmortem_id=POSTMORTEM_ID_1,
+            experiment_id=EXPERIMENT_ID_1,
+            run_id=RUN_ID_1,
+            failure_category=FailureCategory.DRAWDOWN_BREACH,
+            root_cause_summary="Drawdown exceeded 20%",
+            lessons_learned="Stop loss required",
+            created_at=TIMESTAMP,
+        )
+    elif kind == "trial":
+        model = _sample_trial()
+    else:
+        model = build_parameter_search_space(
+            search_space_id=UUID("018f3a5b-6c7d-7890-8123-456789abcd07"),
+            strategy_type="b4_momentum",
+            dimension_names=("lookback",),
+            total_trials=1,
+            evaluated_parameter_hashes=("a" * 64,),
+            created_at=TIMESTAMP,
+        )
     with pytest.raises(ValidationError, match="hash mismatch"):
-        valid_trial.__class__.model_validate(raw)
-
-
-def test_adversarial_bit_flip_tampering_parameter_space() -> None:
-    valid_space = build_parameter_search_space(
-        search_space_id=UUID("018f3a5b-6c7d-7890-8123-456789abcd07"),
-        strategy_type="b4_momentum",
-        dimension_names=("lookback",),
-        total_trials=1,
-        evaluated_parameter_hashes=("a" * 64,),
-        created_at=TIMESTAMP,
-    )
-    raw = valid_space.model_dump(mode="python")
-
-    first_char = raw["search_space_hash"][0]
-    flipped_char = "0" if first_char != "0" else "1"
-    raw["search_space_hash"] = flipped_char + raw["search_space_hash"][1:]
-
-    with pytest.raises(ValidationError, match="hash mismatch"):
-        ParameterSearchSpaceV1.model_validate(raw)
+        type(model).model_validate(_tamper_hash(model, hash_field))
 
 
 # =========================================================================
@@ -138,17 +123,7 @@ def test_adversarial_duplicate_trial_rejected(tmp_path: Path) -> None:
     ledger = SQLiteLedger(tmp_path / "adversarial.sqlite3")
     recorder = ResearchMemoryRecorder(ledger)
 
-    trial = build_research_trial_record(
-        trial_id=TRIAL_ID_1,
-        hypothesis_id=HYPOTHESIS_ID_1,
-        experiment_id=EXPERIMENT_ID_1,
-        run_id=RUN_ID_1,
-        strategy_type="b4_momentum",
-        parameters={"lookback": 20},
-        headline_metrics={"sharpe_ratio": "1.2"},
-        trial_outcome=TrialOutcome.SUPERIOR,
-        created_at=TIMESTAMP,
-    )
+    trial = _sample_trial()
 
     recorder.record_trial(trial)
 
@@ -220,17 +195,7 @@ def test_adversarial_sqlite_ledger_tampering_rejected(tmp_path: Path) -> None:
     ledger = SQLiteLedger(db_path)
     recorder = ResearchMemoryRecorder(ledger)
 
-    trial = build_research_trial_record(
-        trial_id=TRIAL_ID_1,
-        hypothesis_id=HYPOTHESIS_ID_1,
-        experiment_id=EXPERIMENT_ID_1,
-        run_id=RUN_ID_1,
-        strategy_type="b4_momentum",
-        parameters={"lookback": 20},
-        headline_metrics={"sharpe_ratio": "1.2"},
-        trial_outcome=TrialOutcome.SUPERIOR,
-        created_at=TIMESTAMP,
-    )
+    trial = _sample_trial()
     recorder.record_trial(trial)
 
     # Direct database connection attempting to modify immutable ledger

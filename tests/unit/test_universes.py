@@ -509,7 +509,7 @@ def test_membership_correction_cannot_change_its_logical_event_owner(
 
 
 def test_source_definition_must_itself_be_causally_selected() -> None:
-    definition, context = membership_context(
+    _definition, context = membership_context(
         (membership(2550, MembershipEffect.INCLUDED, "2019-01-02T00:00:00Z"),)
     )
     subject = UniverseDefinitionSubjectV1(universe_id=uid(2400), universe_version="1")
@@ -569,11 +569,8 @@ def test_membership_correction_and_withdrawal_replay_by_cutoff(withdraw: bool) -
     )
     assert content_hash(original) in before.evidence.selected_record_hashes
     assert content_hash(original) not in after.evidence.selected_record_hashes
-    assert (
-        content_hash(correction) not in after.evidence.selected_record_hashes
-        if withdraw
-        else True
-    )
+    if withdraw:
+        assert content_hash(correction) not in after.evidence.selected_record_hashes
     old_definition, old_context = membership_context((previous, original))
     old_query = member_query(old_definition, old_context, cutoff="2020-06-02T00:00:00Z")
     target = IdentityReferenceV1(kind=IdentityKind.LISTING, internal_id=uid(1))
@@ -672,7 +669,6 @@ def structural_inputs(
     )
     from drift.markets.universes import (
         STRICT_CLASSIFICATION_CONTRACT_HASH,
-        StructuralResolutionContext,
     )
 
     base_definition, universe = membership_context(
@@ -703,32 +699,18 @@ def structural_inputs(
     )
     relationship_manifest, relationship_decision = relationship_dataset(relationships)
     classified = classification_record(2680)
+    updates: dict[str, object] = {
+        "instrument_form": InstrumentForm(instrument_kind),
+        "domestic_status": DomesticStatus(domestic_status),
+    }
     if classification_kind != "supported":
-        classified = classified.model_copy(
-            update={"issuer_form": IssuerForm(classification_kind)}
-        )
-        classified = classified.model_copy(
-            update={
-                "revision": classified.revision.model_copy(
-                    update={
-                        "payload_hash": content_hash(
-                            assertion_version_payload(classified)
-                        ),
-                    }
-                )
-            }
-        )
-    classified = classified.model_copy(
-        update={
-            "instrument_form": InstrumentForm(instrument_kind),
-            "domestic_status": DomesticStatus(domestic_status),
-        }
-    )
+        updates["issuer_form"] = IssuerForm(classification_kind)
+    classified = classified.model_copy(update=updates)
     classified = classified.model_copy(
         update={
             "revision": classified.revision.model_copy(
                 update={
-                    "payload_hash": content_hash(assertion_version_payload(classified)),
+                    "payload_hash": content_hash(assertion_version_payload(classified))
                 }
             )
         }

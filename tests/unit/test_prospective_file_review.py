@@ -240,7 +240,6 @@ def managed_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         body=body,
         rows=rows,
         listed=listed,
-        path=path,
         items=items,
         answer=answer,
         write_history=write_history,
@@ -504,3 +503,40 @@ def test_scheduled_prompt_cannot_substitute_for_a_direct_owner_message() -> None
     }
     actual = AuthorityRead(thread_id=thread, item_id=scheduled["itemId"])
     assert not _direct_owner_message(scheduled, actual)
+
+
+def test_claim_file_turn_rejects_mismatched_binding_fields(tmp_path: Path) -> None:
+    from datetime import date
+
+    day = date(2026, 11, 27)
+    now = datetime(2026, 11, 27, 21, 0, tzinfo=UTC)
+    body = b'{"plan_schema":{},"evidence":[]}'
+    task_1 = f"scheduled-task:{uuid7()}"
+    task_2 = f"scheduled-task:{uuid7()}"
+    authority = AuthorityRead(thread_id="t1", item_id="i1")
+    native_plan.claim_file_turn(
+        tmp_path,
+        day,
+        "a" * 64,
+        body,
+        now,
+        timer_task_id=task_1,
+        authority=authority,
+        cwd=tmp_path,
+    )
+    for bad_task, bad_authority, bad_cwd in (
+        (task_2, authority, tmp_path),
+        (task_1, AuthorityRead(thread_id="t2", item_id="i1"), tmp_path),
+        (task_1, authority, tmp_path / "other"),
+    ):
+        with pytest.raises(ValueError, match="already claimed"):
+            native_plan.claim_file_turn(
+                tmp_path,
+                day,
+                "a" * 64,
+                body,
+                now,
+                timer_task_id=bad_task,
+                authority=bad_authority,
+                cwd=bad_cwd,
+            )
