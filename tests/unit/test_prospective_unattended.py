@@ -1031,3 +1031,36 @@ def test_linux_contract_keeps_original_prompt_and_restricts_citations(
     assert b"Never reuse another ticker" not in old.prompt(frozen)
     assert old.prompt(frozen).endswith(b"Do not use any tools.\n\n" + frozen)
     assert current.prompt(frozen).endswith(b"Do not use any tools.\n\n" + frozen)
+
+
+def test_table_prompt_round_trip_and_limit(tmp_path: Path) -> None:
+    rows: list[dict[str, str | None]] = [
+        {"symbol": "ABC", "summary": "π", "price": None},
+        {"symbol": "XYZ", "summary": "no"},
+    ]
+    review = {"context": {"evidence": rows}, "instruction": "preserve"}
+    frozen = json.dumps(review).encode()
+    config = native_worker.WorkerConfiguration(
+        contract="codex-0.175.0-driftcycle-v3",
+        request_id=uuid7(),
+        cwd=tmp_path,
+        binary=tmp_path / "codex",
+        review_sha256=hashlib.sha256(frozen).hexdigest(),
+        instructions_sha256="a" * 64,
+        bootstrap_sha256=native_worker.BOOTSTRAP_SHA256,
+        disabled_mcp_servers=(),
+    )
+    packed = json.loads(config.prompt(frozen).split(b"\n\n", 2)[2])
+    table = packed["context"]["evidence"]
+    packed["context"]["evidence"] = [
+        dict(zip(table["columns"], row, strict=True)) for row in table["rows"]
+    ]
+    assert table["absent"] == {"1": ["price"]}
+    del packed["context"]["evidence"][1]["price"]
+    assert packed == review
+    rows[0]["summary"] = "x" * 1048576
+    huge = json.dumps(review).encode()
+    with pytest.raises(ValueError, match="before claim"):
+        config.model_copy(
+            update={"review_sha256": hashlib.sha256(huge).hexdigest()}
+        ).prompt(huge)

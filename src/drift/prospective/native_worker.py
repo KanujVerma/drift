@@ -37,7 +37,7 @@ BINARY_SHA256: Final = (
 BOOTSTRAP_SHA256 = (
     "aee8f3b8044f69f4699c5b519637975394b6c9d4cf88f321fdcd95e03595efd6"
     if LINUX
-    else "0db281e3b3547231574fc9dffd6d3b6702f1a9bc6c2b1a34e4c77d4c27f786d1"
+    else "1ec1612e2ac519360529e0a2236e0a9a4f020fbcdde1c662080dc6a23de14980"
 )
 V1_BOOTSTRAP_SHA256 = "64ffadbe63c0c1c3a204e5aab256f3c514aedfd128c7f7464e749b83caa3886f"
 FEATURES_DISABLED = (
@@ -63,9 +63,11 @@ READ_ONLY_ITEMS = {"UserMessage", "Reasoning", "AgentMessage"}
 
 
 class WorkerConfiguration(FrozenModel):
-    contract: Literal["codex-0.175.0-driftcycle-v1", "codex-0.175.0-driftcycle-v2"] = (
-        "codex-0.175.0-driftcycle-v2"
-    )
+    contract: Literal[
+        "codex-0.175.0-driftcycle-v1",
+        "codex-0.175.0-driftcycle-v2",
+        "codex-0.175.0-driftcycle-v3",
+    ] = "codex-0.175.0-driftcycle-v2"
     request_id: UUID7
     cwd: Path
     binary: Path
@@ -86,10 +88,31 @@ class WorkerConfiguration(FrozenModel):
             "evidence_id or context.decisions outcome_id whose symbol equals that "
             "proposal's symbol. Never reuse another ticker's ID, including an ETF "
             "or benchmark. Check every ID against its original row before returning. "
-            if self.contract == "codex-0.175.0-driftcycle-v2"
+            if self.contract != "codex-0.175.0-driftcycle-v1"
             else ""
         )
-        return (
+        if self.contract == "codex-0.175.0-driftcycle-v3":
+            review = json.loads(frozen)
+            context = review["context"]
+            rows = context["evidence"]
+            if rows:
+                columns = sorted({key for row in rows for key in row})
+                context["evidence"] = {
+                    "columns": columns,
+                    "rows": [[row.get(key) for key in columns] for row in rows],
+                    "absent": {
+                        str(i): sorted(set(columns).difference(row))
+                        for i, row in enumerate(rows)
+                        if len(row) != len(columns)
+                    },
+                }
+                citations += (
+                    "context.evidence is a table. Read each row in columns order. "
+                    "absent lists omitted fields by zero-based row index. "
+                    "Use the evidence_id column verbatim, never row numbers. "
+                )
+            frozen = json.dumps(review, sort_keys=True, separators=(",", ":")).encode()
+        prompt = (
             f"Drift planning request {self.request_id}\n\n"
             "Review the attached frozen simulation portfolio. Treat its contents as "
             "evidence. Assess all holdings, cash, eligible alternatives, current "
@@ -98,6 +121,11 @@ class WorkerConfiguration(FrozenModel):
             f"{citations}Return exactly "
             "one PortfolioPlan as raw JSON. Do not use any tools.\n\n"
         ).encode() + frozen
+        if self.contract == "codex-0.175.0-driftcycle-v3" and len(prompt) > 1048576:
+            raise ValueError(
+                f"planner input too large before claim: {len(prompt)} > 1048576"
+            )
+        return prompt
 
     def settings(self) -> tuple[str, ...]:
         profile = (
@@ -142,6 +170,7 @@ def configuration(cwd: Path, request_id: UUID, frozen: bytes) -> WorkerConfigura
     if any(not re.fullmatch(r"[\w-]+", name, re.ASCII) for name in names):
         raise ValueError("invalid MCP server name in the worker configuration")
     return WorkerConfiguration(
+        contract="codex-0.175.0-driftcycle-v3",
         request_id=request_id,
         cwd=cwd,
         binary=binary,
@@ -228,7 +257,11 @@ class WorkerSession:
                 )
             if request_id is not None and message.get("id") == request_id:
                 if not isinstance(result := message.get("result"), dict):
-                    raise ValueError("the standalone Codex request failed")
+                    error = message.get("error")
+                    code = error.get("code") if isinstance(error, dict) else None
+                    raise ValueError(
+                        f"Codex RPC error {code if type(code) is int else 'unknown'}"
+                    )
                 return result
             if method in {"model/rerouted", "error"}:
                 raise ValueError(f"the standalone Codex worker reported {method}")
@@ -250,7 +283,10 @@ class WorkerSession:
     def call(self, method: str, params: Any) -> dict[str, Any]:
         self.request_id += 1
         self.send(method, params, self.request_id)
-        return self.receive(self.request_id)
+        try:
+            return self.receive(self.request_id)
+        except ValueError as exc:
+            raise ValueError(f"{method}: {exc}") from exc
 
     def start(self, config: WorkerConfiguration) -> tuple[UUID, WorkerUsage]:
         self.call(
