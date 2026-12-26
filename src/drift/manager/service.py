@@ -25,6 +25,7 @@ from drift.domain.events import AuditEvent
 from drift.errors import DriftError, DuplicateEventError, LedgerIntegrityError
 from drift.evaluator.portfolio import PortfolioAccountingKernel
 from drift.ledger.sqlite import SQLiteLedger
+from drift.manager._verified_cache import verified_events_cached
 from drift.manager.book import (
     DECISION,
     FEEDBACK,
@@ -180,7 +181,7 @@ def _serialize_pilot_book[**P, R](
                         live_write_allowed,
                     )
 
-                    events = self._ledger.verified_events()
+                    events = verified_events_cached(self._ledger)
                     _, mandate, *_ = load_inputs(events)
                     if WHOLE_PORTFOLIO_V1 in mandate.acknowledgements:
                         if method.__name__ != "propose":
@@ -200,7 +201,7 @@ def _serialize_pilot_book[**P, R](
             from drift.prospective.locking import pilot_lock
 
             with pilot_lock(path.parent.parent):
-                packet, mandate, *_ = replay(self._ledger.verified_events())
+                packet, mandate, *_ = load_inputs(verified_events_cached(self._ledger))
                 _require_window_binding(packet, mandate)
                 if (
                     path.parent.name == "observation"
@@ -299,7 +300,7 @@ class PortfolioManager:
         if not _publish_new_ledger(path, build):
             return cls._reopen(path, packet, mandate)
         ledger = SQLiteLedger(path, create_schema=False)
-        replay(ledger.verified_events())
+        replay(verified_events_cached(ledger))
         return cls(ledger), {"status": "opened"}
 
     @classmethod
@@ -308,7 +309,7 @@ class PortfolioManager:
     ) -> tuple[PortfolioManager, Json]:
         """Reopen an existing ledger without writing into an unrelated file."""
         ledger = _open_verified(path)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         if not events:
             message = "ledger has no portfolio book"
             raise ManagerError(message)
@@ -327,7 +328,7 @@ class PortfolioManager:
         """Reload a book from its ledger and refuse a broken chain."""
         ledger = _open_verified(path)
         try:
-            _, mandate, *_ = replay(ledger.verified_events())
+            _, mandate, *_ = replay(verified_events_cached(ledger))
         except LedgerIntegrityError as error:
             raise ManagerError(str(error)) from error
         if (
@@ -346,7 +347,7 @@ class PortfolioManager:
         whole_intent_hash: str | None = None,
     ) -> Json:
         """Validate one proposal and simulate it only when it is eligible."""
-        events = self._ledger.verified_events()
+        events = verified_events_cached(self._ledger)
         packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
         packet = packet_through(events, until=proposal.as_of)
         requires_supervision = PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
@@ -595,7 +596,7 @@ class PortfolioManager:
                 message = "the ledger changed before this proposal was recorded"
                 raise ManagerError(message) from error
             raise
-        appended = self._ledger.verified_events()
+        appended = verified_events_cached(self._ledger)
         appended_id = deterministic_memory_uuid7(f"manager:{dedup}")
         prefix = _events_through(appended, appended_id)
         checked, _mandate, *_ignored, checked_kernel = replay(prefix)
@@ -621,7 +622,7 @@ class PortfolioManager:
         A cited-price book is refused. Missing, stale, future, and
         pre-decision observations do not become fills.
         """
-        events = self._ledger.verified_events()
+        events = verified_events_cached(self._ledger)
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
         if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements:
             markers = [
@@ -822,7 +823,7 @@ class PortfolioManager:
                         head=head,
                     )
                 )
-                head = _head(self._ledger.verified_events())
+                head = _head(verified_events_cached(self._ledger))
                 continue
             if not coverage_available:
                 continue
@@ -910,7 +911,7 @@ class PortfolioManager:
                         head=head,
                     )
                 )
-                head = _head(self._ledger.verified_events())
+                head = _head(verified_events_cached(self._ledger))
                 used.add(chosen.evidence_id)
                 continue
             if (
@@ -956,7 +957,7 @@ class PortfolioManager:
                         head=head,
                     )
                 )
-                head = _head(self._ledger.verified_events())
+                head = _head(verified_events_cached(self._ledger))
                 used.add(chosen.evidence_id)
                 continue
             step_advances = advances if not advanced else []
@@ -988,7 +989,9 @@ class PortfolioManager:
             )
             head = appended.event_hash
             used.add(chosen.evidence_id)
-            _checked, *_ignored, checked_kernel = replay(self._ledger.verified_events())
+            _checked, *_ignored, checked_kernel = replay(
+                verified_events_cached(self._ledger)
+            )
             if take_snapshot(checked_kernel, packet) != payload["snapshot"]:
                 message = "recorded fill does not replay"
                 raise LedgerIntegrityError(message)
@@ -1026,7 +1029,7 @@ class PortfolioManager:
     @_serialize_pilot_book
     def mark(self, as_of: datetime) -> Json:
         """Mark held names at cited close observations. Partial marks are refused."""
-        events = self._ledger.verified_events()
+        events = verified_events_cached(self._ledger)
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
         opening_packet = packet
         packet = packet_through(events, until=as_of)
@@ -1198,7 +1201,7 @@ class PortfolioManager:
             payload=payload,
             expected_previous_hash=_head(events),
         )
-        replay(self._ledger.verified_events())
+        replay(verified_events_cached(self._ledger))
         return _result(
             status="marked",
             reasons=("marked: holdings are marked from cited close observations",),
@@ -1218,7 +1221,7 @@ class PortfolioManager:
         include_exact_nav: bool = False,
     ) -> Json:
         """Point-in-time inputs, decisions, and outcomes for a later review."""
-        events = self._ledger.verified_events()
+        events = verified_events_cached(self._ledger)
         packet, mandate, *_rest, kernel = replay(events, until=as_of)
         packet = packet_through(events, until=as_of)
         whole = WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
@@ -1431,7 +1434,7 @@ class PortfolioManager:
     @_serialize_pilot_book
     def report(self, as_of: datetime) -> Json:
         """Performance, risk inputs, benchmark, and system costs, kept apart."""
-        return self._report_from_events(self._ledger.verified_events(), as_of)
+        return self._report_from_events(verified_events_cached(self._ledger), as_of)
 
     def _report_from_events(
         self, events: tuple[AuditEvent, ...], as_of: datetime
@@ -1548,7 +1551,7 @@ class PortfolioManager:
     @_serialize_pilot_book
     def reflect(self, request: ReflectionRequest) -> Json:
         """Record an evidence-based reflection. It does not trade or retune."""
-        events = self._ledger.verified_events()
+        events = verified_events_cached(self._ledger)
         packet, mandate, _ph, _mh, book_id, kernel = replay(events)
         packet = packet_through(events, until=request.as_of)
         if request.as_of < _kernel_time(events):
@@ -1623,7 +1626,7 @@ class PortfolioManager:
             payload={"reflection": reflection},
             expected_previous_hash=_head(events),
         )
-        _checked, *_rest, checked_kernel = replay(self._ledger.verified_events())
+        _checked, *_rest, checked_kernel = replay(verified_events_cached(self._ledger))
         if take_snapshot(checked_kernel, packet) != before:
             message = "reflection changed the book"
             raise LedgerIntegrityError(message)
@@ -1632,7 +1635,7 @@ class PortfolioManager:
     @_serialize_pilot_book
     def feedback(self, note: FeedbackNote) -> Json:
         """Store supervising-user feedback without changing the book."""
-        events = self._ledger.verified_events()
+        events = verified_events_cached(self._ledger)
         packet, _mandate, _ph, _mh, book_id, kernel = replay(events)
         if note.as_of < _kernel_time(events):
             return _note_result(
@@ -1666,7 +1669,7 @@ class PortfolioManager:
             payload={"feedback": body},
             expected_previous_hash=_head(events),
         )
-        _checked, *_rest, checked_kernel = replay(self._ledger.verified_events())
+        _checked, *_rest, checked_kernel = replay(verified_events_cached(self._ledger))
         if take_snapshot(checked_kernel, packet) != before:
             message = "feedback changed the book"
             raise LedgerIntegrityError(message)
@@ -1675,7 +1678,7 @@ class PortfolioManager:
     @_serialize_pilot_book
     def ingest(self, batch: IngestBatch) -> Json:
         """Append inputs that stay invisible before their availability time."""
-        events = self._ledger.verified_events()
+        events = verified_events_cached(self._ledger)
         _opening, _mandate, _ph, _mh, book_id, kernel = replay(events)
         latest = max(event.timestamp for event in events)
         when = batch.available_at
@@ -1713,7 +1716,7 @@ class PortfolioManager:
             payload=payload,
             expected_previous_hash=_head(events),
         )
-        appended = self._ledger.verified_events()
+        appended = verified_events_cached(self._ledger)
         ingest_id = deterministic_memory_uuid7(f"manager:{dedup}")
         prefix = _events_through(appended, ingest_id)
         replayed_packet, *_rest, replayed_kernel = replay(prefix)
@@ -1804,7 +1807,7 @@ def _append_opening(
         payload=payload,
         expected_previous_hash=None,
     )
-    replay(ledger.verified_events())
+    replay(verified_events_cached(ledger))
 
 
 def _publish_new_ledger(path: Path, build: Callable[[Path], None]) -> bool:
@@ -1832,7 +1835,7 @@ def _open_verified(path: Path) -> SQLiteLedger:
         raise ManagerError(message)
     probe = SQLiteLedger.open_existing(path)
     try:
-        probe.verify_chain()
+        verified_events_cached(probe)
     except LedgerIntegrityError as error:
         raise ManagerError(str(error)) from error
     return SQLiteLedger(path, create_schema=False)
@@ -2409,7 +2412,7 @@ def _pilot_invalidations_agree(ledger: SQLiteLedger, as_of: datetime) -> bool:
         path = ledger.path.parent / name
         if not path.is_file():
             return False
-        events = SQLiteLedger.open_existing(path).verified_events()
+        events = verified_events_cached(SQLiteLedger.open_existing(path))
         packet = packet_through(events, until=as_of)
         notices.append(
             tuple(
@@ -2514,7 +2517,7 @@ def _pilot_coverage_available(
         path = ledger.path.parent / name
         if not path.is_file():
             return False
-        events = SQLiteLedger.open_existing(path).verified_events()
+        events = verified_events_cached(SQLiteLedger.open_existing(path))
         checks = [
             event for event in events if event.event_type == PROSPECTIVE_CA_STATUS
         ]
@@ -3151,7 +3154,7 @@ def _paired_close_benchmark(
         if not path.is_file():
             return unavailable
         source = SQLiteLedger(path, create_schema=False)
-        events = source.verified_events()
+        events = verified_events_cached(source)
         barriers = _execution_barriers(source, as_of)
         first: datetime | None = None
         for event in events:

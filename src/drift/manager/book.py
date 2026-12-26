@@ -5,6 +5,8 @@ authority and they do not use realized-session stamp binding.
 """
 
 import json
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import date, datetime
 from typing import Literal, cast
@@ -398,6 +400,20 @@ def apply_recorded_effect(
         raise LedgerIntegrityError(message)
 
 
+_INPUTS_CACHE_MAX = 256
+_INPUTS_LOCK = threading.Lock()
+_INPUTS_CACHE: OrderedDict[
+    int,
+    tuple[AuditEvent, tuple[ResearchPacket, SimulationMandate, str, str, UUID]],
+] = OrderedDict()
+
+
+def clear_load_inputs_cache() -> None:
+    """Drop every cached opening-input parse result."""
+    with _INPUTS_LOCK:
+        _INPUTS_CACHE.clear()
+
+
 def load_inputs(
     events: tuple[AuditEvent, ...],
 ) -> tuple[ResearchPacket, SimulationMandate, str, str, UUID]:
@@ -405,7 +421,14 @@ def load_inputs(
     if not events or events[0].event_type != OPENED:
         message = "ledger does not start with a portfolio book"
         raise LedgerIntegrityError(message)
-    payload = thaw(events[0].payload)
+    opening_event = events[0]
+    cache_key = id(opening_event)
+    with _INPUTS_LOCK:
+        cached = _INPUTS_CACHE.get(cache_key)
+        if cached is not None and cached[0] is opening_event:
+            _INPUTS_CACHE.move_to_end(cache_key)
+            return cached[1]
+    payload = thaw(opening_event.payload)
     packet_data = payload["packet"]
     mandate_data = payload["mandate"]
     # Hash the stored JSON, not the model after new default fields are filled.
@@ -421,10 +444,16 @@ def load_inputs(
         message = "stored mandate hash does not match the stored mandate"
         raise LedgerIntegrityError(message)
     book_id = deterministic_memory_uuid7(f"manager-book:{packet_hash}")
-    if events[0].entity_id != book_id:
+    if opening_event.entity_id != book_id:
         message = "book id does not match the packet hash"
         raise LedgerIntegrityError(message)
-    return packet, mandate, packet_hash, mandate_hash, book_id
+    result = (packet, mandate, packet_hash, mandate_hash, book_id)
+    with _INPUTS_LOCK:
+        _INPUTS_CACHE[cache_key] = (opening_event, result)
+        _INPUTS_CACHE.move_to_end(cache_key)
+        while len(_INPUTS_CACHE) > _INPUTS_CACHE_MAX:
+            _INPUTS_CACHE.popitem(last=False)
+    return result
 
 
 class WholeQualifiedSession(FrozenModel):
@@ -661,22 +690,16 @@ def extend_packet(
     """Return a packet with appended inputs. The opening hash is unchanged."""
     if not evidence and not benchmark:
         return packet
-    merged = json.loads(packet.model_dump_json())
-    if not isinstance(merged, dict):
-        message = "packet JSON is not an object"
-        raise LedgerIntegrityError(message)
-    evidence_rows = merged["evidence"]
-    benchmark_rows = merged["benchmark"]
-    if not isinstance(evidence_rows, list) or not isinstance(benchmark_rows, list):
-        message = "packet JSON is missing evidence or benchmark lists"
-        raise LedgerIntegrityError(message)
-    evidence_rows.extend(json.loads(item.model_dump_json()) for item in evidence)
     ordered = sorted(
         (*packet.benchmark, *benchmark),
         key=lambda point: point.available_at,
     )
-    merged["benchmark"] = [json.loads(point.model_dump_json()) for point in ordered]
-    return ResearchPacket.model_validate_json(json.dumps(merged))
+    return packet.model_copy(
+        update={
+            "evidence": (*packet.evidence, *evidence),
+            "benchmark": tuple(ordered),
+        }
+    )
 
 
 def packet_through(
