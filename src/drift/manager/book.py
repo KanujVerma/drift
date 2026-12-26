@@ -400,7 +400,7 @@ def apply_recorded_effect(
         raise LedgerIntegrityError(message)
 
 
-_INPUTS_CACHE_MAX = 256
+_INPUTS_CACHE_MAX = 64
 _INPUTS_LOCK = threading.Lock()
 _INPUTS_CACHE: OrderedDict[
     int,

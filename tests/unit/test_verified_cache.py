@@ -11,6 +11,7 @@ from drift.domain.events import AuditEvent
 from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager._verified_cache import (
+    _CACHE,
     clear_verified_events_cache,
     verified_events_cached,
 )
@@ -115,3 +116,24 @@ def test_load_inputs_cache_uses_exact_opening_event_identity(tmp_path: Path) -> 
     third = load_inputs((cloned_opening, *events[1:]))
     assert third == first
     assert third is not first
+
+
+def test_verified_events_cache_evicts_prior_digest_for_same_path(
+    tmp_path: Path,
+) -> None:
+    clear_verified_events_cache()
+    path = tmp_path / "book.sqlite"
+    ledger = SQLiteLedger(path)
+    ledger.append(valid_event_input())
+    verified_events_cached(ledger)
+    assert sum(1 for existing in _CACHE if existing[0] == path.resolve()) == 1
+
+    ledger.append(
+        valid_event_input(
+            event_id=UUID("01941f29-7c00-7abc-8def-123456789abe"),
+            timestamp=datetime(2026, 1, 2, tzinfo=UTC),
+        )
+    )
+    verified_events_cached(ledger)
+    matching = [existing for existing in _CACHE if existing[0] == path.resolve()]
+    assert len(matching) == 1

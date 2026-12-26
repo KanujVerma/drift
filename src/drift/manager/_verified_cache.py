@@ -8,7 +8,7 @@ from pathlib import Path
 from drift.domain.events import AuditEvent
 from drift.ledger.sqlite import SQLiteLedger
 
-_MAX_CACHE_ENTRIES = 256
+_MAX_CACHE_ENTRIES = 64
 _SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 _LOCK = threading.Lock()
 _CACHE: OrderedDict[tuple[Path, str], tuple[AuditEvent, ...]] = OrderedDict()
@@ -52,6 +52,13 @@ def verified_events_cached(ledger: SQLiteLedger) -> tuple[AuditEvent, ...]:
     events = ledger.verified_events()
     if not _has_sqlite_sidecar(path) and _file_sha256(path) == before_digest:
         with _LOCK:
+            stale = [
+                existing
+                for existing in _CACHE
+                if existing[0] == path and existing != key
+            ]
+            for existing in stale:
+                del _CACHE[existing]
             _CACHE[key] = events
             _CACHE.move_to_end(key)
             while len(_CACHE) > _MAX_CACHE_ENTRIES:
