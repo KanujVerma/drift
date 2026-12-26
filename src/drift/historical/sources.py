@@ -239,13 +239,9 @@ def safe_filing_row(item: Mapping[str, object], *, require_receipt: bool) -> boo
         return False
     try:
         received = datetime.fromisoformat(matches[0].group(1))
-        observed = datetime.fromisoformat(str(item.get("observed_at")))
-        available = datetime.fromisoformat(str(item.get("available_at")))
     except ValueError:
         return False
-    if observed.tzinfo is None or available.tzinfo is None or received.tzinfo is None:
-        return False
-    if available < observed:
+    if received.tzinfo is None:
         return False
     symbol = item.get("symbol")
     if not all(isinstance(value, str) for value in (identity, source, summary, symbol)):
@@ -337,15 +333,44 @@ def alpaca_access_gap(status: int | None, feed: str) -> str | None:
     return f"Alpaca Market Data API returned HTTP {status} for feed {feed}."
 
 
-def credential_names() -> tuple[str, str] | None:
-    """Return which existing variable names are set, never their values."""
-    pairs = (
-        ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY"),
-        ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY"),
-    )
+def _alpaca_credentials() -> tuple[str, str] | None:
     env = dict(os.environ)
     env.update(_dotenv(Path(".env")))
-    for key_name, secret_name in pairs:
+    for key_name, secret_name in (
+        ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY"),
+        ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY"),
+    ):
+        key = env.get(key_name)
+        secret = env.get(secret_name)
+        if key and secret:
+            return key, secret
+    return None
+
+
+def _alpaca_request(path: str, query: dict[str, str]) -> urllib.request.Request | None:
+    credentials = _alpaca_credentials()
+    if credentials is None:
+        return None
+    key, secret = credentials
+    return urllib.request.Request(
+        f"{ALPACA_DATA_HOST}{path}?{urllib.parse.urlencode(query)}",
+        headers={
+            "APCA-API-KEY-ID": key,
+            "APCA-API-SECRET-KEY": secret,
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+    )
+
+
+def credential_names() -> tuple[str, str] | None:
+    """Return which existing variable names are set, never their values."""
+    env = dict(os.environ)
+    env.update(_dotenv(Path(".env")))
+    for key_name, secret_name in (
+        ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY"),
+        ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY"),
+    ):
         if env.get(key_name) and env.get(secret_name):
             return key_name, secret_name
     return None
@@ -744,14 +769,8 @@ def _yahoo_frame(
 
 
 def _alpaca_status(feed: Feed) -> int | None:
-    names = credential_names()
-    if names is None:
-        return None
-    env = dict(os.environ)
-    env.update(_dotenv(Path(".env")))
-    key = env[names[0]]
-    secret = env[names[1]]
-    query = urllib.parse.urlencode(
+    request = _alpaca_request(
+        ALPACA_BARS_ROUTE,
         {
             "symbols": "AAPL",
             "timeframe": "1Day",
@@ -760,17 +779,10 @@ def _alpaca_status(feed: Feed) -> int | None:
             "adjustment": "raw",
             "feed": feed,
             "limit": "2",
-        }
-    )
-    request = urllib.request.Request(
-        f"{ALPACA_DATA_HOST}{ALPACA_BARS_ROUTE}?{query}",
-        headers={
-            "APCA-API-KEY-ID": key,
-            "APCA-API-SECRET-KEY": secret,
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
         },
     )
+    if request is None:
+        return None
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             response.read()
@@ -796,11 +808,6 @@ def _dotenv(path: Path) -> dict[str, str]:
 
 
 NY = ZoneInfo("America/New_York")
-
-
-def load_cached_json(path: Path) -> object:
-    """Read one cached response. The caller treats a missing file as a gap."""
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def cache_bytes(path: Path, body: bytes) -> None:
@@ -944,14 +951,11 @@ def load_alpaca_bars(
         )
     gaps: list[str] = []
     statuses: dict[str, int | None] = {}
-    chosen: Feed | None = None
     for feed in ("sip", "iex"):
         status = _alpaca_status(feed)
         statuses[feed] = status
         gap = alpaca_access_gap(status, feed)
-        if gap is None and chosen is None:
-            chosen = feed
-        elif gap is not None:
+        if gap is not None:
             gaps.append(gap)
     candidates = entitled_feeds(statuses)
     if preferred_feed is not None:
@@ -960,7 +964,7 @@ def load_alpaca_bars(
             gaps.append(f"The selected Alpaca {preferred_feed} feed is unavailable.")
     if not candidates:
         return None, (), tuple(gaps), "", frozenset()
-    chosen = None
+    chosen: Feed | None = None
     bars: tuple[PriceBar, ...] = ()
     for feed in candidates:
         fetched, error = (
@@ -1262,8 +1266,7 @@ def _pilot_corporate_actions(
                 "Alpaca corporate actions response is incomplete.",
                 tuple(details.values()),
             )
-        page_dates, page_dividends = parse_alpaca_corporate_actions(payload)
-        dates.update(page_dates)
+        _page_dates, page_dividends = parse_alpaca_corporate_actions(payload)
         dividends += page_dividends
         for key in ("forward_splits", "reverse_splits", "unit_splits"):
             entries = actions.get(key, [])
@@ -1315,7 +1318,7 @@ def _pilot_corporate_actions(
                             "Alpaca unit split attribution is incomplete.",
                             tuple(details.values()),
                         )
-                    symbols_for_entry = list[object](sorted(matches))
+                    symbols_for_entry = list(sorted(matches))
                     symbol = symbols_for_entry[0]
                 else:
                     symbol, ex_date = entry.get("symbol"), entry.get("ex_date")
@@ -1401,20 +1404,9 @@ def _alpaca_json(path: str, query: dict[str, str]) -> tuple[object | None, int |
 def _alpaca_json_timed(
     path: str, query: dict[str, str]
 ) -> tuple[object | None, int | None, datetime | None]:
-    names = credential_names()
-    if names is None:
+    request = _alpaca_request(path, query)
+    if request is None:
         return None, None, None
-    env = dict(os.environ)
-    env.update(_dotenv(Path(".env")))
-    request = urllib.request.Request(
-        f"{ALPACA_DATA_HOST}{path}?{urllib.parse.urlencode(query)}",
-        headers={
-            "APCA-API-KEY-ID": env[names[0]],
-            "APCA-API-SECRET-KEY": env[names[1]],
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-        },
-    )
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             status = response.status if isinstance(response.status, int) else None

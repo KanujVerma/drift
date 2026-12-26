@@ -144,9 +144,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PYTHON_PIN_PATH = REPO_ROOT / ".python-version"
 """The single exact interpreter pin, shared with uv and with CI."""
 LOCKFILE_PATH = REPO_ROOT / "uv.lock"
+"""The locked distribution set every replay environment must be synced to."""
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 """Declares the dependency groups ``uv sync`` installs by default."""
-"""The locked distribution set every replay environment must be synced to."""
 MATRIX_MODULE = "tests/integration/test_m1d_adversarial_matrix.py"
 M1C_COMPOSITION_NODE = (
     "tests/integration/test_m1d_compatibility.py::"
@@ -692,30 +692,40 @@ def verify_replay_child_distributions(
     )
 
 
-def _load_inventory() -> dict[str, str]:
+def _is_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _is_nonblank(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _read_pinned_json(path: Path, expected_sha256: str, label: str) -> object:
     try:
-        raw = _INVENTORY_PATH.read_bytes()
+        raw = path.read_bytes()
     except OSError as error:
-        raise PinnedReplayIntegrityFailure(
-            f"cannot read literal M1d inventory: {error}"
-        ) from error
-    if hashlib.sha256(raw).hexdigest() != _EXPECTED_INVENTORY_SHA256:
-        raise PinnedReplayIntegrityFailure("literal M1d inventory sha256 mismatch")
+        raise PinnedReplayIntegrityFailure(f"cannot read {label}: {error}") from error
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise PinnedReplayIntegrityFailure(f"{label} sha256 mismatch")
     try:
-        document = json.loads(raw)
+        return json.loads(raw)
     except json.JSONDecodeError as error:
-        raise PinnedReplayIntegrityFailure(
-            f"cannot parse literal M1d inventory: {error}"
-        ) from error
-    pins = document.get("sha256") if isinstance(document, dict) else None
+        raise PinnedReplayIntegrityFailure(f"cannot parse {label}: {error}") from error
+
+
+def _load_inventory() -> dict[str, str]:
+    document = _read_pinned_json(
+        _INVENTORY_PATH, _EXPECTED_INVENTORY_SHA256, "literal M1d inventory"
+    )
+    if not isinstance(document, dict):
+        raise PinnedReplayIntegrityFailure("literal M1d inventory is malformed")
+    pins = document.get("sha256")
     if (
         not isinstance(pins, dict)
         or document.get("commit") != PINNED_M1D_COMMIT
         or len(pins) != 544
         or any(
-            not isinstance(path, str)
-            or not isinstance(digest, str)
-            or len(digest) != 64
+            not isinstance(path, str) or not _is_digest(digest)
             for path, digest in pins.items()
         )
     ):
@@ -725,14 +735,6 @@ def _load_inventory() -> dict[str, str]:
 
 PROTECTED_M1D_ARCHIVE_SHA256 = _load_inventory()
 """Historical pins: the protected paths exactly as they stand at af75cce."""
-
-
-def _is_digest(value: object) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
-def _is_nonblank(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -911,10 +913,7 @@ def _superseded_source_pins(
             not isinstance(path, str)
             or not isinstance(record, dict)
             or set(record) != {"historical_sha256", "current_sha256"}
-            or any(
-                not isinstance(value, str) or len(value) != 64
-                for value in record.values()
-            )
+            or any(not _is_digest(value) for value in record.values())
             or record["historical_sha256"] == record["current_sha256"]
         ):
             raise PinnedReplayIntegrityFailure(
@@ -947,11 +946,9 @@ def _added_source_pins(
             not isinstance(path, str)
             or not isinstance(record, dict)
             or set(record) != {"current_sha256", "issue", "justification"}
-            or not isinstance(record["current_sha256"], str)
-            or len(record["current_sha256"]) != 64
+            or not _is_digest(record["current_sha256"])
             or record["issue"] != link.issue
-            or not isinstance(justification, str)
-            or not justification.strip()
+            or not _is_nonblank(justification)
         ):
             raise PinnedReplayIntegrityFailure(
                 f"{link.label} M1d inventory addition is malformed for {path}"
@@ -981,9 +978,7 @@ def _validated_link_pins(
         or document.get("inventory_id") != link.inventory_id
         or document.get("baseline_commit") != PINNED_M1D_COMMIT
         or (link.requires_current_role and document.get("role") != "current")
-        or any(
-            not isinstance(digest, str) or len(digest) != 64 for digest in pins.values()
-        )
+        or any(not _is_digest(digest) for digest in pins.values())
     ):
         raise PinnedReplayIntegrityFailure(f"{link.label} M1d inventory is malformed")
     expected = dict(parent)
@@ -1022,42 +1017,15 @@ def _validated_link_pins(
     return dict(pins)
 
 
-def _read_link_document(path: Path, expected_sha256: str, label: str) -> object:
-    """Read one link's bytes, authenticated against its literal file pin."""
-    try:
-        raw = path.read_bytes()
-    except OSError as error:
-        raise PinnedReplayIntegrityFailure(
-            f"cannot read {label} M1d inventory: {error}"
-        ) from error
-    if hashlib.sha256(raw).hexdigest() != expected_sha256:
-        raise PinnedReplayIntegrityFailure(f"{label} M1d inventory sha256 mismatch")
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise PinnedReplayIntegrityFailure(
-            f"cannot parse {label} M1d inventory: {error}"
-        ) from error
-
-
-def _load_link_document(link: _FreezeLink) -> object:
-    """Read one link's document, authenticated against its literal file pin."""
-    return _read_link_document(link.path, link.file_sha256, link.label)
-
-
-def _freeze_link(label: str) -> _FreezeLink:
-    for link in FREEZE_LINKS:
-        if link.label == label:
-            return link
-    raise PinnedReplayIntegrityFailure(f"unknown M1d freeze link: {label}")
-
-
 def _load_freeze_chain() -> dict[str, dict[str, str]]:
     """Re-derive every link, root first, over its predecessor's re-derived pins."""
     chain: dict[str, dict[str, str]] = {}
     parent = PROTECTED_M1D_ARCHIVE_SHA256
     for link in FREEZE_LINKS:
-        parent = _validated_link_pins(_load_link_document(link), link, parent)
+        document = _read_pinned_json(
+            link.path, link.file_sha256, f"{link.label} M1d inventory"
+        )
+        parent = _validated_link_pins(document, link, parent)
         chain[link.label] = parent
     return chain
 
@@ -1068,18 +1036,6 @@ FREEZE_CHAIN_SHA256 = _load_freeze_chain()
 Every superseded link still describes exactly the commit that last wrote it
 (``FREEZE_LINKS[i + 1].superseded_commit``); only the tip describes the live
 working tree."""
-
-
-def _validated_chain_pins(label: str, document: object) -> dict[str, str]:
-    """Re-derive one link's pins from its predecessor's pins plus its delta."""
-    link = _freeze_link(label)
-    index = FREEZE_LINKS.index(link)
-    parent = (
-        FREEZE_CHAIN_SHA256[FREEZE_LINKS[index - 1].label]
-        if index
-        else PROTECTED_M1D_ARCHIVE_SHA256
-    )
-    return _validated_link_pins(document, link, parent)
 
 
 PROTECTED_M1D_SHA256 = FREEZE_CHAIN_SHA256[FREEZE_LINKS[-1].label]
@@ -1345,20 +1301,11 @@ def _validated_replay_baseline(document: object) -> dict[str, ReplayBaselineGene
 
 
 def _load_replay_baseline() -> dict[str, ReplayBaselineGeneration]:
-    try:
-        raw = _REPLAY_BASELINE_PATH.read_bytes()
-    except OSError as error:
-        raise PinnedReplayIntegrityFailure(
-            f"cannot read replay baseline record: {error}"
-        ) from error
-    if hashlib.sha256(raw).hexdigest() != _EXPECTED_REPLAY_BASELINE_SHA256:
-        raise PinnedReplayIntegrityFailure("replay baseline record sha256 mismatch")
-    try:
-        document = json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise PinnedReplayIntegrityFailure(
-            f"cannot parse replay baseline record: {error}"
-        ) from error
+    document = _read_pinned_json(
+        _REPLAY_BASELINE_PATH,
+        _EXPECTED_REPLAY_BASELINE_SHA256,
+        "replay baseline record",
+    )
     return _validated_replay_baseline(document)
 
 
@@ -1717,9 +1664,7 @@ def _run_archived_m1d_node_in_root(
 
 def run_archived_m1d_node(nodeid: str) -> PinnedM1dReplayResult:
     """Authenticate and run one exact M1d node without current-package imports."""
-    with tempfile.TemporaryDirectory(prefix="drift-m1d-v3-replay-") as directory:
-        archive = prepare_m1d_replay_archive(Path(directory), "v3")
-        return _run_archived_m1d_node_in_root(archive, nodeid)
+    return run_m1d_generation_replay("v3", (nodeid,))
 
 
 def run_m1d_generation_replay(

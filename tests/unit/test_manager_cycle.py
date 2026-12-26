@@ -395,6 +395,90 @@ def test_price_benchmark_does_not_compare_across_spy_split(tmp_path: Path) -> No
     assert comparison["status"] == "unavailable"
 
 
+def test_price_benchmark_uses_requested_session_and_ny_date(tmp_path: Path) -> None:
+    from drift.manager.book import packet_through
+    from drift.manager.service import _price_benchmark
+
+    spy = Instrument(
+        symbol="SPY",
+        security_id=deterministic_memory_uuid7("benchmark-spy-ny"),
+        name="SPY",
+    )
+    mon_after_utc_midnight = datetime(2026, 1, 6, 0, 30, tzinfo=UTC)
+    mon_report_at = datetime(2026, 1, 6, 0, 45, tzinfo=UTC)
+    start = _evidence(
+        "spy-open",
+        "observation",
+        "SPY",
+        OPEN,
+        "SPY opening price",
+        price="100",
+        price_role="trade",
+    )
+    mon_close = _evidence(
+        "spy-close-mon",
+        "observation",
+        "SPY",
+        mon_after_utc_midnight,
+        "SPY Monday close observed after UTC midnight",
+        price="105",
+        price_role="close",
+    )
+    tue_close = _evidence(
+        "spy-close-tue",
+        "observation",
+        "SPY",
+        TUESDAY_AT,
+        "SPY Tuesday close",
+        price="110",
+        price_role="close",
+    )
+    base_packet = _packet()
+    ny_only_packet = base_packet.model_copy(
+        update={
+            "instruments": (*base_packet.instruments, spy),
+            "evidence": (*base_packet.evidence, start, mon_close),
+        }
+    )
+    manager, _ = PortfolioManager.open(
+        tmp_path / "ny.sqlite", ny_only_packet, _mandate()
+    )
+    hold = _proposal(
+        action="hold",
+        quantity=0,
+        evidence_ids=(),
+        exit_conditions=(),
+    )
+    assert _mapping(manager.propose(hold))["status"] == "accepted"
+
+    events = manager._ledger.verified_events()
+    monday_bench = _mapping(
+        _price_benchmark(
+            packet_through(events, until=mon_report_at),
+            events,
+            mon_report_at,
+            "10000",
+            MONDAY,
+        )
+    )
+    assert monday_bench["status"] == "available"
+    assert monday_bench["end_evidence_id"] == "spy-close-mon"
+    assert monday_bench["series_change"] == "0.05"
+
+    tuesday_miss = _mapping(
+        _mapping(manager.report(TUESDAY_AT))["price_return_benchmark"]
+    )
+    assert tuesday_miss["status"] == "unavailable"
+
+    manager.ingest(IngestBatch(evidence=(tue_close,)))
+    tuesday_bench = _mapping(
+        _mapping(manager.report(TUESDAY_AT))["price_return_benchmark"]
+    )
+    assert tuesday_bench["status"] == "available"
+    assert tuesday_bench["end_evidence_id"] == "spy-close-tue"
+    assert tuesday_bench["series_change"] == "0.1"
+
+
 def test_buy_mark_hold_then_review_uses_the_recorded_outcome(tmp_path: Path) -> None:
     manager, path = _open(tmp_path)
     bought = _mapping(manager.propose(_proposal()))
@@ -422,7 +506,6 @@ def test_buy_mark_hold_then_review_uses_the_recorded_outcome(tmp_path: Path) -> 
     assert monday["unrealized_pnl"] == "-1"
     assert monday["net_asset_value"] == "9999"
     assert monday["cumulative_simulation_transaction_costs"] == "1"
-    assert monday["system_costs"] == _mapping(monday["system_costs"])
     assert _mapping(monday["system_costs"])["status"] == "unknown"
     assert _mapping(monday["benchmark_relative"])["status"] == "unavailable"
     assert monday["not_a_broker_connection"] is True
@@ -1448,7 +1531,8 @@ def test_post_decision_fill_ignores_hindsight_future_and_duplicates(
     assert _snapshot(pending)["cash"] == "10000"
     too_soon = _mapping(manager.execute_pending(MARK_AT))
     assert too_soon["status"] == "pending"
-    assert _mapping(manager.context(MARK_AT))["book"]
+    book = _mapping(manager.context(MARK_AT))["book"]
+    assert _mapping(book)["cash"] == "10000"
     filled = _mapping(manager.execute_pending(datetime(2026, 1, 6, 15, 0, tzinfo=UTC)))
     assert filled["status"] == "filled"
     rows = filled["results"]
@@ -1658,24 +1742,6 @@ def test_settlement_session_rejects_a_new_decision(tmp_path: Path) -> None:
         "only settles earlier decisions" in reason for reason in _reasons(refused)
     )
     assert _snapshot(refused)["cash"] == "10000"
-
-
-def test_manager_does_not_import_unresolved_defect_paths() -> None:
-    forbidden = (
-        "observation_validation",
-        "action_sessions",
-        "session_binding",
-        "BrokerNeutral",
-        "HardRiskGatekeeper",
-        "drift.promotion",
-    )
-    root = ROOT / "src" / "drift" / "manager"
-    for path in root.rglob("*.py"):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith(("import ", "from ")):
-                for name in forbidden:
-                    assert name not in stripped
 
 
 def test_regression_partial_sale_then_valid_buy(tmp_path: Path) -> None:

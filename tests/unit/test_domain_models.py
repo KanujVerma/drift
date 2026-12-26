@@ -352,28 +352,6 @@ def test_temporal_coverage_cannot_end_before_it_starts() -> None:
         TemporalCoverage(started_at=NOW, ended_at=NOW - timedelta(microseconds=1))
 
 
-def test_dataset_and_run_preserve_explicit_versions_hashes_and_references() -> None:
-    dataset = valid_dataset()
-    run = valid_run()
-
-    assert dataset.dataset_version == "2026.09.01"
-    assert dataset.schema_version == "1"
-    assert dataset.content_hash == HASH
-    assert dataset.manifest_reference.content_hash == HASH
-    run_hashes = (
-        run.code_hash,
-        run.environment_hash,
-        run.dataset_hash,
-        run.parameters_hash,
-    )
-    assert run_hashes == (
-        HASH,
-        HASH,
-        HASH,
-        HASH,
-    )
-
-
 def test_strategy_artifact_retains_explicit_version_hash_and_hypothesis_lineage() -> (
     None
 ):

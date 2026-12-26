@@ -261,7 +261,7 @@ class EvaluationSummaryMetricsV1(FrozenModel):
         return self
 
 
-def evaluation_result_hash(result: EvaluationResultV1) -> SHA256Hash:
+def evaluation_result_hash(result: _EvaluationResultBaseV1) -> SHA256Hash:
     """Compute the self-excluding canonical content hash for a result."""
     dump = result.model_dump(mode="python")
     dump.pop("result_hash", None)
@@ -342,7 +342,7 @@ class _EvaluationResultBaseV1(FrozenModel):
                 f"halted at {self.halted_session_index} with "
                 f"{self.metrics.evaluated_session_count} marked sessions"
             )
-        expected = evaluation_result_hash(self)  # type: ignore[arg-type]
+        expected = evaluation_result_hash(self)
         if self.result_hash != expected:
             raise ValueError(
                 f"result hash mismatch: expected {expected}, got {self.result_hash}"

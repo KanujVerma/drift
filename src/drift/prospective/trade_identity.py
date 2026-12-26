@@ -14,9 +14,7 @@ def canonical_trade_id(
     match = _STAMP.fullmatch(stamp)
     if not match or not exchange or not exchange.isalnum() or trade_id < 0:
         raise ValueError("invalid Alpaca trade identity")
-    moment = datetime.fromisoformat(
-        match[1] + match[3].replace("Z", "+00:00")
-    ).astimezone(UTC)
+    moment = datetime.fromisoformat(match[1] + match[3]).astimezone(UTC)
     fraction = (match[2] or "").ljust(9, "0")
     date_time = moment.strftime("%Y-%m-%dT%H:%M:%S")
     return (

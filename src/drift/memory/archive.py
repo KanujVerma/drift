@@ -5,11 +5,12 @@ falsified hypotheses, failure postmortems, parameter spaces, and Sharpe distribu
 """
 
 from collections.abc import Mapping
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from drift.domain.research_memory import (
     HYPOTHESIS_STATE_EVENT_TYPE,
+    PARAMETER_SEARCH_SPACE_EVENT_TYPE,
     POSTMORTEM_EVENT_TYPE,
     TRIAL_EVENT_TYPE,
     FailureCategory,
@@ -21,6 +22,18 @@ from drift.domain.research_memory import (
 )
 from drift.ledger.interface import Ledger
 from drift.serialization.canonical import canonical_json
+
+
+def extract_trial_sharpe_ratio(trial: ResearchTrialRecordV1) -> Decimal | None:
+    if (
+        isinstance(trial.headline_metrics, Mapping)
+        and "sharpe_ratio" in trial.headline_metrics
+    ):
+        try:
+            return Decimal(str(trial.headline_metrics["sharpe_ratio"]))
+        except InvalidOperation, ValueError, TypeError:
+            return None
+    return None
 
 
 class ResearchMemoryArchive:
@@ -74,6 +87,14 @@ class ResearchMemoryArchive:
                     )
                     self._hypotheses[lc.hypothesis_id] = lc
 
+            elif event.event_type == PARAMETER_SEARCH_SPACE_EVENT_TYPE:
+                ps_raw = event.payload.get("search_space")
+                if isinstance(ps_raw, Mapping):
+                    ps = ParameterSearchSpaceV1.model_validate_json(
+                        canonical_json(dict(ps_raw))
+                    )
+                    self._parameter_spaces.append(ps)
+
     def get_trial_count(self, hypothesis_id: UUID | None = None) -> int:
         """Return total trial count K, globally or scoped to a hypothesis."""
         if hypothesis_id is None:
@@ -91,21 +112,20 @@ class ResearchMemoryArchive:
         )
         sharpes: list[Decimal] = []
         for t in trials:
-            if (
-                isinstance(t.headline_metrics, Mapping)
-                and "sharpe_ratio" in t.headline_metrics
-            ):
-                try:
-                    val = Decimal(str(t.headline_metrics["sharpe_ratio"]))
-                    sharpes.append(val)
-                except Exception:
-                    continue
+            val = extract_trial_sharpe_ratio(t)
+            if val is not None:
+                sharpes.append(val)
         return sharpes
 
     def find_falsified_hypotheses(
         self, tags: tuple[str, ...] = ()
     ) -> list[HypothesisLifecycleV1]:
         """Return all hypotheses whose current lifecycle state is FALSIFIED."""
+        if tags:
+            raise NotImplementedError(
+                "tags filtering is not supported because HypothesisLifecycleV1 "
+                "does not store tags"
+            )
         return [
             lc
             for lc in self._hypotheses.values()

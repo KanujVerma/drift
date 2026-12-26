@@ -218,6 +218,63 @@ class SessionMarkTraceEventV1(_TraceEventBaseV1):
         return self
 
 
+def _validate_decision_outcome(
+    outcome: Literal["staged", "rejected"],
+    rejection_reason: str | None,
+    staged_targets: tuple[SecurityTargetPositionV1, ...],
+) -> None:
+    if outcome == "rejected":
+        if rejection_reason is None:
+            raise ValueError("a rejected decision requires its reason")
+        if staged_targets:
+            raise ValueError("a rejected decision stages no target")
+        return
+    if rejection_reason is not None:
+        raise ValueError("a staged decision carries no rejection reason")
+
+
+def _require_reconstructed_limitations(
+    acknowledged_limitations: tuple[str, ...], label: str
+) -> None:
+    missing = tuple(
+        sorted(set(RECONSTRUCTED_DECISION_LIMITATIONS) - set(acknowledged_limitations))
+    )
+    if missing:
+        raise ValueError(f"{label} omits required limitations: {missing}")
+
+
+def _validate_trace_step(
+    position: int,
+    event: EvaluatorTraceEventV2,
+    opened: int,
+    open_key: SessionKeyV1 | None,
+) -> tuple[int, SessionKeyV1 | None]:
+    if event.sequence != position:
+        raise ValueError(
+            "trace event sequence must be contiguous from zero: "
+            f"position {position} declares sequence {event.sequence}"
+        )
+    if event.kind == "session_start":
+        if event.session_index != opened + 1:
+            raise ValueError(
+                "trace session index must advance by one: expected "
+                f"{opened + 1}, got {event.session_index}"
+            )
+        opened = event.session_index
+        open_key = event.session_key
+    else:
+        if open_key is None:
+            raise ValueError("a trace must open a session before any event")
+        if event.session_index != opened:
+            raise ValueError(
+                f"a trace event belongs to the open session {opened}, "
+                f"got {event.session_index}"
+            )
+    if event.session_key != open_key:
+        raise ValueError("a trace event session key must match its open session")
+    return opened, open_key
+
+
 class StrategyDecisionTraceEventV1(_TraceEventBaseV1):
     """One post-close strategy decision, staged or refused.
 
@@ -243,14 +300,9 @@ class StrategyDecisionTraceEventV1(_TraceEventBaseV1):
 
     @model_validator(mode="after")
     def validate_outcome_shape(self) -> Self:
-        if self.outcome == "rejected":
-            if self.rejection_reason is None:
-                raise ValueError("a rejected decision requires its reason")
-            if self.staged_targets:
-                raise ValueError("a rejected decision stages no target")
-            return self
-        if self.rejection_reason is not None:
-            raise ValueError("a staged decision carries no rejection reason")
+        _validate_decision_outcome(
+            self.outcome, self.rejection_reason, self.staged_targets
+        )
         return self
 
 
@@ -303,24 +355,12 @@ class ExploratoryStrategyDecisionTraceEventV1(_TraceEventBaseV1):
 
     @model_validator(mode="after")
     def validate_exploratory_decision(self) -> Self:
-        missing = tuple(
-            sorted(
-                set(RECONSTRUCTED_DECISION_LIMITATIONS)
-                - set(self.acknowledged_limitations)
-            )
+        _require_reconstructed_limitations(
+            self.acknowledged_limitations, "an exploratory decision event"
         )
-        if missing:
-            raise ValueError(
-                f"an exploratory decision event omits required limitations: {missing}"
-            )
-        if self.outcome == "rejected":
-            if self.rejection_reason is None:
-                raise ValueError("a rejected decision requires its reason")
-            if self.staged_targets:
-                raise ValueError("a rejected decision stages no target")
-            return self
-        if self.rejection_reason is not None:
-            raise ValueError("a staged decision carries no rejection reason")
+        _validate_decision_outcome(
+            self.outcome, self.rejection_reason, self.staged_targets
+        )
         return self
 
 
@@ -364,17 +404,9 @@ class ExploratoryAccountingPriceTraceEventV1(_TraceEventBaseV1):
 
     @model_validator(mode="after")
     def validate_exploratory_prices(self) -> Self:
-        missing = tuple(
-            sorted(
-                set(RECONSTRUCTED_DECISION_LIMITATIONS)
-                - set(self.acknowledged_limitations)
-            )
+        _require_reconstructed_limitations(
+            self.acknowledged_limitations, "an exploratory accounting price event"
         )
-        if missing:
-            raise ValueError(
-                "an exploratory accounting price event omits required "
-                f"limitations: {missing}"
-            )
         role = "open" if self.phase is EvaluationPhase.OPEN_EXECUTION else "close"
         for price in self.prices:
             if price.field_role != role:
@@ -574,11 +606,15 @@ type EvaluatorTraceEventV1 = Annotated[
 ]
 
 
-def evaluation_trace_log_hash(log: EvaluationTraceLogV1) -> SHA256Hash:
-    """Compute the self-excluding canonical content hash for a trace log."""
+def _trace_log_hash(log: EvaluationTraceLogV1 | EvaluationTraceLogV2) -> SHA256Hash:
     dump = log.model_dump(mode="python")
     dump.pop("trace_hash", None)
     return content_hash(dump)
+
+
+def evaluation_trace_log_hash(log: EvaluationTraceLogV1) -> SHA256Hash:
+    """Compute the self-excluding canonical content hash for a trace log."""
+    return _trace_log_hash(log)
 
 
 class EvaluationTraceLogV1(FrozenModel):
@@ -611,31 +647,7 @@ class EvaluationTraceLogV1(FrozenModel):
         opened = -1
         open_key: SessionKeyV1 | None = None
         for position, event in enumerate(self.events):
-            if event.sequence != position:
-                raise ValueError(
-                    "trace event sequence must be contiguous from zero: "
-                    f"position {position} declares sequence {event.sequence}"
-                )
-            if event.kind == "session_start":
-                if event.session_index != opened + 1:
-                    raise ValueError(
-                        "trace session index must advance by one: expected "
-                        f"{opened + 1}, got {event.session_index}"
-                    )
-                opened = event.session_index
-                open_key = event.session_key
-            else:
-                if open_key is None:
-                    raise ValueError("a trace must open a session before any event")
-                if event.session_index != opened:
-                    raise ValueError(
-                        "a trace event belongs to the open session "
-                        f"{opened}, got {event.session_index}"
-                    )
-            if event.session_key != open_key:
-                raise ValueError(
-                    "a trace event session key must match its open session"
-                )
+            opened, open_key = _validate_trace_step(position, event, opened, open_key)
 
 
 def seal_evaluation_trace_log(
@@ -690,20 +702,7 @@ class EvaluationTraceLogV2(FrozenModel):
         if not self.events:
             raise ValueError("a trace log requires at least one event")
         for position, event in enumerate(self.events):
-            if event.sequence != position:
-                raise ValueError("trace event sequence must be contiguous from zero")
-            if event.kind == "session_start":
-                if event.session_index != opened + 1:
-                    raise ValueError("trace session index must advance by one")
-                opened, open_key = event.session_index, event.session_key
-            elif open_key is None or event.session_index != opened:
-                raise ValueError("a trace event must belong to the open session")
-            if event.session_key != open_key:
-                raise ValueError(
-                    "a trace event session key must match its open session"
-                )
-            # A cash interest credit is bound to the session it sits in. A log
-            # without one takes neither branch below to any effect.
+            opened, open_key = _validate_trace_step(position, event, opened, open_key)
             if isinstance(event, SessionStartTraceEventV1):
                 previous_start, session_start, credited = session_start, event, False
             elif isinstance(event, CashInterestAccruedTraceEventV1):
@@ -715,9 +714,7 @@ class EvaluationTraceLogV2(FrozenModel):
                     already_credited=credited,
                 )
                 credited = True
-        payload = self.model_dump(mode="python")
-        payload.pop("trace_hash")
-        if self.trace_hash != content_hash(payload):
+        if self.trace_hash != _trace_log_hash(self):
             raise ValueError("observed trace hash mismatch")
         return self
 
@@ -744,13 +741,7 @@ def seal_observed_evaluation_trace_log(
         )
         for event in values
     ):
-        return EvaluationTraceLogV1.model_validate(
-            {
-                "schema_version": "1",
-                "events": values,
-                "trace_hash": content_hash({"schema_version": "1", "events": values}),
-            }
-        )
+        return seal_evaluation_trace_log(values)
     payload = {"schema_version": "2", "events": values}
     return EvaluationTraceLogV2.model_validate(
         payload | {"trace_hash": content_hash(payload)}

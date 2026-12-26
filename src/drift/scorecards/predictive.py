@@ -10,7 +10,7 @@ Provides pure-Python deterministic implementations of:
 
 import math
 from collections.abc import Sequence
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import Decimal
 from uuid import UUID
 
 from drift.domain.common import UTCDateTime
@@ -34,17 +34,21 @@ from drift.domain.scorecards import (
     PredictionScorecardV1,
     build_prediction_scorecard,
 )
-
-FOUR_PLACES = Decimal("0.0001")
-SIX_PLACES = Decimal("0.000001")
-ZERO = Decimal("0")
-ONE = Decimal("1")
-TWO = Decimal("2")
-
-
-def _quantize_decimal(val: Decimal, precision: Decimal = FOUR_PLACES) -> Decimal:
-    """Round Decimal to target precision with half-even rounding."""
-    return val.quantize(precision, rounding=ROUND_HALF_EVEN)
+from drift.scorecards.performance import (
+    FOUR_PLACES as FOUR_PLACES,
+)
+from drift.scorecards.performance import (
+    ONE as ONE,
+)
+from drift.scorecards.performance import (
+    TWO as TWO,
+)
+from drift.scorecards.performance import (
+    ZERO as ZERO,
+)
+from drift.scorecards.performance import (
+    _quantize_decimal as _quantize_decimal,
+)
 
 
 def fractional_ranks(values: Sequence[Decimal]) -> list[Decimal]:
@@ -139,6 +143,10 @@ def aggregate_information_coefficients(
 ) -> InformationCoefficientSummaryV1:
     """Aggregate time-series Information Coefficients across decision epochs."""
     t = len(epoch_spearman_ics)
+    if epoch_pearson_ics is not None and len(epoch_pearson_ics) != t:
+        raise ValueError(
+            "epoch_pearson_ics must have the same length as epoch_spearman_ics"
+        )
     if t == 0:
         return InformationCoefficientSummaryV1(
             mean_spearman_ic=ZERO,
@@ -174,7 +182,7 @@ def aggregate_information_coefficients(
     positive_count = sum(1 for ic in epoch_spearman_ics if ic > ZERO)
     pos_ratio = Decimal(positive_count) / dec_t
 
-    if epoch_pearson_ics and len(epoch_pearson_ics) == t:
+    if epoch_pearson_ics is not None and t > 0:
         mean_pearson = sum(epoch_pearson_ics, ZERO) / dec_t
     else:
         mean_pearson = mean_spearman
@@ -428,13 +436,8 @@ def generate_prediction_scorecard(
                         else n_epoch
                     )
                     chunk = paired[start_i:end_i]
-                    if chunk:
-                        avg_q_ret = sum((c[1] for c in chunk), ZERO) / Decimal(
-                            len(chunk)
-                        )
-                        q_returns.append(avg_q_ret)
-                    else:
-                        q_returns.append(ZERO)
+                    avg_q_ret = sum((c[1] for c in chunk), ZERO) / Decimal(len(chunk))
+                    q_returns.append(avg_q_ret)
                 epoch_quantile_returns.append(q_returns)
 
     # Aggregate IC metrics across all evaluated epochs

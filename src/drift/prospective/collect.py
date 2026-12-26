@@ -1020,7 +1020,7 @@ def build_packet(collection: Collection, *, readiness: bool) -> ResearchPacket:
         observed = set(observation_dates())
         settlement = tuple(day for day in calendar_dates() if day not in observed)
     limitations = tuple(notes)
-    benchmark = _benchmark_points(collection, sessions[0].opened_at)
+    benchmark = _benchmark_points(collection)
     return ResearchPacket(
         instruments=pilot_instruments(),
         sessions=sessions,
@@ -1088,8 +1088,6 @@ def _evidence_items(collection: Collection, when: datetime) -> list[EvidenceItem
         source_id = (
             "yahoo" if bar.source_label == "yahoo-chart-v8" else bar.source_label
         )
-        if fetched is not None and fetched < opened:
-            continue
         if fetched is None and when < opened:
             continue
         covered = bar.covered_until
@@ -1434,13 +1432,10 @@ def _readiness_session(when: datetime) -> SimulationSession:
     return SimulationSession(local_date=day, opened_at=opened, closed_at=closed)
 
 
-def _benchmark_points(
-    collection: Collection, opened_at: datetime
-) -> tuple[BenchmarkPoint, ...]:
+def _benchmark_points(collection: Collection) -> tuple[BenchmarkPoint, ...]:
     if collection.benchmark_level is None:
         return ()
     kind = _benchmark_kind(collection.benchmark_kind)
-    del opened_at
     fetched = collection.benchmark_fetched_at.astimezone(UTC)
     limitation = f"{collection.benchmark_limitation}; fetched {fetched.isoformat()}"
     return (

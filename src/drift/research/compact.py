@@ -11,6 +11,8 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 
+from drift.historical.replay import _citation_from_context
+from drift.historical.replay import _stamp as _time
 from drift.historical.sources import safe_filing_row
 from drift.manager.evidence_validity import CitationRow, citation_refusal
 
@@ -179,18 +181,6 @@ def _visible(
     return observed is None or observed <= as_of
 
 
-def _time(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed
-
-
 def _closes(
     evidence: Sequence[Mapping[str, object]], symbol: str
 ) -> list[dict[str, object]]:
@@ -284,7 +274,7 @@ def _recent_filing_text(
 def _headlines(
     evidence: Sequence[Mapping[str, object]], symbol: str, as_of: datetime
 ) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
+    rows: list[tuple[datetime, str, dict[str, object]]] = []
     for item in evidence:
         if item.get("symbol") != symbol or item.get("kind") != "news" or _filing(item):
             continue
@@ -293,9 +283,9 @@ def _headlines(
         stamp = observed if observed is not None else available
         if stamp is None or as_of - stamp > timedelta(hours=NEWS_AGE_HOURS):
             continue
-        rows.append(dict(item))
-    rows.sort(key=lambda item: str(item.get("observed_at")))
-    return rows[-MAX_HEADLINES:]
+        rows.append((stamp, str(item.get("evidence_id") or ""), dict(item)))
+    rows.sort(key=lambda row: (row[0], row[1]))
+    return [row[2] for row in rows[-MAX_HEADLINES:]]
 
 
 def _filing(item: Mapping[str, object]) -> bool:
@@ -388,31 +378,11 @@ def _contradictions(
 
 
 def _citation(item: Mapping[str, object]) -> CitationRow | None:
-    evidence_id = item.get("evidence_id")
-    kind = item.get("kind")
     observed = _time(item.get("observed_at"))
     available = _time(item.get("available_at"))
-    if not isinstance(evidence_id, str) or not isinstance(kind, str):
-        return None
     if observed is None or available is None:
         return None
-    source = item.get("source_label")
-    summary = item.get("summary")
-    symbol = item.get("symbol")
-    raw_limits = item.get("limitations")
-    limits: tuple[str, ...] = ()
-    if isinstance(raw_limits, list):
-        limits = tuple(limit for limit in raw_limits if isinstance(limit, str))
-    return CitationRow(
-        evidence_id=evidence_id,
-        kind=kind,
-        source_label=source if isinstance(source, str) else "",
-        summary=summary if isinstance(summary, str) else evidence_id,
-        limitations=limits,
-        observed_at=observed,
-        available_at=available,
-        symbol=symbol if isinstance(symbol, str) else "",
-    )
+    return _citation_from_context(item, available, observed)
 
 
 def _keep(kept: dict[str, dict[str, object]], item: Mapping[str, object]) -> None:

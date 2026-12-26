@@ -190,7 +190,7 @@ def _row(
     latest = series[-1] if series else None
     anchor_21 = _anchor(series, LIQUIDITY_SESSIONS)
     anchor_63 = _anchor(series, WARMUP_SESSIONS)
-    change_21, score_21 = _change(series, LIQUIDITY_SESSIONS)
+    change_21, _score_21 = _change(series, LIQUIDITY_SESSIONS)
     change_63, score_63 = _change(series, WARMUP_SESSIONS)
     trend = _trend(series)
     dollar, dollar_text = _dollar_volume(series)
@@ -246,8 +246,6 @@ def _change(
         return None, None
     start = series[-(sessions + 1)].close
     last = series[-1].close
-    if start == 0:
-        return "not computed", None
     points = ((last - start) / start * Decimal("100")).quantize(Decimal("0.01"))
     return f"{points} percent", points
 
@@ -257,8 +255,6 @@ def _trend(series: list[ClosePoint]) -> str | None:
         return None
     window = series[-WARMUP_SESSIONS:]
     mean = sum((item.close for item in window), Decimal("0")) / Decimal(WARMUP_SESSIONS)
-    if mean == 0:
-        return "not computed"
     points = ((window[-1].close - mean) / mean * Decimal("100")).quantize(
         Decimal("0.01")
     )
@@ -294,7 +290,10 @@ def _valuation(price: Decimal | None, facts: list[FactPoint]) -> str | None:
         match = _FACT.match(item.summary)
         if match is None or "EarningsPerShare" not in match.group("concept"):
             continue
-        period = date.fromisoformat(match.group("end"))
+        try:
+            period = date.fromisoformat(match.group("end"))
+        except ValueError:
+            continue
         span = _span_days(match.group("start"), period)
         parsed.append((period, item.day, Decimal(match.group("value")), span))
     if not parsed:

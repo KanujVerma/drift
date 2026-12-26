@@ -1185,9 +1185,7 @@ def test_identity_requires_safe_verified_email(
             verify_session_identity(replace(session(), id_token=token), http)
 
 
-def test_billing_setup_requires_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_billing_setup_requires_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     monkeypatch.setattr(
         "drift.prospective.direct_responses.load_session",

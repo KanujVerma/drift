@@ -108,19 +108,16 @@ class CalibrationSummaryV1(FrozenModel):
     bins: tuple[CalibrationBinV1, ...] = ()
 
     @field_validator(
-        "brier_score", "expected_calibration_error", "maximum_calibration_error"
+        "brier_score",
+        "expected_calibration_error",
+        "maximum_calibration_error",
+        "mean_absolute_error",
+        "root_mean_squared_error",
     )
     @classmethod
-    def validate_non_negative_probabilities(cls, v: Decimal | None) -> Decimal | None:
+    def validate_non_negative_metrics(cls, v: Decimal | None) -> Decimal | None:
         if v is not None and v < Decimal("0"):
             raise ValueError("calibration metric value must be non-negative")
-        return v
-
-    @field_validator("mean_absolute_error", "root_mean_squared_error")
-    @classmethod
-    def validate_non_negative_errors(cls, v: Decimal | None) -> Decimal | None:
-        if v is not None and v < Decimal("0"):
-            raise ValueError("error metric must be non-negative")
         return v
 
 
@@ -272,49 +269,34 @@ class ModelScorecardV1(FrozenModel):
         return self
 
 
+def _scorecard_hash(scorecard: FrozenModel | Mapping[str, Any]) -> str:
+    items = (
+        scorecard.items()
+        if isinstance(scorecard, Mapping)
+        else scorecard.model_dump(mode="python").items()
+    )
+    return content_hash({k: v for k, v in items if k != "scorecard_hash"})
+
+
 def compute_prediction_scorecard_hash(
     scorecard: PredictionScorecardV1 | Mapping[str, Any],
 ) -> str:
     """Compute content hash for an ex-ante prediction scorecard."""
-    if isinstance(scorecard, Mapping):
-        data = {k: v for k, v in scorecard.items() if k != "scorecard_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in scorecard.model_dump(mode="python").items()
-            if k != "scorecard_hash"
-        }
-    return content_hash(data)
+    return _scorecard_hash(scorecard)
 
 
 def compute_strategy_scorecard_hash(
     scorecard: StrategyScorecardV1 | Mapping[str, Any],
 ) -> str:
     """Compute content hash for a strategy accounting scorecard."""
-    if isinstance(scorecard, Mapping):
-        data = {k: v for k, v in scorecard.items() if k != "scorecard_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in scorecard.model_dump(mode="python").items()
-            if k != "scorecard_hash"
-        }
-    return content_hash(data)
+    return _scorecard_hash(scorecard)
 
 
 def compute_model_scorecard_hash(
     scorecard: ModelScorecardV1 | Mapping[str, Any],
 ) -> str:
     """Compute content hash for a composite model scorecard."""
-    if isinstance(scorecard, Mapping):
-        data = {k: v for k, v in scorecard.items() if k != "scorecard_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in scorecard.model_dump(mode="python").items()
-            if k != "scorecard_hash"
-        }
-    return content_hash(data)
+    return _scorecard_hash(scorecard)
 
 
 def build_prediction_scorecard(
@@ -329,7 +311,7 @@ def build_prediction_scorecard(
     resolved_predictions: int,
     indeterminate_predictions: int,
     delisted_predictions: int,
-    created_at: Any,
+    created_at: UTCDateTime,
 ) -> PredictionScorecardV1:
     """Construct a PredictionScorecardV1 with deterministic hash derivation."""
     unsigned = {
@@ -370,7 +352,7 @@ def build_strategy_scorecard(
     drawdown_profile: DrawdownProfileV1,
     turnover_summary: TurnoverSummaryV1,
     pnl_completeness: RealizedPnLCompletenessV1,
-    created_at: Any,
+    created_at: UTCDateTime,
 ) -> StrategyScorecardV1:
     """Construct a StrategyScorecardV1 with deterministic hash derivation."""
     unsigned = {
@@ -407,7 +389,7 @@ def build_model_scorecard(
     prediction_scorecard: PredictionScorecardV1 | None = None,
     strategy_scorecard: StrategyScorecardV1 | None = None,
     multiple_testing: MultipleTestingSummaryV1 | None = None,
-    created_at: Any,
+    created_at: UTCDateTime,
 ) -> ModelScorecardV1:
     """Construct a composite ModelScorecardV1 with deterministic hash derivation."""
     unsigned = {

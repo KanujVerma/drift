@@ -819,24 +819,7 @@ def test_coverage_inventory_is_canonical_and_cannot_include_itself() -> None:
 
 def test_observation_query_clocks_are_role_specific_and_bounded() -> None:
     decision = decision_query()
-    outcome = ObservationOutcomeQueryV1(
-        schema_version="1",
-        kind="outcome",
-        economic_horizon=instant(5),
-        evidence_vintage_cutoff=instant(31),
-        listing_id=decision.listing_id,
-        security_id=decision.security_id,
-        venue=decision.venue,
-        session_date=decision.session_date,
-        source_id=decision.source_id,
-        contract_hash=decision.contract_hash,
-        source_selection_policy_hash=decision.source_selection_policy_hash,
-        profile_hash=decision.profile_hash,
-        requested_channel=decision.requested_channel,
-        availability_policy_id=decision.availability_policy_id,
-        availability_policy_hash=decision.availability_policy_hash,
-        input_context_hash=decision.input_context_hash,
-    )
+    outcome = outcome_query()
 
     assert observation_cutoff(decision) == decision.knowledge_cutoff
     assert observation_horizon(decision) == decision.effective_cutoff
@@ -1089,7 +1072,6 @@ def test_valid_source_dataset_returns_real_pass_and_replays_from_bytes() -> None
 
 
 def test_dataset_rejects_selected_method_not_owned_by_bound_contract() -> None:
-    manifest, artifacts, run, support = observation_validation_inputs()
     valid = observation_dataset()[0].records[0]
     assert isinstance(valid, DailySourceObservationVersionV1)
     foreign = SourceFieldValueV1(

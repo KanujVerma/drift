@@ -32,7 +32,7 @@ class _VisibleText(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.hidden_depth = 0
+        self.hidden_stack: list[str] = []
         self.parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -44,13 +44,13 @@ class _VisibleText(HTMLParser):
             or "display:none" in style
             or "visibility:hidden" in style
         )
-        if self.hidden_depth:
-            if tag not in self._void:
-                self.hidden_depth += 1
+        if self.hidden_stack:
+            if tag not in self._void and (hidden or tag in self.hidden_stack):
+                self.hidden_stack.append(tag)
             return
         if hidden:
             if tag not in self._void:
-                self.hidden_depth = 1
+                self.hidden_stack.append(tag)
             return
         if tag in self._blocks:
             self.parts.append("\n")
@@ -58,13 +58,16 @@ class _VisibleText(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag in self._void:
             return
-        if self.hidden_depth:
-            self.hidden_depth -= 1
+        if self.hidden_stack:
+            for idx in range(len(self.hidden_stack) - 1, -1, -1):
+                if self.hidden_stack[idx] == tag:
+                    del self.hidden_stack[idx:]
+                    break
         elif tag in self._blocks:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self.hidden_depth:
+        if not self.hidden_stack:
             self.parts.append(re.sub(r"\s+", " ", data))
 
 

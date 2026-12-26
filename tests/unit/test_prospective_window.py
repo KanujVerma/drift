@@ -11,7 +11,6 @@ from drift.prospective import config
 
 
 def test_window_starts_at_next_future_exchange_open() -> None:
-    assert hasattr(config, "build_window")
     # The early close on November 27 has passed; Friday is not backdated.
     window = config.build_window(
         requested_start=date(2026, 11, 27),

@@ -32,6 +32,8 @@ def store_suggestions(
             or item.observed_at.tzinfo is None
         ):
             raise ValueError("external suggestion has invalid symbol, text, or time")
+        if item.received_at is not None and item.received_at.tzinfo is None:
+            raise ValueError("suggestion receipt must be timezone-aware")
         observed = item.observed_at.astimezone(UTC)
         received = (item.received_at or received_at).astimezone(UTC)
         if observed > received:
@@ -41,9 +43,7 @@ def store_suggestions(
             "summary": item.summary,
             "observed_at": observed.isoformat(),
         }
-        digest = hashlib.sha256(
-            json.dumps(identity, sort_keys=True).encode()
-        ).hexdigest()
+        digest = _record_hash(identity)
         record = {
             **identity,
             "kind": "suggestion",
@@ -97,9 +97,7 @@ def visible_suggestions(state: Path, as_of: datetime) -> list[dict[str, str]]:
         ):
             raise ValueError("stored external suggestion is invalid")
         identity = {key: item[key] for key in ("symbol", "summary", "observed_at")}
-        digest = hashlib.sha256(
-            json.dumps(identity, sort_keys=True).encode()
-        ).hexdigest()
+        digest = _record_hash(identity)
         if (
             path.stem != digest
             or item["evidence_id"] != f"suggestion:{digest}"
@@ -111,7 +109,7 @@ def visible_suggestions(state: Path, as_of: datetime) -> list[dict[str, str]]:
         available = datetime.fromisoformat(item["available_at"])
         if observed.tzinfo is None or available.tzinfo is None or observed > available:
             raise ValueError("stored external suggestion timestamps are invalid")
-        if available <= as_of and observed <= as_of:
+        if available <= as_of:
             rows.append(
                 {
                     key: item[key]

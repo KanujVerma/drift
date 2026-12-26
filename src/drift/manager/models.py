@@ -55,6 +55,13 @@ def money_text(value: Decimal) -> str:
     return format(spelled, "f")
 
 
+def _require_symbol_shape(value: str) -> str:
+    if _SYMBOL.fullmatch(value) is None:
+        message = "symbol must be 1 to 10 uppercase letters or digits"
+        raise ValueError(message)
+    return value
+
+
 class Instrument(FrozenModel):
     """One locally declared instrument. The id is not a market listing proof."""
 
@@ -65,10 +72,7 @@ class Instrument(FrozenModel):
     @field_validator("symbol")
     @classmethod
     def require_symbol_shape(cls, value: str) -> str:
-        if _SYMBOL.fullmatch(value) is None:
-            message = "symbol must be 1 to 10 uppercase letters or digits"
-            raise ValueError(message)
-        return value
+        return _require_symbol_shape(value)
 
 
 class SimulationSession(FrozenModel):
@@ -109,10 +113,7 @@ class EvidenceItem(FrozenModel):
     @field_validator("symbol")
     @classmethod
     def require_symbol_shape(cls, value: str) -> str:
-        if _SYMBOL.fullmatch(value) is None:
-            message = "symbol must be 1 to 10 uppercase letters or digits"
-            raise ValueError(message)
-        return value
+        return _require_symbol_shape(value)
 
     @model_validator(mode="after")
     def require_observation_price(self) -> Self:
@@ -412,10 +413,7 @@ class InvestmentProposal(FrozenModel):
     @field_validator("symbol")
     @classmethod
     def require_symbol_shape(cls, value: str) -> str:
-        if _SYMBOL.fullmatch(value) is None:
-            message = "symbol must be 1 to 10 uppercase letters or digits"
-            raise ValueError(message)
-        return value
+        return _require_symbol_shape(value)
 
     @field_validator("evidence_ids")
     @classmethod

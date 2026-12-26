@@ -20,9 +20,7 @@ FOUR_PLACES = Decimal("0.0001")
 SIX_PLACES = Decimal("0.000001")
 ZERO = Decimal("0")
 ONE = Decimal("1")
-TWO = Decimal("2")
 THREE = Decimal("3")
-FOUR = Decimal("4")
 
 EULER_MASCHERONI = 0.577215664901532860606512090082402431042
 _NORMAL = NormalDist(mu=0.0, sigma=1.0)
@@ -49,10 +47,6 @@ def compute_sample_moments(
     variance = sum_sq / Decimal(str(n - 1))
 
     if variance <= ZERO:
-        return mean.quantize(SIX_PLACES, rounding=ROUND_HALF_EVEN), ZERO, ZERO, THREE
-
-    std_dev = Decimal(str(math.sqrt(float(variance))))
-    if std_dev <= ZERO:
         return mean.quantize(SIX_PLACES, rounding=ROUND_HALF_EVEN), ZERO, ZERO, THREE
 
     # Skewness: (1/N * sum(d^3)) / (1/N * sum(d^2))^(3/2)
@@ -299,28 +293,59 @@ def compute_multiple_testing_summary(
     is_dsr_significant = dsr >= Decimal("0.9500")
 
     # Resolve p-values
-    if trial_p_values is not None and len(trial_p_values) == trial_count:
+    if trial_p_values is not None:
+        if len(trial_p_values) != trial_count:
+            raise ValueError(
+                "trial_p_values must have the same length as trial_sharpe_ratios"
+            )
         p_seq = list(trial_p_values)
-        if candidate_p_value is not None and candidate_p_value in p_seq:
-            cand_idx = p_seq.index(candidate_p_value)
+        if candidate_p_value is not None:
+            matching_idx = next(
+                (
+                    idx
+                    for idx, (sr, p_val) in enumerate(
+                        zip(trial_sharpe_ratios, p_seq, strict=True)
+                    )
+                    if sr == candidate_sharpe and p_val == candidate_p_value
+                ),
+                None,
+            )
+            if matching_idx is not None:
+                cand_idx = matching_idx
+            elif candidate_sharpe in trial_sharpe_ratios:
+                raise ValueError(
+                    "candidate_p_value must match the trial_p_values entry "
+                    "for candidate_sharpe"
+                )
+            elif candidate_p_value in p_seq:
+                cand_idx = p_seq.index(candidate_p_value)
+            else:
+                raise ValueError(
+                    "candidate_p_value must match an entry in trial_p_values"
+                )
+        elif candidate_sharpe in trial_sharpe_ratios:
+            cand_idx = trial_sharpe_ratios.index(candidate_sharpe)
         else:
-            # Match by closest Sharpe or default to index 0
-            cand_idx = 0
+            cand_idx = len(p_seq)
+            p_seq.append(
+                compute_p_value_from_sharpe(candidate_sharpe, sample_size_sessions)
+            )
     else:
         # Derive asymptotic p-values from trial Sharpes
         p_seq = [
             compute_p_value_from_sharpe(sr, sample_size_sessions)
             for sr in trial_sharpe_ratios
         ]
-        if candidate_p_value is not None:
-            cand_idx = 0
-            p_seq[0] = candidate_p_value
+        if candidate_sharpe in trial_sharpe_ratios:
+            cand_idx = trial_sharpe_ratios.index(candidate_sharpe)
+            if candidate_p_value is not None:
+                p_seq[cand_idx] = candidate_p_value
         else:
-            # Find candidate index in trial_sharpe_ratios
-            cand_idx = (
-                trial_sharpe_ratios.index(candidate_sharpe)
-                if candidate_sharpe in trial_sharpe_ratios
-                else 0
+            cand_idx = len(p_seq)
+            p_seq.append(
+                candidate_p_value
+                if candidate_p_value is not None
+                else compute_p_value_from_sharpe(candidate_sharpe, sample_size_sessions)
             )
 
     bonf_values = bonferroni_adjust_all(p_seq)

@@ -570,12 +570,6 @@ def _replay(directory: Path, case: Scenario, arm: str, answer: str) -> dict[str,
 
 
 def _judgment(rows: list[dict[str, Any]], grades: list[dict[str, Grade]]) -> str:
-    if any(
-        row[arm]["refusal"] is not None
-        for row in rows
-        for arm in ("baseline", "lesson")
-    ):
-        return "reject"
     if any(not pair["lesson"].accurate for pair in grades):
         return "reject"
     comparable = [

@@ -402,9 +402,7 @@ class EvaluationInputBundleV1(FrozenModel):
     @property
     def has_exploratory_reconstructions(self) -> bool:
         """Whether any exploratory reconstruction evidence backs this bundle."""
-        return bool(self.exploratory_reconstructed_observations) or (
-            self.session_clock.mode == "scheduled_session_reconstruction"
-        )
+        return self.session_clock.mode == "scheduled_session_reconstruction"
 
     @property
     def required_limitations(self) -> tuple[str, ...]:

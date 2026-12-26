@@ -1,6 +1,7 @@
 """Prospective market data must retain the downloaded feed and fetch time."""
 
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -334,7 +335,6 @@ def test_preclose_alpaca_response_does_not_become_a_final_close(
         if item.symbol == "AAPL" and item.price
     ]
     assert not prices
-    assert all(item.available_at == received for item in prices)
 
 
 def test_split_records_are_kept_as_timestamped_symbol_specific_evidence(
@@ -1605,3 +1605,48 @@ def test_sec_facts_pair_matches_separate_latest_and_full_calls() -> None:
         ("EarningsPerShareDiluted", "USD", "2026-03-31", "2026-04-30", "20"),
         ("EarningsPerShareDiluted", "USD", "2026-06-30", "2026-07-30", "30"),
     ]
+
+
+def test_pilot_corporate_actions_does_not_leak_unvalidated_split_dates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from drift.historical.sources import _pilot_corporate_actions
+
+    when = datetime(2026, 11, 27, 21, 0, tzinfo=UTC)
+    payload = {
+        "corporate_actions": {
+            "forward_splits": [
+                {
+                    "id": "s1",
+                    "symbol": "OTHER",
+                    "ex_date": "2026-11-26",
+                }
+            ]
+        },
+        "next_page_token": None,
+    }
+    monkeypatch.setattr(
+        "drift.historical.sources._alpaca_json_timed",
+        lambda *_args, **_kwargs: (payload, 200, when),
+    )
+    splits, _divs, gap, _details = _pilot_corporate_actions(
+        ("AAPL",), "2026-11-25", "2026-11-27"
+    )
+    assert gap is not None
+    assert splits == frozenset()
+
+
+def test_store_suggestions_rejects_naive_item_received_at(tmp_path: Path) -> None:
+    from drift.prospective.collect import UserSuggestion
+    from drift.prospective.suggestions import store_suggestions
+
+    aware = datetime(2026, 11, 27, 21, 0, tzinfo=UTC)
+    naive = datetime(2026, 11, 27, 21, 0)
+    suggestion = UserSuggestion(
+        symbol="IDEA",
+        summary="Check filings",
+        observed_at=aware,
+        received_at=naive,
+    )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        store_suggestions(tmp_path, (suggestion,), aware)

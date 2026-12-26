@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -1235,46 +1236,29 @@ def research_brief(
                     as_of,
                     policy,
                     citable_ids,
+                    citation_rows,
                 )
             )
-        statement = statements.get(symbol)
-        if statement is not None:
-            age = _age_hours(as_of, statement[0][1])
-            label = _shown_label(
-                statement[2],
-                as_of,
-                citation_rows,
-                policy,
-            )
+        for noun, entry_stamp, entry in (
+            (
+                "statement",
+                None if (st := statements.get(symbol)) is None else st[0][1],
+                st,
+            ),
+            ("filing", None if (fl := filings.get(symbol)) is None else fl[0], fl),
+            (
+                "headline",
+                None if (hl := headlines.get(symbol)) is None else hl[0],
+                hl,
+            ),
+        ):
+            if entry is None or entry_stamp is None:
+                continue
+            age = _age_hours(as_of, entry_stamp)
+            label = _shown_label(entry[2], as_of, citation_rows, policy)
             lines.append(
-                f"{symbol} latest statement is {_age_phrase(age)} old, "
-                f"{slice_label(statement[2], label)}: {statement[1]}"
-            )
-        filing = filings.get(symbol)
-        if filing is not None:
-            age = _age_hours(as_of, filing[0])
-            label = _shown_label(
-                filing[2],
-                as_of,
-                citation_rows,
-                policy,
-            )
-            lines.append(
-                f"{symbol} latest filing is {_age_phrase(age)} old, "
-                f"{slice_label(filing[2], label)}: {filing[1]}"
-            )
-        headline = headlines.get(symbol)
-        if headline is not None:
-            age = _age_hours(as_of, headline[0])
-            label = _shown_label(
-                headline[2],
-                as_of,
-                citation_rows,
-                policy,
-            )
-            lines.append(
-                f"{symbol} latest headline is {_age_phrase(age)} old, "
-                f"{slice_label(headline[2], label)}: {headline[1]}"
+                f"{symbol} latest {noun} is {_age_phrase(age)} old, "
+                f"{slice_label(entry[2], label)}: {entry[1]}"
             )
     return "\n".join(lines)
 
@@ -1318,7 +1302,7 @@ def _keep_fact(
     family = None
     if "EarningsPerShare" in concept:
         family = "eps"
-    elif "Revenue" in concept or concept == "SalesRevenueNet":
+    elif "Revenue" in concept:
         family = "revenue"
     elif concept == "NetIncomeLoss":
         family = "net_income"
@@ -1346,6 +1330,7 @@ def _fact_lines(
     as_of: datetime,
     policy: str = "research",
     citable_ids: frozenset[str] | None = None,
+    citation_rows: list[CitationRow] | None = None,
 ) -> list[str]:
     lines: list[str] = []
     eps = _latest_pair(families.get("eps", {}))
@@ -1364,8 +1349,12 @@ def _fact_lines(
             old_start, old_end, old_value, new_start, new_end, new_value
         )
         age = _age_hours(as_of, new_stamp)
-        label = _fact_label(new_stamp, as_of, policy)
         evidence_id = _selected_fact_id(families.get("eps", {}))
+        rows = citation_rows or []
+        fact_row = next(
+            (item for item in rows if item.evidence_id == evidence_id), None
+        )
+        label = _fact_label(new_stamp, as_of, policy, row=fact_row, rows=rows)
         if citable_ids is not None and evidence_id not in citable_ids:
             label = "not in the citable slice"
         multiple = "not computed"
@@ -1535,8 +1524,15 @@ def _shown_label(
     return citation_label(row, as_of, rows, max_age_hours=EVIDENCE_AGE_HOURS)
 
 
-def _fact_label(stamp: datetime, as_of: datetime, policy: str) -> str:
-    row = CitationRow(
+def _fact_label(
+    stamp: datetime,
+    as_of: datetime,
+    policy: str,
+    *,
+    row: CitationRow | None = None,
+    rows: list[CitationRow] | None = None,
+) -> str:
+    target = row or CitationRow(
         evidence_id="statement",
         kind="fundamental",
         source_label="sec-companyfacts",
@@ -1546,7 +1542,7 @@ def _fact_label(stamp: datetime, as_of: datetime, policy: str) -> str:
         available_at=stamp,
         symbol="",
     )
-    return _shown_label(row, as_of, (), policy)
+    return _shown_label(target, as_of, rows or (), policy)
 
 
 def _horizon_return(
@@ -1570,7 +1566,7 @@ def _drawdown(series: list[tuple[datetime, str, str, str, CitationRow]]) -> str:
 
 
 def _citation_from_context(
-    item: dict[str, Json], available: datetime, observed: datetime | None
+    item: Mapping[str, object], available: datetime, observed: datetime | None
 ) -> CitationRow | None:
     evidence_id = item.get("evidence_id")
     kind = item.get("kind")
@@ -1849,10 +1845,6 @@ def _level(study: Study, day: date) -> str | None:
         if item_day == day:
             return level
     return None
-
-
-def _symbol_known(symbol: str) -> bool:
-    return any(item == symbol for item, _cik, _name in UNIVERSE)
 
 
 def _check_names(book: str, model: str) -> None:

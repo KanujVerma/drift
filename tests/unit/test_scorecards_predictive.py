@@ -2,13 +2,10 @@
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
 from uuid import UUID
 
-from drift.domain.evaluator_bundles import (
-    EvaluationRunIdentityV2,
-    evaluation_run_identity_v2_hash,
-)
+from scorecard_test_support import make_run_identity_v2
+
 from drift.domain.outcomes import (
     OutcomeResolutionStatus,
     build_realized_outcome_batch,
@@ -40,27 +37,6 @@ SEC_4 = UUID("00000000-0000-7000-8000-000000000004")
 SEC_5 = UUID("00000000-0000-7000-8000-000000000005")
 AS_OF = datetime(2026, 1, 15, 21, 0, 0, tzinfo=UTC)
 SESSION_DATE = date(2026, 1, 15)
-
-
-def make_run_identity_v2(**overrides: Any) -> EvaluationRunIdentityV2:
-    fields = {
-        "strategy_hash": "a" * 64,
-        "strategy_parameters_hash": "b" * 64,
-        "protocol_hash": "c" * 64,
-        "cost_model_hash": "d" * 64,
-        "admission_hash": "e" * 64,
-        "bundle_hash": "f" * 64,
-        "evaluator_evidence_hash": "1" * 64,
-        "code_version_hash": "2" * 64,
-        "environment_closure_hash": "3" * 64,
-        "run_identity_hash": "0" * 64,
-        **overrides,
-    }
-    draft = EvaluationRunIdentityV2.model_construct(schema_version="2", **fields)
-    expected = evaluation_run_identity_v2_hash(draft)
-    return EvaluationRunIdentityV2.model_validate(
-        {**fields, "run_identity_hash": expected}
-    )
 
 
 # =========================================================================
@@ -418,3 +394,18 @@ def test_generate_prediction_scorecard_end_to_end() -> None:
     # are monotonically concordant, so Spearman IC is 1.0!
     assert card.ic_summary.mean_spearman_ic == Decimal("1.0000")
     assert card.calibration_summary.mean_absolute_error is not None
+
+
+def test_aggregate_ic_rejects_mismatched_pearson_length() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="same length"):
+        aggregate_information_coefficients(
+            [Decimal("0.1"), Decimal("0.2")],
+            epoch_pearson_ics=[Decimal("0.1")],
+        )
+    with pytest.raises(ValueError, match="same length"):
+        aggregate_information_coefficients(
+            [],
+            epoch_pearson_ics=[Decimal("0.1")],
+        )

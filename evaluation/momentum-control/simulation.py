@@ -291,7 +291,7 @@ def simulate(
         equity_path.append(value)
         exposures.append(held_close / value if value else D("0"))
         if strategy == "momentum" and (
-            index + 1 == len(days) or days[index + 1][5:7] != day[5:7]
+            index + 1 < len(days) and days[index + 1][5:7] != day[5:7]
         ):
             ranked = rank_with_gaps(date.fromisoformat(day))
             if len(ranked) < 4:

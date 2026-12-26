@@ -88,11 +88,6 @@ class ExecutionStatus(StrEnum):
     EXPIRED = "expired"
 
 
-# =========================================================================
-# Content Hashing Functions
-# =========================================================================
-
-
 def compute_order_intent_hash(
     *,
     schema_version: str,
@@ -211,11 +206,6 @@ def compute_broker_position_snapshot_hash(
         "as_of": as_of.isoformat(),
     }
     return content_hash(payload)
-
-
-# =========================================================================
-# Domain Models
-# =========================================================================
 
 
 class OrderIntentV1(FrozenModel):
@@ -397,11 +387,6 @@ class BrokerPositionSnapshotV1(FrozenModel):
         return self
 
 
-# =========================================================================
-# Builders
-# =========================================================================
-
-
 def build_order_intent(
     *,
     intent_id: UUID,
@@ -416,11 +401,9 @@ def build_order_intent(
     created_at: datetime,
 ) -> OrderIntentV1:
     """Build an immutable OrderIntentV1 with automatic hash computation."""
-    norm_side = OrderSide(side) if isinstance(side, str) else side
-    norm_type = OrderType(order_type) if isinstance(order_type, str) else order_type
-    norm_tif = (
-        TimeInForce(time_in_force) if isinstance(time_in_force, str) else time_in_force
-    )
+    norm_side = OrderSide(side)
+    norm_type = OrderType(order_type)
+    norm_tif = TimeInForce(time_in_force)
     norm_limit = canonical_money(limit_price) if limit_price is not None else None
 
     h = compute_order_intent_hash(
@@ -468,7 +451,7 @@ def build_execution_report(
     reported_at: datetime,
 ) -> ExecutionReportV1:
     """Build an immutable ExecutionReportV1 with automatic hash computation."""
-    norm_status = ExecutionStatus(status) if isinstance(status, str) else status
+    norm_status = ExecutionStatus(status)
     norm_last_price = (
         canonical_money(last_fill_price) if last_fill_price is not None else None
     )

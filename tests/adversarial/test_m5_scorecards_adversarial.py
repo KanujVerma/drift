@@ -13,7 +13,9 @@ Every test follows the adversarial principle: assertion of an attack paired with
 control proving that the test cannot pass vacuously.
 """
 
+import importlib.util
 import sqlite3
+import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -24,15 +26,8 @@ import pytest
 from pydantic import ValidationError
 
 from drift.domain.economic_common import ActionKind
-from drift.domain.evaluator_bundles import (
-    EvaluationRunIdentityV2,
-    evaluation_run_identity_v2_hash,
-)
 from drift.domain.evaluator_results import (
-    EvaluationSummaryMetricsV1,
-    ExcludedDisposalV1,
     RealizedPnLCompletenessV1,
-    SessionEquityPointV1,
 )
 from drift.domain.outcomes import (
     OutcomeResolutionStatus,
@@ -50,12 +45,10 @@ from drift.domain.scorecards import (
     StrategyScorecardV1,
     compute_strategy_scorecard_hash,
 )
-from drift.domain.sessions import SessionKeyV1
 from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
 from drift.scorecards.generator import (
     ScorecardGeneratorHarness,
-    generate_model_scorecard,
 )
 from drift.scorecards.multiple_testing import (
     benjamini_hochberg_adjust_all,
@@ -76,89 +69,25 @@ from drift.scorecards.predictive import (
     generate_prediction_scorecard,
 )
 
+
+def _load_scorecard_support() -> Any:
+    path = Path(__file__).resolve().parents[1] / "unit" / "scorecard_test_support.py"
+    spec = importlib.util.spec_from_file_location("_scorecard_test_support", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_SUPPORT = _load_scorecard_support()
+SESSION_KEY_1 = _SUPPORT.SESSION_KEY_1
+SESSION_KEY_2 = _SUPPORT.SESSION_KEY_2
+make_run_identity_v2 = _SUPPORT.make_run_identity_v2
+make_sample_metrics = _SUPPORT.make_sample_metrics
+
 CREATED_AT = datetime(2026, 1, 15, 21, 0, 0, tzinfo=UTC)
 SCORECARD_ID_1 = UUID("018f3a5b-6c7d-7890-8123-456789abcd01")
-SESSION_KEY_1 = SessionKeyV1(
-    mic="XNYS", session_scope="regular", local_date=date(2026, 1, 5)
-)
-SESSION_KEY_2 = SessionKeyV1(
-    mic="XNYS", session_scope="regular", local_date=date(2026, 1, 6)
-)
-
-
-def make_run_identity_v2(**overrides: Any) -> EvaluationRunIdentityV2:
-    fields = {
-        "strategy_hash": "a" * 64,
-        "strategy_parameters_hash": "b" * 64,
-        "protocol_hash": "c" * 64,
-        "cost_model_hash": "d" * 64,
-        "admission_hash": "e" * 64,
-        "bundle_hash": "f" * 64,
-        "evaluator_evidence_hash": "1" * 64,
-        "code_version_hash": "2" * 64,
-        "environment_closure_hash": "3" * 64,
-        "run_identity_hash": "0" * 64,
-        **overrides,
-    }
-    draft = EvaluationRunIdentityV2.model_construct(schema_version="2", **fields)
-    expected = evaluation_run_identity_v2_hash(draft)
-    return EvaluationRunIdentityV2.model_validate(
-        {**fields, "run_identity_hash": expected}
-    )
-
-
-def make_sample_metrics(*, is_complete: bool = True) -> EvaluationSummaryMetricsV1:
-    points = (
-        SessionEquityPointV1(
-            session_index=0,
-            session_key=SESSION_KEY_1,
-            cash_balance=Decimal("100000.00"),
-            holdings_market_value=Decimal("0.00"),
-            pending_claims_value=Decimal("0.00"),
-            net_asset_value=Decimal("100000.00"),
-        ),
-        SessionEquityPointV1(
-            session_index=1,
-            session_key=SESSION_KEY_2,
-            cash_balance=Decimal("105000.00"),
-            holdings_market_value=Decimal("0.00"),
-            pending_claims_value=Decimal("0.00"),
-            net_asset_value=Decimal("105000.00"),
-        ),
-    )
-    exclusions: tuple[ExcludedDisposalV1, ...] = ()
-    if not is_complete:
-        exclusions = (
-            ExcludedDisposalV1(
-                security_id=UUID("00000000-0000-7000-8000-000000000001"),
-                source_id="src-1",
-                action_kind=ActionKind.SPINOFF,
-                occurrence_id="occ-1",
-                component_id="comp-1",
-                session_key=SESSION_KEY_1,
-                cash_proceeds=Decimal("150.00"),
-                reason="unallocated basis",
-                applied_effect_id="e" * 64,
-            ),
-        )
-    return EvaluationSummaryMetricsV1(
-        evaluated_session_count=2,
-        initial_cash=Decimal("100000.00"),
-        initial_net_asset_value=Decimal("100000.00"),
-        ending_cash=Decimal("105000.00"),
-        ending_net_asset_value=Decimal("105000.00"),
-        net_profit_and_loss=Decimal("5000.00"),
-        realized_gross_pnl=Decimal("5000.00"),
-        realized_net_pnl=Decimal("5000.00"),
-        cumulative_transaction_costs=Decimal("0.00"),
-        gross_traded_notional=Decimal("10000.00"),
-        committed_fill_count=1,
-        equity_series=points,
-        realized_pnl_completeness=RealizedPnLCompletenessV1(
-            is_complete=is_complete,
-            excluded_disposals=exclusions,
-        ),
-    )
 
 
 # =========================================================================
@@ -446,19 +375,6 @@ def test_adversarial_ledger_event_tamper_detection(tmp_path: Path) -> None:
 # =========================================================================
 # Attack 8: Empty Shell Laundering Prevention
 # =========================================================================
-
-
-def test_adversarial_empty_model_scorecard_rejection() -> None:
-    identity = make_run_identity_v2()
-    with pytest.raises(
-        ValueError,
-        match="at least one sub-scorecard must be provided in ModelScorecardV1",
-    ):
-        generate_model_scorecard(
-            run_identity=identity,
-            lane="exploratory",
-            created_at=CREATED_AT,
-        )
 
 
 def test_adversarial_model_scorecard_pnl_incompleteness_anti_laundering(

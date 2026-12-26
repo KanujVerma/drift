@@ -28,13 +28,10 @@ from drift.domain.evaluator_exploratory_strategy import (
     EXPLORATORY_RECONSTRUCTED_EVIDENCE_GRADE,
     ExploratoryReconstructedEvidenceGrade,
 )
-from drift.domain.evaluator_lanes import (
-    ALPACA_LIMITATION_RETROSPECTIVE_RECONSTRUCTION,
-    ALPACA_LIMITATION_UNVERSIONED_BARS,
-)
 from drift.domain.evaluator_portfolio import decimal_context
 from drift.domain.evaluator_reconstruction import (
     ExploratoryReconstructedSessionObservationV1,
+    _canonicalize_retrospective_limitations,
 )
 from drift.domain.securities import ListingVenue
 from drift.domain.sessions import SessionKeyV1
@@ -75,18 +72,7 @@ class ExploratoryReconstructedAccountingPriceV1(FrozenModel):
     @field_validator("acknowledged_limitations")
     @classmethod
     def canonicalize_limitations(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        if len(set(values)) != len(values):
-            raise ValueError("accounting price limitations must be unique")
-        required = (
-            ALPACA_LIMITATION_RETROSPECTIVE_RECONSTRUCTION,
-            ALPACA_LIMITATION_UNVERSIONED_BARS,
-        )
-        if not set(required).issubset(values):
-            raise ValueError(
-                "a reconstructed accounting price requires its retrospective "
-                "limitations"
-            )
-        return tuple(sorted(values))
+        return _canonicalize_retrospective_limitations(values, "accounting price")
 
     @model_validator(mode="after")
     def validate_price(self) -> Self:

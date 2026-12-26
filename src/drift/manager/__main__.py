@@ -101,37 +101,65 @@ def _ledger(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ledger", type=Path, required=True)
 
 
+def _dispatch(
+    manager: PortfolioManager,
+    command: str,
+    *,
+    as_of: str | None = None,
+    payload_path: Path | None = None,
+) -> Json:
+    if command == "context":
+        assert as_of is not None
+        return manager.context(_as_of(as_of))
+    if command == "report":
+        assert as_of is not None
+        return manager.report(_as_of(as_of))
+    if command == "execute":
+        assert as_of is not None
+        return manager.execute_pending(_as_of(as_of))
+    if command == "mark":
+        assert as_of is not None
+        return manager.mark(_as_of(as_of))
+    assert payload_path is not None
+    raw = payload_path.read_text(encoding="utf-8")
+    if command == "propose":
+        return manager.propose(InvestmentProposal.model_validate_json(raw))
+    if command == "reflect":
+        return manager.reflect(ReflectionRequest.model_validate_json(raw))
+    if command == "feedback":
+        return manager.feedback(FeedbackNote.model_validate_json(raw))
+    if command == "ingest":
+        return manager.ingest(IngestBatch.model_validate_json(raw))
+    message = f"unknown command {command}"
+    raise ValueError(message)
+
+
 def _run(args: argparse.Namespace) -> Json:
     if args.command == "session":
         return _session(args.ledger)
     if args.command == "open":
-        packet = ResearchPacket.model_validate_json(_read(args.packet))
-        mandate = SimulationMandate.model_validate_json(_read(args.mandate))
+        packet = ResearchPacket.model_validate_json(
+            args.packet.read_text(encoding="utf-8")
+        )
+        mandate = SimulationMandate.model_validate_json(
+            args.mandate.read_text(encoding="utf-8")
+        )
         _manager, payload = PortfolioManager.open(args.ledger, packet, mandate)
         return payload
     manager = PortfolioManager.recover(args.ledger)
-    if args.command == "propose":
-        proposal = InvestmentProposal.model_validate_json(_read(args.proposal))
-        return manager.propose(proposal)
-    if args.command == "execute":
-        return manager.execute_pending(_as_of(args.as_of))
-    if args.command == "mark":
-        return manager.mark(_as_of(args.as_of))
-    if args.command == "context":
-        return manager.context(_as_of(args.as_of))
-    if args.command == "report":
-        return manager.report(_as_of(args.as_of))
-    if args.command == "reflect":
-        request = ReflectionRequest.model_validate_json(_read(args.request))
-        return manager.reflect(request)
-    if args.command == "feedback":
-        note = FeedbackNote.model_validate_json(_read(args.note))
-        return manager.feedback(note)
-    if args.command == "ingest":
-        batch = IngestBatch.model_validate_json(_read(args.batch))
-        return manager.ingest(batch)
-    message = f"unknown command {args.command}"
-    raise ValueError(message)
+    payload_attr = {
+        "propose": "proposal",
+        "reflect": "request",
+        "feedback": "note",
+        "ingest": "batch",
+    }.get(args.command)
+    payload_path = getattr(args, payload_attr, None) if payload_attr else None
+    return _dispatch(
+        manager,
+        args.command,
+        as_of=getattr(args, "as_of", None),
+        payload_path=payload_path if isinstance(payload_path, Path) else None,
+    )
 
 
 def _session(path: Path) -> Json:
@@ -166,35 +194,15 @@ def _session(path: Path) -> Json:
             _emit(last)
             continue
         manager = PortfolioManager.recover(path)
-        if command == "context":
-            last = manager.context(_as_of(argument))
-        elif command == "report":
-            last = manager.report(_as_of(argument))
-        elif command == "propose":
-            proposal = InvestmentProposal.model_validate_json(_read(Path(argument)))
-            last = manager.propose(proposal)
-        elif command == "execute":
-            last = manager.execute_pending(_as_of(argument))
-        elif command == "mark":
-            last = manager.mark(_as_of(argument))
-        elif command == "reflect":
-            request = ReflectionRequest.model_validate_json(_read(Path(argument)))
-            last = manager.reflect(request)
-        elif command == "feedback":
-            note = FeedbackNote.model_validate_json(_read(Path(argument)))
-            last = manager.feedback(note)
-        elif command == "ingest":
-            batch = IngestBatch.model_validate_json(_read(Path(argument)))
-            last = manager.ingest(batch)
+        if command in {"context", "report", "execute", "mark"}:
+            last = _dispatch(manager, command, as_of=argument)
+        elif command in {"propose", "reflect", "feedback", "ingest"}:
+            last = _dispatch(manager, command, payload_path=Path(argument))
         else:
             message = f"unknown session command {command}"
             raise ValueError(message)
         _emit(last)
     return last
-
-
-def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
 
 
 def _as_of(value: str) -> datetime:

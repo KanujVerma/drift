@@ -139,19 +139,20 @@ class ExAntePredictionRecordV1(FrozenModel):
         return self
 
 
+def _hash_excluding(record: FrozenModel | Mapping[str, Any], field: str) -> str:
+    items = (
+        record.items()
+        if isinstance(record, Mapping)
+        else record.model_dump(mode="python").items()
+    )
+    return content_hash({k: v for k, v in items if k != field})
+
+
 def compute_prediction_record_hash(
     record: ExAntePredictionRecordV1 | Mapping[str, Any],
 ) -> str:
     """Compute content hash for an ex-ante prediction record."""
-    if isinstance(record, Mapping):
-        data = {k: v for k, v in record.items() if k != "prediction_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in record.model_dump(mode="python").items()
-            if k != "prediction_hash"
-        }
-    return content_hash(data)
+    return _hash_excluding(record, "prediction_hash")
 
 
 def build_ex_ante_prediction_record(
@@ -159,7 +160,7 @@ def build_ex_ante_prediction_record(
     prediction_id: UUID,
     run_id: UUID,
     security_id: UUID,
-    as_of_time: Any,
+    as_of_time: UTCDateTime,
     target_type: PredictionTargetType,
     target_horizon: HorizonSpecificationV1,
     prediction_value: PredictionValueV1,
@@ -240,15 +241,7 @@ def compute_prediction_set_hash(
     pred_set: ExAntePredictionSetV1 | Mapping[str, Any],
 ) -> str:
     """Compute content hash for an ex-ante prediction set."""
-    if isinstance(pred_set, Mapping):
-        data = {k: v for k, v in pred_set.items() if k != "set_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in pred_set.model_dump(mode="python").items()
-            if k != "set_hash"
-        }
-    return content_hash(data)
+    return _hash_excluding(pred_set, "set_hash")
 
 
 def build_ex_ante_prediction_set(
@@ -256,7 +249,7 @@ def build_ex_ante_prediction_set(
     prediction_set_id: UUID,
     run_id: UUID,
     session_date: date,
-    as_of_time: Any,
+    as_of_time: UTCDateTime,
     lane: Literal["exploratory", "promotion"],
     predictions: tuple[ExAntePredictionRecordV1, ...] | list[ExAntePredictionRecordV1],
 ) -> ExAntePredictionSetV1:

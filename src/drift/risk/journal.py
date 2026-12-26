@@ -149,6 +149,28 @@ class PersistentRiskJournal:
             _CREATE_KILL_SWITCH_EVENTS_TABLE + _CREATE_RISK_VERDICTS_TABLE
         )
 
+    def _insert_kill_switch_state(self, state: KillSwitchStateV1) -> KillSwitchStateV1:
+        payload_str = canonical_json(state.model_dump(mode="python")).decode("utf-8")
+        with self._transaction() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO kill_switch_events (
+                    status, tripped_at, trip_reason, cleared_at,
+                    clear_reason, state_hash, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    state.status,
+                    state.tripped_at.isoformat() if state.tripped_at else None,
+                    state.trip_reason,
+                    state.cleared_at.isoformat() if state.cleared_at else None,
+                    state.clear_reason,
+                    state.state_hash,
+                    payload_str,
+                ),
+            )
+        return state
+
     def trip_kill_switch(
         self,
         *,
@@ -161,28 +183,7 @@ class PersistentRiskJournal:
             tripped_at=tripped_at,
             trip_reason=reason,
         )
-        payload_bytes = canonical_json(state.model_dump(mode="python"))
-        payload_str = payload_bytes.decode("utf-8")
-
-        with self._transaction() as cursor:
-            cursor.execute(
-                """
-                INSERT INTO kill_switch_events (
-                    status, tripped_at, trip_reason, cleared_at,
-                    clear_reason, state_hash, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    state.status,
-                    tripped_at.isoformat(),
-                    reason,
-                    None,
-                    None,
-                    state.state_hash,
-                    payload_str,
-                ),
-            )
-        return state
+        return self._insert_kill_switch_state(state)
 
     def clear_kill_switch(
         self,
@@ -196,28 +197,7 @@ class PersistentRiskJournal:
             cleared_at=cleared_at,
             clear_reason=reason,
         )
-        payload_bytes = canonical_json(state.model_dump(mode="python"))
-        payload_str = payload_bytes.decode("utf-8")
-
-        with self._transaction() as cursor:
-            cursor.execute(
-                """
-                INSERT INTO kill_switch_events (
-                    status, tripped_at, trip_reason, cleared_at,
-                    clear_reason, state_hash, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    state.status,
-                    None,
-                    None,
-                    cleared_at.isoformat(),
-                    reason,
-                    state.state_hash,
-                    payload_str,
-                ),
-            )
-        return state
+        return self._insert_kill_switch_state(state)
 
     def get_current_kill_switch_state(self) -> KillSwitchStateV1:
         """Return the current latching kill switch state."""

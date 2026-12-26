@@ -28,6 +28,7 @@ RESEARCH_MEMORY_SCHEMA_VERSION: Literal["1"] = "1"
 TRIAL_EVENT_TYPE: NonBlankStr = "m6.trial.recorded"
 POSTMORTEM_EVENT_TYPE: NonBlankStr = "m6.postmortem.recorded"
 HYPOTHESIS_STATE_EVENT_TYPE: NonBlankStr = "m6.hypothesis_state.updated"
+PARAMETER_SEARCH_SPACE_EVENT_TYPE: NonBlankStr = "m6.parameter_search_space.recorded"
 
 
 class HypothesisStatus(StrEnum):
@@ -232,74 +233,48 @@ class HypothesisStateUpdatedAuditEventPayloadV1(FrozenModel):
     lifecycle: HypothesisLifecycleV1
 
 
-# =========================================================================
-# Hash Computation Functions
-# =========================================================================
+class ParameterSearchSpaceRecordedAuditEventPayloadV1(FrozenModel):
+    """Payload for m6.parameter_search_space.recorded audit events."""
+
+    schema_version: Literal["1"] = RESEARCH_MEMORY_SCHEMA_VERSION
+    search_space: ParameterSearchSpaceV1
+
+
+def _hash_excluding(record: FrozenModel | Mapping[str, Any], field: str) -> str:
+    items = (
+        record.items()
+        if isinstance(record, Mapping)
+        else record.model_dump(mode="python").items()
+    )
+    return content_hash({k: v for k, v in items if k != field})
 
 
 def compute_hypothesis_lifecycle_hash(
     lifecycle: HypothesisLifecycleV1 | Mapping[str, Any],
 ) -> str:
     """Compute canonical content hash for a hypothesis lifecycle record."""
-    if isinstance(lifecycle, Mapping):
-        data = {k: v for k, v in lifecycle.items() if k != "lifecycle_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in lifecycle.model_dump(mode="python").items()
-            if k != "lifecycle_hash"
-        }
-    return content_hash(data)
+    return _hash_excluding(lifecycle, "lifecycle_hash")
 
 
 def compute_failure_postmortem_hash(
     postmortem: FailurePostmortemV1 | Mapping[str, Any],
 ) -> str:
     """Compute canonical content hash for a failure postmortem."""
-    if isinstance(postmortem, Mapping):
-        data = {k: v for k, v in postmortem.items() if k != "postmortem_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in postmortem.model_dump(mode="python").items()
-            if k != "postmortem_hash"
-        }
-    return content_hash(data)
+    return _hash_excluding(postmortem, "postmortem_hash")
 
 
 def compute_parameter_search_space_hash(
     space: ParameterSearchSpaceV1 | Mapping[str, Any],
 ) -> str:
     """Compute canonical content hash for a parameter search space record."""
-    if isinstance(space, Mapping):
-        data = {k: v for k, v in space.items() if k != "search_space_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in space.model_dump(mode="python").items()
-            if k != "search_space_hash"
-        }
-    return content_hash(data)
+    return _hash_excluding(space, "search_space_hash")
 
 
 def compute_research_trial_hash(
     trial: ResearchTrialRecordV1 | Mapping[str, Any],
 ) -> str:
     """Compute canonical content hash for a research trial record."""
-    if isinstance(trial, Mapping):
-        data = {k: v for k, v in trial.items() if k != "trial_hash"}
-    else:
-        data = {
-            k: v
-            for k, v in trial.model_dump(mode="python").items()
-            if k != "trial_hash"
-        }
-    return content_hash(data)
-
-
-# =========================================================================
-# Builder Helper Functions
-# =========================================================================
+    return _hash_excluding(trial, "trial_hash")
 
 
 def build_hypothesis_lifecycle(

@@ -8,7 +8,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from test_prospective_pilot_safety import collection
+from test_prospective_pilot_safety import collection, fixed_clock
 
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.models import InvestmentProposal
@@ -42,10 +42,7 @@ def test_manual_submission_without_recorded_supervision_cannot_create_decision(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     with pytest.raises(ValueError, match="supervisor"):
@@ -91,10 +88,7 @@ def test_expired_interrupted_intent_cannot_be_submitted_by_manager(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class BeforeCutoff(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    BeforeCutoff = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", BeforeCutoff)
     stage_hash = stage_proposal(tmp_path, "terra", path)
@@ -116,10 +110,7 @@ def test_expired_interrupted_intent_cannot_be_submitted_by_manager(
         with pytest.raises(RuntimeError, match="interrupted after intent"):
             apply_proposal(tmp_path, "observation", "terra", path)
 
-    class AfterCutoff(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return datetime(2026, 11, 30, 16, tzinfo=UTC)
+    AfterCutoff = fixed_clock(lambda: datetime(2026, 11, 30, 16, tzinfo=UTC))
 
     monkeypatch.setattr("drift.prospective.run.datetime", AfterCutoff)
     resolve_expired_review(
@@ -179,10 +170,7 @@ def test_manager_refuses_decision_before_later_ledger_event(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     stage_hash = stage_proposal(tmp_path, "terra", path)
@@ -298,10 +286,7 @@ def test_reviewed_hold_resumes_and_changed_proposal_is_refused(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     stage_hash = stage_proposal(tmp_path, "terra", path)
@@ -359,10 +344,7 @@ def test_unapproved_post_stage_seal_does_not_authorize_execution(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     stage_proposal(tmp_path, "terra", path)
@@ -492,10 +474,7 @@ def test_historical_seal_is_preserved_but_execution_requires_activation(
         isinstance(blocked, dict) and blocked["status"] == "supervision_not_activated"
     )
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return submitted + timedelta(seconds=1)
+    Clock = fixed_clock(lambda: submitted + timedelta(seconds=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     activate_supervision(tmp_path, "terra")
@@ -546,10 +525,7 @@ def test_reviewed_cross_symbol_context_never_supplies_trade_support(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     stage_hash = stage_proposal(tmp_path, "terra", path)
@@ -603,10 +579,7 @@ def test_same_symbol_context_is_not_trade_support(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     stage_hash = stage_proposal(tmp_path, "terra", path)
@@ -653,10 +626,7 @@ def test_supervisor_commands_stage_review_and_resume_a_hold(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     state = ["--state", str(tmp_path)]
@@ -686,10 +656,7 @@ def test_supervisor_commands_stage_review_and_resume_a_hold(
     assert main([*state, "resume-stage", "--model", "terra"]) == 0
     assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "accepted"
 
-    class AfterCutoff(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return datetime(2026, 11, 30, 16, tzinfo=UTC)
+    AfterCutoff = fixed_clock(lambda: datetime(2026, 11, 30, 16, tzinfo=UTC))
 
     ledger = SQLiteLedger.open_existing(tmp_path / "observation" / "terra.sqlite")
     before = ledger.verified_events()
@@ -731,10 +698,7 @@ def test_manager_refuses_new_backdated_decision_after_cutoff_without_expiry(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class BeforeCutoff(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    BeforeCutoff = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", BeforeCutoff)
     stage = stage_proposal(tmp_path, "terra", path)
@@ -759,10 +723,7 @@ def test_manager_refuses_new_backdated_decision_after_cutoff_without_expiry(
     before = ledger.verified_events()
     intent = next(e for e in before if e.event_type == "manager.prospective_intent")
 
-    class AfterCutoff(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return datetime(2026, 11, 30, 16, tzinfo=UTC)
+    AfterCutoff = fixed_clock(lambda: datetime(2026, 11, 30, 16, tzinfo=UTC))
 
     if crosses_cutoff:
 
@@ -818,10 +779,7 @@ def test_rejected_review_is_terminal_without_fabricating_a_decision(
     path = tmp_path / "proposal.json"
     path.write_text(proposal.model_dump_json())
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     stage = stage_proposal(tmp_path, "terra", path)
@@ -954,10 +912,7 @@ def test_rejection_command_refuses_invalid_stage(
         expected_previous_hash=events[-1].event_hash,
     )
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: object = None) -> Any:
-            return issued + timedelta(minutes=1)
+    Clock = fixed_clock(lambda: issued + timedelta(minutes=1))
 
     monkeypatch.setattr("drift.prospective.run.datetime", Clock)
     before = ledger.verified_events()

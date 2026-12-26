@@ -6,6 +6,8 @@ authority and they do not use realized-session stamp binding.
 
 import hashlib
 import json
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import date, datetime
 from types import MappingProxyType
@@ -191,22 +193,6 @@ def simulation_session_key(day: date) -> SessionKeyV1:
     return SessionKeyV1(mic=SIMULATION_MIC, session_scope="regular", local_date=day)
 
 
-def _session_key(day: date) -> SessionKeyV1:
-    return simulation_session_key(day)
-
-
-def apply_fill_json(kernel: PortfolioAccountingKernel, fill: Json) -> None:
-    """Apply one recorded fill payload to a kernel."""
-    _apply_fill(kernel, fill)
-
-
-def apply_mark_json(
-    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool = False
-) -> None:
-    """Apply one recorded mark payload to a kernel."""
-    _apply_mark(kernel, mark, allow_empty=allow_empty)
-
-
 def _evaluation_session(
     *,
     day: date,
@@ -229,7 +215,7 @@ def _evaluation_session(
     )
     draft = EvaluationSessionV1.model_construct(
         schema_version="1",
-        session_key=_session_key(day),
+        session_key=simulation_session_key(day),
         opened_at=opened_at,
         closed_at=closed_at,
         authority="scheduled_reconstruction",
@@ -324,7 +310,7 @@ def build_kernel(packet: ResearchPacket, packet_hash: str) -> PortfolioAccountin
     """Open a cash-only exploratory book on the declared calendar."""
     first = packet.sessions[0]
     state = initial_portfolio_state(
-        session_key=_session_key(first.local_date),
+        session_key=simulation_session_key(first.local_date),
         initial_cash=parse_money(packet.portfolio_context.cash),
         admission=_admission(packet_hash),
     )
@@ -343,10 +329,11 @@ def _apply_advances(kernel: PortfolioAccountingKernel, advances: Json) -> None:
         if not isinstance(item, str):
             message = "advance date must be text"
             raise LedgerIntegrityError(message)
-        kernel.advance_session(_session_key(date.fromisoformat(item)))
+        kernel.advance_session(simulation_session_key(date.fromisoformat(item)))
 
 
-def _apply_fill(kernel: PortfolioAccountingKernel, fill: Json) -> None:
+def apply_fill_json(kernel: PortfolioAccountingKernel, fill: Json) -> None:
+    """Apply one recorded fill payload to a kernel."""
     if not isinstance(fill, dict):
         message = "fill must be an object"
         raise LedgerIntegrityError(message)
@@ -377,9 +364,10 @@ def _apply_fill(kernel: PortfolioAccountingKernel, fill: Json) -> None:
     )
 
 
-def _apply_mark(
-    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool
+def apply_mark_json(
+    kernel: PortfolioAccountingKernel, mark: Json, *, allow_empty: bool = False
 ) -> None:
+    """Apply one recorded mark payload to a kernel."""
     if not isinstance(mark, list):
         message = "mark must be a list"
         raise LedgerIntegrityError(message)
@@ -421,15 +409,29 @@ def apply_recorded_effect(
     _apply_advances(kernel, payload.get("advances", []))
     fill = payload.get("fill")
     if fill is not None:
-        _apply_fill(kernel, fill)
+        apply_fill_json(kernel, fill)
     mark = payload.get("mark")
     if mark is not None:
-        _apply_mark(kernel, mark, allow_empty=WHOLE_LIVE in packet.limitations)
+        apply_mark_json(kernel, mark, allow_empty=WHOLE_LIVE in packet.limitations)
     expected = payload.get("snapshot")
     actual = take_snapshot(kernel, packet)
     if expected != actual:
         message = "replay snapshot does not match the recorded book"
         raise LedgerIntegrityError(message)
+
+
+_INPUTS_CACHE_MAX = 64
+_INPUTS_LOCK = threading.Lock()
+_INPUTS_CACHE: OrderedDict[
+    int,
+    tuple[AuditEvent, tuple[ResearchPacket, SimulationMandate, str, str, UUID]],
+] = OrderedDict()
+
+
+def clear_load_inputs_cache() -> None:
+    """Drop every cached opening-input parse result."""
+    with _INPUTS_LOCK:
+        _INPUTS_CACHE.clear()
 
 
 def _load_inputs_with_opening(
@@ -438,7 +440,18 @@ def _load_inputs_with_opening(
     if not events or events[0].event_type != OPENED:
         message = "ledger does not start with a portfolio book"
         raise LedgerIntegrityError(message)
-    payload = thaw(events[0].payload)
+    opening_event = events[0]
+    cache_key = id(opening_event)
+    with _INPUTS_LOCK:
+        cached = _INPUTS_CACHE.get(cache_key)
+        if cached is not None and cached[0] is opening_event:
+            _INPUTS_CACHE.move_to_end(cache_key)
+            cached_result = cached[1]
+        else:
+            cached_result = None
+    if cached_result is not None:
+        return (*cached_result, thaw(opening_event.payload))
+    payload = thaw(opening_event.payload)
     packet_data = payload["packet"]
     mandate_data = payload["mandate"]
     # Hash the stored JSON, not the model after new default fields are filled.
@@ -456,16 +469,32 @@ def _load_inputs_with_opening(
         message = "stored mandate hash does not match the stored mandate"
         raise LedgerIntegrityError(message)
     book_id = deterministic_memory_uuid7(f"manager-book:{packet_hash}")
-    if events[0].entity_id != book_id:
+    if opening_event.entity_id != book_id:
         message = "book id does not match the packet hash"
         raise LedgerIntegrityError(message)
-    return packet, mandate, packet_hash, mandate_hash, book_id, payload
+    result = (packet, mandate, packet_hash, mandate_hash, book_id)
+    with _INPUTS_LOCK:
+        _INPUTS_CACHE[cache_key] = (opening_event, result)
+        _INPUTS_CACHE.move_to_end(cache_key)
+        while len(_INPUTS_CACHE) > _INPUTS_CACHE_MAX:
+            _INPUTS_CACHE.popitem(last=False)
+    return (*result, payload)
 
 
 def load_inputs(
     events: tuple[AuditEvent, ...],
 ) -> tuple[ResearchPacket, SimulationMandate, str, str, UUID]:
     """Load the opening packet and mandate from a verified event stream."""
+    if not events or events[0].event_type != OPENED:
+        message = "ledger does not start with a portfolio book"
+        raise LedgerIntegrityError(message)
+    opening_event = events[0]
+    cache_key = id(opening_event)
+    with _INPUTS_LOCK:
+        cached = _INPUTS_CACHE.get(cache_key)
+        if cached is not None and cached[0] is opening_event:
+            _INPUTS_CACHE.move_to_end(cache_key)
+            return cached[1]
     packet, mandate, packet_hash, mandate_hash, book_id, _ = _load_inputs_with_opening(
         events
     )
@@ -855,8 +884,3 @@ def advance_dates(packet: ResearchPacket, current: date, target: date) -> list[s
         if current < session.local_date <= target:
             dates.append(session.local_date.isoformat())
     return dates
-
-
-def evidence_hash(item: BaseModel) -> str:
-    """Consistency hash of one evidence item. This is not origin authentication."""
-    return identity_hash(item)

@@ -47,7 +47,6 @@ _BOOTSTRAP_KINDS = {
     "additional_content.t3_code_tools": "harness",
 }
 _RUNNER = r"""
-from collections.abc import Iterable
 from hashlib import sha256
 from pathlib import Path
 from select import select

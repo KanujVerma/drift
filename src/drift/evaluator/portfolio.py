@@ -238,10 +238,6 @@ class PortfolioAccountingKernel:
             self._restore(snapshot)
             raise
 
-    def _rebuild(self) -> None:
-        with decimal_context():
-            self._rebuild_under_pinned_context()
-
     def _marked_value(self) -> Decimal:
         """Value the current holdings from the current mark, if any.
 
@@ -256,28 +252,29 @@ class PortfolioAccountingKernel:
             total += priced[holding.security_id] * holding.quantity
         return total
 
-    def _rebuild_under_pinned_context(self) -> None:
-        claims_value = sum(
-            (claim.total_cash_expected for claim in self._claims.values()), ZERO
-        )
-        market_value = self._marked_value()
-        self._state = PortfolioStateV2(
-            lane=self._lane,
-            admission_hash=self._state.admission_hash,
-            session_key=self._session,
-            cash_balance=self._cash,
-            holdings=_ordered_holdings(self._holdings),
-            pending_cash_claims=_ordered_claims(self._claims),
-            settled_claim_ids=tuple(sorted(self._settled)),
-            applied_effect_ids=self._applied,
-            mark=self._mark,
-            holdings_market_value=market_value,
-            pending_claims_value=claims_value,
-            net_asset_value=self._cash + market_value + claims_value,
-            realized_gross_pnl=self._realized_gross,
-            realized_net_pnl=self._realized_net,
-            cumulative_transaction_costs=self._costs,
-        )
+    def _rebuild(self) -> None:
+        with decimal_context():
+            claims_value = sum(
+                (claim.total_cash_expected for claim in self._claims.values()), ZERO
+            )
+            market_value = self._marked_value()
+            self._state = PortfolioStateV2(
+                lane=self._lane,
+                admission_hash=self._state.admission_hash,
+                session_key=self._session,
+                cash_balance=self._cash,
+                holdings=_ordered_holdings(self._holdings),
+                pending_cash_claims=_ordered_claims(self._claims),
+                settled_claim_ids=tuple(sorted(self._settled)),
+                applied_effect_ids=self._applied,
+                mark=self._mark,
+                holdings_market_value=market_value,
+                pending_claims_value=claims_value,
+                net_asset_value=self._cash + market_value + claims_value,
+                realized_gross_pnl=self._realized_gross,
+                realized_net_pnl=self._realized_net,
+                cumulative_transaction_costs=self._costs,
+            )
 
     def apply_fill(self, fill: PortfolioFillV1) -> None:
         """Apply one executed fill to cash, holdings, and realized results.
@@ -370,6 +367,8 @@ class PortfolioAccountingKernel:
             relieved = Decimal(whole).scaleb(-2)
         else:
             relieved = basis * fill.quantity / existing.quantity
+        gross_delta = proceeds - relieved
+        net_delta = proceeds - relieved - fill.transaction_costs
         if self._cent_basis_allocation:
             if (
                 relieved < ZERO
@@ -380,13 +379,11 @@ class PortfolioAccountingKernel:
                 != Fraction(self._cash)
                 + Fraction(proceeds)
                 - Fraction(fill.transaction_costs)
-                or Fraction(self._realized_gross + proceeds - relieved)
+                or Fraction(self._realized_gross + gross_delta)
                 != Fraction(self._realized_gross)
                 + Fraction(proceeds)
                 - Fraction(relieved)
-                or Fraction(
-                    self._realized_net + proceeds - relieved - fill.transaction_costs
-                )
+                or Fraction(self._realized_net + net_delta)
                 != Fraction(self._realized_net)
                 + Fraction(proceeds)
                 - Fraction(relieved)
@@ -396,8 +393,8 @@ class PortfolioAccountingKernel:
                     "sale accounting is not exact in the portfolio context"
                 )
         self._cash += net_proceeds
-        self._realized_gross += proceeds - relieved
-        self._realized_net += proceeds - relieved - fill.transaction_costs
+        self._realized_gross += gross_delta
+        self._realized_net += net_delta
         remaining = existing.quantity - fill.quantity
         if remaining == 0:
             del self._holdings[fill.security_id]

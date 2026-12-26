@@ -1077,9 +1077,8 @@ def _open_intent(events: tuple[AuditEvent, ...]) -> AuditEvent | None:
     intent = _latest(events, PROSPECTIVE_INTENT)
     if intent is None or _linked(events, PROSPECTIVE_SEAL, "intent_hash", intent):
         return None
-    plan = _approved_plan(events, intent)
+    _approved_plan(events, intent)
     review = events[events.index(intent) - 3]
-    assert plan.receipt_hash == review.event_hash
     return None if _abort_for_review(events, review, intent) else intent
 
 

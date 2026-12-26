@@ -157,17 +157,21 @@ def saved_review(state: Path) -> SavedReview:
         return SavedReview(identifier, as_of, event.event_hash, instructions, context)
 
 
-def load_session(path: Path, *, expected_subject: str, now: datetime) -> PlanSession:
-    """Load only a protected Drift sign-in and match its verified account."""
-    if not expected_subject or now.tzinfo is None:
-        raise ValueError("expected account and current time are required")
+def _read_private_json(
+    path: Path,
+    *,
+    max_bytes: int,
+    dir_error: str,
+    file_error: str,
+    parse_error: str,
+) -> object:
     parent = path.parent.lstat()
     if (
         not stat.S_ISDIR(parent.st_mode)
         or parent.st_uid != os.getuid()
         or parent.st_mode & 0o077
     ):
-        raise ValueError("Drift sign-in directory is not private")
+        raise ValueError(dir_error)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
@@ -175,13 +179,36 @@ def load_session(path: Path, *, expected_subject: str, now: datetime) -> PlanSes
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid()
             or info.st_mode & 0o077
-            or info.st_size > 65536
+            or info.st_size > max_bytes
         ):
-            raise ValueError("Drift sign-in file is not private")
+            raise ValueError(file_error)
         try:
-            value = json.load(handle)
+            return json.load(handle)
         except ValueError, UnicodeDecodeError:
-            raise ValueError("invalid Drift sign-in file") from None
+            raise ValueError(parse_error) from None
+
+
+def _billing_record(session: PlanSession, email: str) -> dict[str, object]:
+    return {
+        "version": 1,
+        "subject": session.subject,
+        "client_id": session.client_id,
+        "verified_email": email,
+        "attestation": "personal-plan-no-app-credits-no-auto-reload",
+    }
+
+
+def load_session(path: Path, *, expected_subject: str, now: datetime) -> PlanSession:
+    """Load only a protected Drift sign-in and match its verified account."""
+    if not expected_subject or now.tzinfo is None:
+        raise ValueError("expected account and current time are required")
+    value = _read_private_json(
+        path,
+        max_bytes=65536,
+        dir_error="Drift sign-in directory is not private",
+        file_error="Drift sign-in file is not private",
+        parse_error="invalid Drift sign-in file",
+    )
     if not isinstance(value, dict):
         raise ValueError("invalid Drift sign-in file")
     account = value.get("account")
@@ -304,31 +331,14 @@ def _require_no_extra_billing(session: PlanSession, email: str) -> None:
     """
     path = _billing_path()
     try:
-        parent = path.parent.lstat()
-        if (
-            not stat.S_ISDIR(parent.st_mode)
-            or parent.st_uid != os.getuid()
-            or parent.st_mode & 0o077
-        ):
-            raise ValueError("private directory required")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_mode & 0o077
-                or info.st_size > 4096
-            ):
-                raise ValueError("private record required")
-            record = json.load(handle)
-        if record != {
-            "version": 1,
-            "subject": session.subject,
-            "client_id": session.client_id,
-            "verified_email": email,
-            "attestation": "personal-plan-no-app-credits-no-auto-reload",
-        }:
+        record = _read_private_json(
+            path,
+            max_bytes=4096,
+            dir_error="private directory required",
+            file_error="private record required",
+            parse_error="invalid private record",
+        )
+        if record != _billing_record(session, email):
             raise ValueError("setup does not match signed identity")
     except OSError, ValueError, UnicodeDecodeError:
         raise RuntimeError("matching no-extra-billing setup required") from None
@@ -365,13 +375,7 @@ def setup_billing(*, expected_subject: str) -> None:
             session, http
         ) != email or session.expires_at <= datetime.now(UTC):
             raise RuntimeError("signed identity expired or changed during setup")
-    record = {
-        "version": 1,
-        "subject": session.subject,
-        "client_id": session.client_id,
-        "verified_email": email,
-        "attestation": "personal-plan-no-app-credits-no-auto-reload",
-    }
+    record = _billing_record(session, email)
     # Exclusive creation avoids silently replacing an existing account binding.
     fd = os.open(
         _billing_path(), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
