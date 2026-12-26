@@ -18,6 +18,7 @@ from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
 from drift.manager.book import (
     DECISION,
+    PROSPECTIVE_EXPIRED,
     PROSPECTIVE_INTENT,
     PROSPECTIVE_REVIEW,
     PROSPECTIVE_SEAL,
@@ -1038,7 +1039,8 @@ def _abort_for_review(
 ) -> AuditEvent | None:
     abort = _linked(events, WHOLE_ABORT, "review_hash", review)
     if abort is None:
-        return None
+        # The initial whole-book candidate stored aborts under the pilot type.
+        return _linked(events, PROSPECTIVE_EXPIRED, "review_hash", review)
     body = thaw(abort.payload)
     reason = body.get("reason")
     rejection = body.get("rejection")

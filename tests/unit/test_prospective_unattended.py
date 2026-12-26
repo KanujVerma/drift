@@ -341,6 +341,17 @@ def test_worker_trace_is_required_at_live_stage_approval_and_seal(
     _write_trace(trace, rows[:5] + [instruction] + rows[5:])
     with pytest.raises(ValueError, match="bootstrap instructions changed"):
         stage()
+    unexpected_role = {
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "tool",
+            "content": [{"type": "input_text", "text": "fixture tool message"}],
+        },
+    }
+    _write_trace(trace, rows[:6] + [unexpected_role] + rows[6:])
+    with pytest.raises(ValueError, match="unexpected native planner message role"):
+        stage()
 
     echo: dict[str, Any] = {
         "type": "response_item",

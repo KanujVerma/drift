@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS risk_verdicts (
     verdict_hash TEXT NOT NULL UNIQUE,
     payload_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_risk_verdicts_order
+ON risk_verdicts (order_id);
 
 CREATE TRIGGER IF NOT EXISTS risk_verdicts_no_update
 BEFORE UPDATE ON risk_verdicts
