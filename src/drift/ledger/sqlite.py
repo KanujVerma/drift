@@ -1,5 +1,6 @@
 """Standard-library SQLite implementation of the Drift audit ledger."""
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Iterable, Iterator
@@ -15,7 +16,7 @@ from drift.errors import (
     LedgerCursorError,
     LedgerIntegrityError,
 )
-from drift.ledger.hashing import GENESIS_HASH, build_audit_event, compute_event_hash
+from drift.ledger.hashing import GENESIS_HASH, build_audit_event
 from drift.ledger.interface import AuditEventDraft
 from drift.serialization.canonical import canonical_json
 
@@ -287,8 +288,7 @@ class SQLiteLedger:
                     "SELECT sequence, event_hash FROM audit_event_checkpoints "
                     "ORDER BY sequence"
                 ).fetchall()
-                self._verify_rows(event_rows, checkpoint_rows)
-                events = tuple(_row_to_event(row, offset=1) for row in event_rows)
+                events = self._verify_rows(event_rows, checkpoint_rows)
                 connection.commit()
                 return events
             except Exception:
@@ -299,7 +299,7 @@ class SQLiteLedger:
         self,
         event_rows: list[sqlite3.Row],
         checkpoint_rows: list[sqlite3.Row],
-    ) -> None:
+    ) -> tuple[AuditEvent, ...]:
         if len(event_rows) != len(checkpoint_rows):
             message = (
                 "event and checkpoint count mismatch: "
@@ -307,6 +307,7 @@ class SQLiteLedger:
             )
             raise LedgerIntegrityError(message)
 
+        events: list[AuditEvent] = []
         previous_hash = GENESIS_HASH
         for expected_sequence, (event_row, checkpoint_row) in enumerate(
             zip(event_rows, checkpoint_rows, strict=True), start=1
@@ -330,7 +331,10 @@ class SQLiteLedger:
             except (TypeError, ValueError) as error:
                 message = f"event sequence {expected_sequence} is malformed"
                 raise LedgerIntegrityError(message) from error
-            _verify_canonical_storage(event_row, event, expected_sequence, offset=1)
+            canonical_payload = canonical_json(event.payload).decode("utf-8")
+            _verify_canonical_storage(
+                event_row, event, expected_sequence, canonical_payload, offset=1
+            )
             checkpoint_hash = checkpoint_row[1]
             if checkpoint_hash != event.event_hash:
                 message = f"checkpoint hash mismatch at sequence {expected_sequence}"
@@ -340,10 +344,12 @@ class SQLiteLedger:
                     f"previous event hash mismatch at sequence {expected_sequence}"
                 )
                 raise LedgerIntegrityError(message)
-            if compute_event_hash(event) != event.event_hash:
+            if _verified_event_hash(event, canonical_payload) != event.event_hash:
                 message = f"event hash mismatch at sequence {expected_sequence}"
                 raise LedgerIntegrityError(message)
             previous_hash = event.event_hash
+            events.append(event)
+        return tuple(events)
 
     def _connect(self, *, read_only: bool | None = None) -> sqlite3.Connection:
         use_read_only = self._read_only if read_only is None else read_only
@@ -423,19 +429,47 @@ def _normalize_schema_sql(value: str) -> str:
     return " ".join(value.removesuffix(";").split())
 
 
-def _event_parameters(event: AuditEvent) -> tuple[object, ...]:
+def _event_parameters(
+    event: AuditEvent, canonical_payload: str | None = None
+) -> tuple[object, ...]:
+    payload_text = (
+        canonical_json(event.payload).decode("utf-8")
+        if canonical_payload is None
+        else canonical_payload
+    )
     return (
         str(event.event_id),
         event.event_type,
         _timestamp_text(event.timestamp),
         event.entity_type,
         str(event.entity_id),
-        canonical_json(event.payload).decode("utf-8"),
+        payload_text,
         event.previous_event_hash,
         event.deduplication_key,
         event.schema_version,
         event.event_hash,
     )
+
+
+def _verified_event_hash(event: AuditEvent, canonical_payload: str) -> str:
+    dedup = json.dumps(event.deduplication_key, ensure_ascii=False, allow_nan=False)
+    entity_type = json.dumps(event.entity_type, ensure_ascii=False, allow_nan=False)
+    event_type = json.dumps(event.event_type, ensure_ascii=False, allow_nan=False)
+    schema_version = json.dumps(
+        event.schema_version, ensure_ascii=False, allow_nan=False
+    )
+    envelope = (
+        f'{{"deduplication_key":{dedup},'
+        f'"entity_id":"{event.entity_id}",'
+        f'"entity_type":{entity_type},'
+        f'"event_id":"{event.event_id}",'
+        f'"event_type":{event_type},'
+        f'"payload":{canonical_payload},'
+        f'"previous_event_hash":"{event.previous_event_hash}",'
+        f'"schema_version":{schema_version},'
+        f'"timestamp":"{_timestamp_text(event.timestamp)}"}}'
+    )
+    return hashlib.sha256(envelope.encode("utf-8")).hexdigest()
 
 
 def _row_to_event(row: sqlite3.Row, *, offset: int = 0) -> AuditEvent:
@@ -459,13 +493,14 @@ def _verify_canonical_storage(
     row: sqlite3.Row,
     event: AuditEvent,
     sequence: int,
+    canonical_payload: str | None = None,
     *,
     offset: int = 0,
 ) -> None:
     stored_values = tuple(
         row[offset + index] for index in range(len(_EVENT_STORAGE_FIELDS))
     )
-    canonical_values = _event_parameters(event)
+    canonical_values = _event_parameters(event, canonical_payload)
     for field, stored, canonical in zip(
         _EVENT_STORAGE_FIELDS, stored_values, canonical_values, strict=True
     ):
