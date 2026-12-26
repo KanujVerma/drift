@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, Never
 
@@ -245,21 +246,63 @@ def install_signin(signin: Path) -> int:
     )
 
 
+def run_captured_check(
+    name: str, argv: list[str], *, cwd: Path = ROOT
+) -> tuple[int, str]:
+    result = subprocess.run(
+        argv,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    return result.returncode, result.stdout
+
+
 def full_checks(scratch: Path, signin: Path | None) -> dict[str, int]:
-    checks: dict[str, int] = {}
+    tasks: list[tuple[str, str, list[str], Path]] = []
     if signin is not None:
-        checks["signin-tests"] = local_check(
-            "sign-in tests", ["npm", "test"], cwd=signin
-        )
-    checks["pytest"] = local_check("pytest", [sys.executable, "-m", "pytest"])
-    checks["mypy"] = local_check(
-        "mypy",
-        [sys.executable, "-m", "mypy", "src", "tests", "scripts"],
+        tasks.append(("signin-tests", "sign-in tests", ["npm", "test"], signin))
+    tasks.extend(
+        [
+            (
+                "pytest",
+                "pytest",
+                [sys.executable, "-m", "pytest", "-n", "auto", "--dist=worksteal"],
+                ROOT,
+            ),
+            (
+                "mypy",
+                "mypy",
+                [sys.executable, "-m", "mypy", "src", "tests", "scripts"],
+                ROOT,
+            ),
+            (
+                "build",
+                "distribution build",
+                ["uv", "build", "--out-dir", str(scratch / "dist")],
+                ROOT,
+            ),
+        ]
     )
-    checks["build"] = local_check(
-        "distribution build",
-        ["uv", "build", "--out-dir", str(scratch / "dist")],
-    )
+    checks: dict[str, int] = {}
+    with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+        futures = {
+            key: (label, executor.submit(run_captured_check, label, argv, cwd=cwd))
+            for key, label, argv, cwd in tasks
+        }
+        for key, (label, future) in futures.items():
+            code, output = future.result()
+            print(f"Checking {label}", file=sys.stderr, flush=True)
+            if output:
+                print(
+                    output,
+                    end="" if output.endswith("\n") else "\n",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            checks[key] = code
     return checks
 
 
@@ -312,10 +355,16 @@ def main() -> int:
                     signin = package
             violations = check_repository(ROOT, base, tracked, changed, signin)
             proof["repository_rules"] = violations
-            flows = {
-                name: run_flow(name, flow, scratch)
-                for name, flow in feature_map.flows.items()
-            }
+            with ThreadPoolExecutor(
+                max_workers=min(8, len(feature_map.flows))
+            ) as executor:
+                flow_futures = {
+                    name: executor.submit(run_flow, name, flow, scratch)
+                    for name, flow in feature_map.flows.items()
+                }
+                flows = {
+                    name: flow_futures[name].result() for name in feature_map.flows
+                }
             proof["flows"] = flows
             checks["whitespace"] = local_check(
                 "Git whitespace", ["git", "diff", "--check", base]

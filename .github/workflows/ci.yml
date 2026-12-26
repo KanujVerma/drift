@@ -12,14 +12,21 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  UV_LOCKED: "1"
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
-  verify:
-    name: canonical verification gate
+  classify:
+    name: classify PR changes
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      diff_base: ${{ steps.scope.outputs.diff_base }}
     steps:
       - name: Check out the full history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -103,27 +110,215 @@ jobs:
               out.write(f"docs_only={str(docs_only).lower()}\n")
               out.write(f"diff_base={diff_base}\n")
           PY
-      - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
-        with:
-          enable-cache: false
 
-      - name: Verify Drift
+  policy-and-flows:
+    name: policy, lint, and offline flows
+    needs: classify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          enable-cache: true
+
+      - name: Verify policy, offline flows, and lint
         shell: bash
         env:
-          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-          DIFF_BASE: ${{ steps.scope.outputs.diff_base || github.event.pull_request.base.sha || github.event.before }}
+          DIFF_BASE: ${{ needs.classify.outputs.diff_base || github.event.pull_request.base.sha || github.event.before }}
         run: |
           if ! git cat-file -e "${DIFF_BASE}^{commit}" 2>/dev/null; then
             DIFF_BASE="$(git rev-parse HEAD^1)"
           fi
-          mode=--full
-          if [[ "$DOCS_ONLY" == true ]]; then
-            mode=--docs-only
-          fi
-          ./scripts/verify "$mode" --base "$DIFF_BASE"
+          ./scripts/verify --base "$DIFF_BASE"
+          uv run --no-env-file python -m ruff check .
+          uv run --no-env-file python -m ruff format --check .
 
       - name: Verify CI changed no tracked file
         run: |
           git status --porcelain --untracked-files=no
           test -z "$(git status --porcelain --untracked-files=no)"
+
+  typecheck:
+    name: mypy
+    needs: classify
+    if: ${{ !cancelled() && needs.classify.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          enable-cache: true
+
+      - name: Cache mypy
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-${{ hashFiles('.python-version', 'uv.lock', 'pyproject.toml') }}-${{ github.sha }}
+          restore-keys: |
+            mypy-${{ runner.os }}-${{ hashFiles('.python-version', 'uv.lock', 'pyproject.toml') }}-
+
+      - name: Run mypy
+        run: uv run --no-env-file python -m mypy src tests scripts
+
+  build-and-signin:
+    name: build and sign-in tests
+    needs: classify
+    if: ${{ !cancelled() && needs.classify.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          enable-cache: true
+
+      - name: Cache npm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.npm
+          key: npm-signin-${{ runner.os }}-${{ hashFiles('tools/chatgpt-signin/package-lock.json') }}
+          restore-keys: |
+            npm-signin-${{ runner.os }}-
+
+      - name: Build distribution and run sign-in tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          signin_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$signin_dir"' EXIT
+          cp -R tools/chatgpt-signin/. "$signin_dir/"
+          rm -rf "$signin_dir/node_modules" "$signin_dir/dist"
+          uv build --out-dir "$RUNNER_TEMP/dist"
+          npm --prefix "$signin_dir" ci --ignore-scripts --no-audit --no-fund
+          npm --prefix "$signin_dir" test
+
+  pytest:
+    name: pytest (shard ${{ matrix.shard }}/4)
+    needs: classify
+    if: ${{ !cancelled() && needs.classify.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          enable-cache: true
+
+      - name: Run pytest shard
+        shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: "4"
+        run: |
+          uv run --no-env-file python - <<'PY'
+          import importlib.util
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          weights = {
+              "tests/unit/test_prospective_pilot_safety.py": 67.5,
+              "tests/unit/test_observation_usability.py": 54.0,
+              "tests/unit/test_paper_standing.py": 34.2,
+              "tests/unit/test_semantic_attestation.py": 17.7,
+              "tests/unit/test_direct_responses.py": 15.9,
+              "tests/unit/test_prospective_whole_live.py": 12.6,
+              "tests/unit/test_supervised_gate.py": 10.6,
+              "tests/unit/test_pilot_comparison_citations.py": 10.3,
+              "tests/unit/test_prospective_whole.py": 10.0,
+              "tests/unit/test_economic_outcomes.py": 8.0,
+              "tests/unit/test_whole_extension.py": 7.6,
+              "tests/unit/test_prospective_unattended.py": 6.1,
+              "tests/unit/test_manager_cycle.py": 5.1,
+              "tests/unit/test_prospective_single_sol.py": 5.0,
+              "tests/unit/test_historical_learning.py": 4.9,
+              "tests/unit/test_economic_selection.py": 4.5,
+              "tests/unit/test_historical_current_workflow.py": 3.9,
+              "tests/unit/test_listing_semantics.py": 3.4,
+              "tests/unit/test_prospective_sources.py": 2.8,
+              "tests/unit/test_paper_portfolio.py": 2.4,
+              "tests/unit/test_universes.py": 2.2,
+              "tests/unit/test_observation_contracts.py": 1.9,
+              "tests/unit/test_prospective.py": 1.8,
+              "tests/unit/test_observation_selection.py": 1.5,
+              "tests/unit/test_paper.py": 1.2,
+              "tests/unit/test_prospective_discovery.py": 1.1,
+          }
+          shard_index = int(os.environ["SHARD_INDEX"])
+          shard_count = int(os.environ["SHARD_COUNT"])
+          files = sorted(Path("tests").rglob("test_*.py"))
+          buckets = [[] for _ in range(shard_count)]
+          loads = [0.0] * shard_count
+
+          def file_weight(path: Path) -> float:
+              return weights.get(path.as_posix(), max(0.4, path.stat().st_size / 50000.0))
+
+          for path in sorted(files, key=lambda p: (-file_weight(p), p.as_posix())):
+              idx = loads.index(min(loads))
+              buckets[idx].append(path.as_posix())
+              loads[idx] += file_weight(path)
+          union = [item for bucket in buckets for item in bucket]
+          assert len(union) == len(files) and len(set(union)) == len(files)
+          selected = sorted(buckets[shard_index])
+          assert selected, f"Shard {shard_index} is empty"
+          print(f"Shard {shard_index}/{shard_count}: {len(selected)} files, est={loads[shard_index]:.1f}s")
+          cmd = [sys.executable, "-m", "pytest"]
+          if importlib.util.find_spec("xdist") is not None:
+              cmd.extend(["-n", "auto", "--dist=worksteal"])
+          cmd.extend(selected)
+          raise SystemExit(subprocess.run(cmd, check=False).returncode)
+          PY
+
+  verify:
+    name: canonical verification gate
+    if: ${{ always() }}
+    needs: [classify, policy-and-flows, typecheck, build-and-signin, pytest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass or skip only for allowlisted docs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e --arg docs_only "$DOCS_ONLY" '
+            .classify.result == "success"
+            and ."policy-and-flows".result == "success"
+            and all(
+              .typecheck.result,
+              ."build-and-signin".result,
+              .pytest.result;
+              . == "success" or (. == "skipped" and $docs_only == "true")
+            )' > /dev/null
