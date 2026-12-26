@@ -20,6 +20,7 @@ from drift.domain.common import ImmutableJSON
 from drift.domain.events import AuditEvent, UnsignedAuditEvent
 from drift.ledger.hashing import build_audit_event
 from drift.ledger.sqlite import SQLiteLedger
+from drift.manager._verified_cache import verified_events_cached
 from drift.manager.book import (
     DECISION,
     ENTITY_TYPE,
@@ -165,7 +166,7 @@ def perform_daily(
         else:
             PortfolioManager.recover(existing)
             ledger = SQLiteLedger(existing, create_schema=False)
-            packet, *_rest = replay(ledger.verified_events())
+            packet, *_rest = replay(verified_events_cached(ledger))
         opened = open_books(state, role, packet)
     as_of = moment.astimezone(UTC)
     recorded: dict[str, object] = {}
@@ -180,7 +181,7 @@ def perform_daily(
                 proposal_id = outcome.get("proposal_id")
                 if isinstance(proposal_id, str):
                     ledger = SQLiteLedger(root / f"{name}.sqlite", create_schema=False)
-                    for event in ledger.verified_events():
+                    for event in verified_events_cached(ledger):
                         if event.deduplication_key == f"prospective-seal:{proposal_id}":
                             as_of = max(as_of, event.timestamp)
     else:
@@ -249,7 +250,7 @@ def _refuse_legacy_writes(root: Path) -> None:
         path = root / f"{name}.sqlite"
         if path.exists():
             packet, rules, *_ = replay(
-                SQLiteLedger.open_existing(path).verified_events()
+                verified_events_cached(SQLiteLedger.open_existing(path))
             )
             if _original_legacy_book(root, packet, rules):
                 raise ValueError(
@@ -272,7 +273,7 @@ def _validate_existing_books(root: Path) -> None:
     histories: list[tuple[Path, tuple[AuditEvent, ...]]] = []
     for path in present:
         ledger = SQLiteLedger(path, create_schema=False)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         packet, rules, *_rest = replay(events)
         _validate_opening_feed(packet)
         expected = readiness_mandate() if root.name == "readiness" else pilot_mandate()
@@ -315,7 +316,7 @@ def _record_corporate_action_status(
     for name in active_models():
         path = root / f"{name}.sqlite"
         ledger = SQLiteLedger(path, create_schema=False)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         existing = next(
             (event for event in events if event.deduplication_key == key), None
         )
@@ -434,7 +435,7 @@ def _reconcile_ingest_suffix(
                 if coverage.tzinfo is None or coverage > event.timestamp:
                     raise ValueError("invalid corporate action coverage receipt")
             ledger = SQLiteLedger(destination, create_schema=False)
-            events = ledger.verified_events()
+            events = verified_events_cached(ledger)
             _packet, _rules, _ph, _mh, book_id, _kernel = replay(events)
             append_manager_event(
                 ledger,
@@ -445,8 +446,12 @@ def _reconcile_ingest_suffix(
                 payload=payload,
                 expected_previous_hash=events[-1].event_hash,
             )
-    refreshed_first = SQLiteLedger(first_path, create_schema=False).verified_events()
-    refreshed_second = SQLiteLedger(second_path, create_schema=False).verified_events()
+    refreshed_first = verified_events_cached(
+        SQLiteLedger(first_path, create_schema=False)
+    )
+    refreshed_second = verified_events_cached(
+        SQLiteLedger(second_path, create_schema=False)
+    )
     if [
         signature(event)
         for event in refreshed_first
@@ -472,7 +477,7 @@ def pending_observation_reviews(state: Path) -> list[str]:
                 pending.append(name)
             continue
         ledger = SQLiteLedger(path, create_schema=False)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         if not events:
             raise ValueError(f"{name} ledger is empty")
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
@@ -497,7 +502,7 @@ def stored_price_feed(state: Path, role: str) -> Literal["sip", "iex"] | None:
         if not path.exists():
             continue
         ledger = SQLiteLedger(path, create_schema=False)
-        packet = packet_through(ledger.verified_events())
+        packet = packet_through(verified_events_cached(ledger))
         labels.update(
             _price_feed_label(item.source_label)
             for item in packet.evidence
@@ -559,7 +564,7 @@ def pending_trade_requests(
         if not path.exists():
             continue
         ledger = SQLiteLedger(path, create_schema=False)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         as_of = max(event.timestamp for event in events)
         barriers = _execution_barriers(ledger, as_of) if role == "observation" else {}
         expired = _expired_review_ids(events) if role == "observation" else set()
@@ -582,7 +587,7 @@ def used_trade_ids(state: Path, role: str) -> frozenset[str]:
     for name in active_models():
         path = state / role / f"{name}.sqlite"
         if path.exists():
-            events = SQLiteLedger(path, create_schema=False).verified_events()
+            events = verified_events_cached(SQLiteLedger(path, create_schema=False))
             _, consumed = _pending_executions(events, max(e.timestamp for e in events))
             used.update(consumed)
     return frozenset(used)
@@ -597,7 +602,7 @@ def pending_benchmark_after(state: Path) -> datetime | None:
         if not path.exists():
             return None
         ledger = SQLiteLedger(path, create_schema=False)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         if any(
             event.event_type == FILL and thaw(event.payload).get("status") == "filled"
             for event in events
@@ -635,7 +640,7 @@ def pending_reviews_expired(state: Path, names: list[str], now: datetime) -> boo
     root = state / "observation"
     for name in names:
         ledger = SQLiteLedger(root / f"{name}.sqlite", create_schema=False)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
         resolved = set(barriers) | _resolved_review_ids(events)
         pending = [
@@ -928,7 +933,7 @@ def resolve_expired_review(
     if not path.exists():
         raise ValueError(f"{name} observation ledger is missing")
     ledger = SQLiteLedger(path, create_schema=False)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     expired = _expired_review_ids(events)
     if proposal_id in _rejected_review_ids(events):
         raise ValueError("review was rejected, not expired")
@@ -985,7 +990,7 @@ def resolve_expired_review(
         },
         expected_previous_hash=events[-1].event_hash,
     )
-    _expired_review_ids(ledger.verified_events())
+    _expired_review_ids(verified_events_cached(ledger))
     return {"status": "expired", "proposal_id": proposal_id}
 
 
@@ -1001,7 +1006,7 @@ def restore_pending_observation_reviews(state: Path) -> list[str]:
         if not path.exists():
             raise ValueError(f"{name} has a receipt but no ledger")
         ledger = SQLiteLedger(path, create_schema=False)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         barriers = _execution_barriers(ledger, max(event.timestamp for event in events))
         resolved = set(barriers) | _resolved_review_ids(events)
         reviews = [
@@ -1024,7 +1029,7 @@ def _verify_paired_review_aliases(root: Path) -> None:
         path = root / f"{name}.sqlite"
         if not path.exists():
             continue
-        events = SQLiteLedger(path, create_schema=False).verified_events()
+        events = verified_events_cached(SQLiteLedger(path, create_schema=False))
         latest = next(
             (e for e in reversed(events) if e.event_type == PROSPECTIVE_REVIEW), None
         )
@@ -1040,7 +1045,7 @@ def _complete_interrupted_review_pair(state: Path, pending: list[str]) -> None:
     name = pending[0]
     other = next(key for key in MODELS if key != name)
     source = SQLiteLedger(root / f"{name}.sqlite", create_schema=False)
-    source_events = source.verified_events()
+    source_events = verified_events_cached(source)
     barriers = _execution_barriers(
         source, max(event.timestamp for event in source_events)
     )
@@ -1074,7 +1079,7 @@ def _complete_interrupted_review_pair(state: Path, pending: list[str]) -> None:
     if not other_path.exists():
         raise ValueError("other pilot ledger is missing")
     target = SQLiteLedger(other_path, create_schema=False)
-    other_events = target.verified_events()
+    other_events = verified_events_cached(target)
     if any(
         event.event_type == PROSPECTIVE_REVIEW
         and observation_date(_review_context_time(event)) == observation_date(cutoff)
@@ -1129,7 +1134,7 @@ def _require_matching_review(
     peer_path = state / "observation" / f"{other}.sqlite"
     if not peer_path.exists():
         raise ValueError("paired review ledger is missing")
-    peer_events = SQLiteLedger(peer_path, create_schema=False).verified_events()
+    peer_events = verified_events_cached(SQLiteLedger(peer_path, create_schema=False))
     cutoff = _review_context_time(review)
     matches = [
         event
@@ -1182,7 +1187,7 @@ def _restore_review_files(folder: Path, name: str, event: AuditEvent) -> None:
         "receipt.json": json.dumps(receipt, indent=2, sort_keys=True),
     }
     ledger = SQLiteLedger(folder.parent / f"{name}.sqlite", create_schema=False)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     resolved = set(_execution_barriers(ledger, event.timestamp)) | _resolved_review_ids(
         tuple(item for item in events if item.timestamp <= event.timestamp)
     )
@@ -1326,7 +1331,7 @@ def ingest_new(state: Path, role: str, collection: Collection) -> dict[str, obje
         if not path.exists():
             continue
         ledger = SQLiteLedger(path, create_schema=False)
-        packet = packet_through(ledger.verified_events())
+        packet = packet_through(verified_events_cached(ledger))
         stored = {
             _price_feed_label(item.source_label)
             for item in packet.evidence
@@ -1342,7 +1347,7 @@ def ingest_new(state: Path, role: str, collection: Collection) -> dict[str, obje
         manager = PortfolioManager.recover(path)
         known = _known_ids(manager)
         previous = packet_through(
-            SQLiteLedger(path, create_schema=False).verified_events()
+            verified_events_cached(SQLiteLedger(path, create_schema=False))
         )
         candidates = (
             *new_items(known, collection),
@@ -1431,7 +1436,7 @@ def export_contexts(state: Path, role: str, as_of: datetime) -> dict[str, str]:
         review_as_of = as_of
         proposal_id: str | None = None
         ledger = SQLiteLedger(path, create_schema=False)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         folder = root / name
         folder.mkdir(parents=True, exist_ok=True)
         context_path = folder / "context.json"
@@ -1585,7 +1590,7 @@ def activate_supervision(state: Path, name: str) -> str:
     if name not in active_models():
         raise ValueError("unknown model")
     ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     matches = [
         e for e in events if e.deduplication_key == "prospective-supervision-enabled"
     ]
@@ -1618,7 +1623,7 @@ def stage_proposal(state: Path, name: str, proposal_path: Path | None = None) ->
     if name not in active_models():
         raise ValueError("unknown model")
     ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     if proposal_path is None:
         receipt = json.loads(
             (state / "observation" / name / "receipt.json").read_text()
@@ -1718,7 +1723,7 @@ def stage_proposal(state: Path, name: str, proposal_path: Path | None = None) ->
     ):
         raise ValueError("proposal has already been submitted")
     activate_supervision(state, name)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     now = datetime.now(UTC)
     if (
         now < max(e.timestamp for e in events)
@@ -1757,7 +1762,7 @@ def record_supervisor_review(
     ):
         raise ValueError("supervisor actor, decision and rationale are required")
     ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     stages = [e for e in events if e.event_type == PROSPECTIVE_STAGE]
     if not stages:
         raise ValueError("no staged proposal")
@@ -1872,7 +1877,9 @@ def record_supervisor_review(
 def resume_staged(state: Path, name: str) -> Json:
     """Resume from the exact staged proposal and saved direct provenance, if any."""
     ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
-    stages = [e for e in ledger.verified_events() if e.event_type == PROSPECTIVE_STAGE]
+    stages = [
+        e for e in verified_events_cached(ledger) if e.event_type == PROSPECTIVE_STAGE
+    ]
     if not stages:
         raise ValueError("no staged proposal")
     data = thaw(stages[-1].payload)
@@ -1899,7 +1906,7 @@ def resume_staged(state: Path, name: str) -> Json:
 def staged_review(state: Path, name: str) -> dict[str, Json]:
     """Expose the exact proposal and saved context for the local operator."""
     ledger = SQLiteLedger(state / "observation" / f"{name}.sqlite", create_schema=False)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     stages = [e for e in events if e.event_type == PROSPECTIVE_STAGE]
     if not stages:
         raise ValueError("no staged proposal")
@@ -2055,7 +2062,7 @@ def apply_proposal(
     if role == "observation" and str(proposal.proposal_id) != receipt_id:
         ledger_path = book_dir(state, role) / f"{name}.sqlite"
         ledger = SQLiteLedger(ledger_path, create_schema=False)
-        history = ledger.verified_events()
+        history = verified_events_cached(ledger)
         identifier = str(proposal.proposal_id)
         if identifier not in _execution_barriers(
             ledger, max(event.timestamp for event in history)
@@ -2086,7 +2093,7 @@ def apply_proposal(
     if role != "observation":
         return manager.propose(proposal)
     ledger = SQLiteLedger(path, create_schema=False)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     if str(receipt_id) in _expired_review_ids(events):
         raise ValueError("review was explicitly resolved as expired")
     if str(receipt_id) in _rejected_review_ids(events):
@@ -2302,7 +2309,7 @@ def apply_proposal(
             raise ValueError("submission clock is outside the review session")
         recorded = proposal.model_copy(update={"as_of": submitted_at})
     result = manager.propose(recorded, enforce_event_time=True)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     decision = next(
         (
             event
@@ -2378,7 +2385,7 @@ def execute_books(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
             ledger = SQLiteLedger(path, create_schema=False)
             barriers = _execution_barriers(ledger, as_of)
             if not barriers or _has_untrusted_decisions(
-                ledger.verified_events(), barriers
+                verified_events_cached(ledger), barriers
             ):
                 results[name] = "untrusted_decision_time"
                 continue
@@ -2412,7 +2419,7 @@ def _has_untrusted_decisions(
 
 def _execution_barriers(ledger: SQLiteLedger, as_of: datetime) -> dict[str, datetime]:
     """Trust only a review, intent, decision and later seal in ledger order."""
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     reviews: dict[str, tuple[int, AuditEvent]] = {}
     intents: dict[str, tuple[int, AuditEvent]] = {}
     decisions: dict[str, tuple[int, AuditEvent]] = {}
@@ -2541,7 +2548,7 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
         manager = PortfolioManager.recover(path)
         if role == "observation":
             original, rules, *_ = replay(
-                SQLiteLedger.open_existing(path).verified_events()
+                verified_events_cached(SQLiteLedger.open_existing(path))
             )
             if _original_legacy_book(path.parent, original, rules):
                 legacy_read_only.append(name)
@@ -2556,11 +2563,15 @@ def status_report(state: Path, role: str, as_of: datetime) -> dict[str, Json]:
             trusted[name] = len(barriers)
             rejections[name] = len(
                 _rejected_review_ids(
-                    tuple(e for e in ledger.verified_events() if e.timestamp <= as_of)
+                    tuple(
+                        e
+                        for e in verified_events_cached(ledger)
+                        if e.timestamp <= as_of
+                    )
                 )
             )
             days: set[str] = set()
-            for event in ledger.verified_events():
+            for event in verified_events_cached(ledger):
                 if (
                     event.event_type == DECISION
                     and event.timestamp <= as_of
@@ -2728,7 +2739,7 @@ def _apply_saved_review(
         )
         if not any(
             event.deduplication_key == f"proposal:{identifier}"
-            for event in ledger.verified_events()
+            for event in verified_events_cached(ledger)
         ):
             return "late_submission"
     return apply_proposal(state, role, name, proposal_path)
@@ -2736,7 +2747,7 @@ def _apply_saved_review(
 
 def _benchmark_times(path: Path) -> set[datetime]:
     ledger = SQLiteLedger(path, create_schema=False)
-    packet = packet_through(ledger.verified_events())
+    packet = packet_through(verified_events_cached(ledger))
     return {point.available_at for point in packet.benchmark}
 
 
