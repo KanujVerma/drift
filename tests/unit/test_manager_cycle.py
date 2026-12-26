@@ -2019,3 +2019,134 @@ def test_pilot_lock_reuses_initial_verified_events_and_clears_after_call(
     assert calls == 1
     assert manager._locked_events is None
     assert manager._locked_replay is None
+
+
+def test_pilot_lock_initial_replay_clears_on_exception_and_stays_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    import drift.manager.service as service_module
+    from drift.domain.events import AuditEvent
+    from drift.errors import DuplicateEventError, LedgerIntegrityError
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.book import replay as real_replay
+    from drift.manager.models import WHOLE_PORTFOLIO_LEDGER
+    from drift.manager.service import _PendingFill, _record_unfilled_with_head
+
+    packet = _packet()
+    mandate = _deferred_mandate()
+    book_dir = tmp_path / "readiness"
+    book_dir.mkdir()
+    path = book_dir / "sol.sqlite"
+    manager, _ = PortfolioManager.open(path, packet, mandate)
+
+    replay_calls = 0
+
+    def counting_replay(
+        events: tuple[AuditEvent, ...],
+        *,
+        until: datetime | None = None,
+    ) -> object:
+        nonlocal replay_calls
+        replay_calls += 1
+        return real_replay(events, until=until)
+
+    monkeypatch.setattr(service_module, "replay", counting_replay)
+    manager.propose(_proposal())
+    assert replay_calls == 2
+    assert manager._locked_events is None
+    assert manager._locked_replay is None
+
+    events_after_propose = manager._ledger.verified_events()
+    _, _, _, _, book_id, _ = real_replay(events_after_propose)
+    head = events_after_propose[-1].event_hash
+    item = _PendingFill(
+        proposal_id=str(BUY_ID),
+        symbol="ACME",
+        action="buy",
+        quantity=1,
+        as_of=BUY_AT,
+    )
+    _, returned_hash = _record_unfilled_with_head(
+        manager._ledger,
+        book_id=book_id,
+        as_of=packet.sessions[1].closed_at,
+        item=item,
+        reason="test unfilled",
+        evidence_id=None,
+        head=head,
+    )
+    latest_events = manager._ledger.verified_events()
+    assert returned_hash == latest_events[-1].event_hash
+
+    with pytest.raises(DuplicateEventError):
+        _record_unfilled_with_head(
+            manager._ledger,
+            book_id=book_id,
+            as_of=packet.sessions[1].closed_at,
+            item=item,
+            reason="duplicate unfilled",
+            evidence_id=None,
+            head=returned_hash,
+        )
+
+    item_mismatch = _PendingFill(
+        proposal_id="00000000-0000-7000-8000-000000000099",
+        symbol="ACME",
+        action="buy",
+        quantity=1,
+        as_of=BUY_AT,
+    )
+    with pytest.raises(LedgerIntegrityError):
+        _record_unfilled_with_head(
+            manager._ledger,
+            book_id=book_id,
+            as_of=packet.sessions[1].closed_at,
+            item=item_mismatch,
+            reason="stale head",
+            evidence_id=None,
+            head=head,
+        )
+
+    assert manager._initial_replay(latest_events)[4] == book_id
+
+    real_verified = SQLiteLedger.verified_events
+
+    def raising_verified(self: SQLiteLedger) -> tuple[object, ...]:
+        raise RuntimeError("boom")
+
+    def raising_replay(
+        events: tuple[AuditEvent, ...],
+        *,
+        until: datetime | None = None,
+    ) -> object:
+        raise RuntimeError("replay boom")
+
+    monkeypatch.setattr(service_module, "replay", raising_replay)
+    with pytest.raises(RuntimeError, match="replay boom"):
+        manager.report(packet.sessions[0].closed_at)
+    assert manager._locked_events is None
+    assert manager._locked_replay is None
+    monkeypatch.setattr(service_module, "replay", real_replay)
+
+    monkeypatch.setattr(SQLiteLedger, "verified_events", raising_verified)
+    with pytest.raises(RuntimeError, match="boom"):
+        manager.report(packet.sessions[0].closed_at)
+    assert manager._locked_events is None
+    assert manager._locked_replay is None
+    monkeypatch.setattr(SQLiteLedger, "verified_events", real_verified)
+
+    whole_path = tmp_path / WHOLE_PORTFOLIO_LEDGER
+    whole_manager, _ = PortfolioManager.open(whole_path, packet, mandate)
+    whole_calls = 0
+
+    def counting_whole(self: SQLiteLedger) -> tuple[object, ...]:
+        nonlocal whole_calls
+        whole_calls += 1
+        return real_verified(self)
+
+    monkeypatch.setattr(SQLiteLedger, "verified_events", counting_whole)
+    whole_manager.report(packet.sessions[0].closed_at)
+    assert whole_calls == 1
+    assert whole_manager._locked_events is None
+    assert whole_manager._locked_replay is None

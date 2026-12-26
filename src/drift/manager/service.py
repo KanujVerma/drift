@@ -192,9 +192,9 @@ def _serialize_pilot_book[**P, R](
                             raise ValueError(
                                 "live book writes require the whole prospective command"
                             )
-                self._locked_events = events
-                self._locked_replay = None
                 try:
+                    self._locked_events = events
+                    self._locked_replay = None
                     return method(self, *args, **kwargs)
                 finally:
                     self._locked_events = None
@@ -226,9 +226,9 @@ def _serialize_pilot_book[**P, R](
                     raise ValueError(
                         "legacy observation book without a seal policy is read-only"
                     )
-                self._locked_events = events
-                self._locked_replay = replayed
                 try:
+                    self._locked_events = events
+                    self._locked_replay = (events, replayed)
                     return method(self, *args, **kwargs)
                 finally:
                     self._locked_events = None
@@ -246,12 +246,15 @@ class PortfolioManager:
         self._locked_events: tuple[AuditEvent, ...] | None = None
         self._locked_replay: (
             tuple[
-                ResearchPacket,
-                SimulationMandate,
-                str,
-                str,
-                UUID,
-                PortfolioAccountingKernel,
+                tuple[AuditEvent, ...],
+                tuple[
+                    ResearchPacket,
+                    SimulationMandate,
+                    str,
+                    str,
+                    UUID,
+                    PortfolioAccountingKernel,
+                ],
             ]
             | None
         ) = None
@@ -275,8 +278,8 @@ class PortfolioManager:
     ]:
         cached = self._locked_replay
         self._locked_replay = None
-        if cached is not None:
-            return cached
+        if cached is not None and cached[0] is events:
+            return cached[1]
         return replay(events)
 
     @classmethod
