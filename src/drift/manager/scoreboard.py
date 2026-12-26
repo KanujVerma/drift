@@ -1,0 +1,451 @@
+"""Forward grading scoreboard for deliberate memos and portfolio plans."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+Row = dict[str, Any]
+D = Decimal
+STCG_RATE = D("0.35")
+LTCG_RATE = D("0.15")
+DEFAULT_HORIZONS = (5, 21, 63)
+
+
+def _pct(value: Decimal) -> str:
+    return str(value.quantize(D(".01")))
+
+
+def _dividends_between(
+    dividends: dict[str, dict[str, str]],
+    symbol: str,
+    entry_date: str,
+    exit_date: str,
+) -> D:
+    total = D(0)
+    for day, row in dividends.items():
+        if entry_date < day <= exit_date and symbol in row:
+            total += D(str(row[symbol]))
+    return total
+
+
+def _after_tax(cost: D, gross_exit: D, holding_days: int) -> tuple[D, D]:
+    gain = gross_exit - cost
+    if gain <= 0:
+        return gross_exit, D("0.00")
+    rate = STCG_RATE if holding_days < 365 else LTCG_RATE
+    tax = (gain * rate).quantize(D(".01"))
+    return gross_exit - tax, tax
+
+
+def _system_economics(run_dir: Path) -> Row:
+    research = run_dir / "research"
+    if not research.is_dir():
+        return {"status": "unavailable", "dollar_cost_usd": "unknown"}
+    turns = sorted(research.glob("plan-turn-*.json"))
+    comps = sorted(research.glob("plan-worker-completion-*.json"))
+    replies = sorted(research.glob("plan-reply-*.json"))
+    if not turns:
+        return {"status": "unavailable", "dollar_cost_usd": "unknown"}
+    claim = json.loads(turns[0].read_text())
+    before = (claim.get("usage_before") or {}).get("used_percent") or []
+    out: Row = {
+        "status": "recorded",
+        "model": "gpt-6.2-sol",
+        "effort": "xhigh",
+        "claimed_at": claim.get("claimed_at"),
+        "dollar_cost_usd": "unknown_included_subscription",
+    }
+    if comps:
+        comp = json.loads(comps[0].read_text())
+        after = (comp.get("usage_after") or {}).get("used_percent") or []
+        if len(before) >= 1 and len(after) >= 1:
+            out["quota_5h_delta_pp"] = float(D(str(after[0])) - D(str(before[0])))
+        if len(before) >= 2 and len(after) >= 2:
+            out["quota_weekly_delta_pp"] = float(D(str(after[1])) - D(str(before[1])))
+    if replies:
+        rep = json.loads(replies[0].read_text())
+        out["trace_sha256"] = rep.get("trace_sha256")
+        if rep.get("started_at") and rep.get("completed_at"):
+            start = datetime.fromisoformat(rep["started_at"])
+            end = datetime.fromisoformat(rep["completed_at"])
+            out["duration_seconds"] = int((end - start).total_seconds())
+    return out
+
+
+def _target_date(
+    closes: dict[str, dict[str, str]],
+    entry_date: str,
+    horizon: int,
+) -> tuple[str | None, int | None]:
+    after = sorted(day for day in closes if day > entry_date)
+    if len(after) < horizon:
+        return None, None
+    target = after[horizon - 1]
+    days = (date.fromisoformat(target) - date.fromisoformat(entry_date)).days
+    return target, days
+
+
+def _single_leg_return(
+    symbol: str,
+    entry_date: str,
+    target_date: str,
+    holding_days: int,
+    closes: dict[str, dict[str, str]],
+    dividends: dict[str, dict[str, str]],
+    fee: D,
+    *,
+    matched_notional: D | None = None,
+) -> tuple[D, D]:
+    if symbol == "CASH":
+        return D("0.00"), D("0.00")
+    entry_px = D(str(closes[entry_date][symbol]))
+    exit_px = D(str(closes[target_date][symbol]))
+    div = _dividends_between(dividends, symbol, entry_date, target_date)
+    if matched_notional is not None:
+        shares = matched_notional / entry_px
+        cost = matched_notional + fee
+        gross_exit = shares * (exit_px + div) - fee
+    else:
+        cost = entry_px + fee
+        gross_exit = exit_px + div - fee
+    after_tax_exit, tax = _after_tax(cost, gross_exit, holding_days)
+    return ((after_tax_exit / cost - 1) * 100).quantize(D(".01")), tax
+
+
+def _trigger_checks(
+    packet: Row | None,
+    triggers: list[tuple[str, str]],
+    target_closes: dict[str, str],
+) -> list[Row]:
+    checks: list[Row] = []
+    theses = ((packet or {}).get("sources") or {}).get("BOOK", {}).get(
+        "existing_theses"
+    ) or {}
+    for sym, info in sorted(theses.items()):
+        for cond in info.get("reassess_if") or []:
+            kind = cond.get("kind", "narrative")
+            triggered: bool | None = None
+            if kind in {"price_below", "price_above"} and sym in target_closes:
+                px = D(str(target_closes[sym]))
+                thr = D(str(cond["threshold"]))
+                triggered = px < thr if kind == "price_below" else px > thr
+            checks.append(
+                {
+                    "symbol": sym,
+                    "kind": kind,
+                    "status": (
+                        "requires_fundamental_check"
+                        if triggered is None
+                        else "triggered"
+                        if triggered
+                        else "not_triggered"
+                    ),
+                    "text": cond.get("text") or f"{kind} {cond.get('threshold')}",
+                }
+            )
+    for sym, text in triggers:
+        checks.append(
+            {
+                "symbol": sym,
+                "kind": "narrative",
+                "status": "requires_fundamental_check",
+                "text": text,
+            }
+        )
+    return checks
+
+
+def grade_decision(
+    artifact_path: Path,
+    market: Row,
+    horizons: tuple[int, ...] = DEFAULT_HORIZONS,
+) -> Row:
+    data = json.loads(artifact_path.read_text())
+    run_dir = artifact_path.parent
+    packet_path = run_dir / "packet.json"
+    packet = json.loads(packet_path.read_text()) if packet_path.is_file() else None
+    closes: dict[str, dict[str, str]] = market["closes"]
+    dividends: dict[str, dict[str, str]] = market.get("dividends") or {}
+    entry_date = data["price_time"][:10]
+    kind = "plan" if "before_after" in data else "memo"
+    fee = D(str(((packet or {}).get("sources") or {}).get("BOOK", {}).get("fee", "1")))
+    results: list[Row] = []
+    for horizon in horizons:
+        target, holding_days = _target_date(closes, entry_date, horizon)
+        if target is None or holding_days is None:
+            results.append(
+                {
+                    "horizon_sessions": horizon,
+                    "status": "pending",
+                    "entry_date": entry_date,
+                }
+            )
+            continue
+        if (
+            entry_date not in closes
+            or "SPY" not in closes[entry_date]
+            or "SPY" not in closes[target]
+        ):
+            results.append(
+                {
+                    "horizon_sessions": horizon,
+                    "status": "missing_price",
+                    "entry_date": entry_date,
+                    "target_date": target,
+                }
+            )
+            continue
+
+        if kind == "memo":
+            preferred = data["decision"]["preferred"]
+            runner_up = data["decision"]["runner_up"]
+            needed = {s for s in (preferred, runner_up) if s != "CASH"}
+            if any(
+                s not in closes[entry_date] or s not in closes[target] for s in needed
+            ):
+                results.append(
+                    {
+                        "horizon_sessions": horizon,
+                        "status": "missing_price",
+                        "entry_date": entry_date,
+                        "target_date": target,
+                    }
+                )
+                continue
+            ref_sym = preferred if preferred != "CASH" else runner_up
+            ref_notional = (
+                D(str(closes[entry_date][ref_sym])) if ref_sym != "CASH" else None
+            )
+            pref_ret, pref_tax = _single_leg_return(
+                preferred, entry_date, target, holding_days, closes, dividends, fee
+            )
+            run_ret, _ = _single_leg_return(
+                runner_up, entry_date, target, holding_days, closes, dividends, fee
+            )
+            spy_ret, _ = _single_leg_return(
+                "SPY",
+                entry_date,
+                target,
+                holding_days,
+                closes,
+                dividends,
+                fee,
+                matched_notional=ref_notional,
+            )
+            triggers = [(c["symbol"], c["reversal"]) for c in data["decision"]["cases"]]
+            results.append(
+                {
+                    "horizon_sessions": horizon,
+                    "status": "graded",
+                    "entry_date": entry_date,
+                    "target_date": target,
+                    "holding_days": holding_days,
+                    "preferred": preferred,
+                    "runner_up": runner_up,
+                    "preferred_return_pct": _pct(pref_ret),
+                    "cash_return_pct": "0.00",
+                    "excess_vs_cash_pp": _pct(pref_ret),
+                    "spy_return_pct": _pct(spy_ret),
+                    "excess_vs_spy_pp": _pct(pref_ret - spy_ret),
+                    "runner_up_return_pct": _pct(run_ret),
+                    "selection_alpha_pp": _pct(pref_ret - run_ret),
+                    "estimated_tax_usd": str(pref_tax),
+                    "triggers": _trigger_checks(packet, triggers, closes[target]),
+                }
+            )
+        else:
+            rows = data["before_after"]
+            symbols_needed = {r["symbol"] for r in rows}
+            if any(
+                s not in closes[entry_date] or s not in closes[target]
+                for s in symbols_needed
+            ):
+                results.append(
+                    {
+                        "horizon_sessions": horizon,
+                        "status": "missing_price",
+                        "entry_date": entry_date,
+                        "target_date": target,
+                    }
+                )
+                continue
+            nav_before = D(str(data["nav_before"]))
+            cash_before = D(str(data["cash_before"]))
+            cash_after = D(str(data["cash_after"]))
+            stcg_tax = D(str(data["total_estimated_stcg_tax_usd"]))
+            prop_val = cash_after - stcg_tax
+            unch_val = cash_before
+            for r in rows:
+                sym = r["symbol"]
+                px_exit = D(str(closes[target][sym]))
+                div = _dividends_between(dividends, sym, entry_date, target)
+                prop_val += D(int(r["target_shares"])) * (px_exit + div)
+                unch_val += D(int(r["current_shares"])) * (px_exit + div)
+            prop_ret = ((prop_val / nav_before - 1) * 100).quantize(D(".01"))
+            unch_ret = ((unch_val / nav_before - 1) * 100).quantize(D(".01"))
+            spy_ret, _ = _single_leg_return(
+                "SPY",
+                entry_date,
+                target,
+                holding_days,
+                closes,
+                dividends,
+                fee,
+                matched_notional=nav_before,
+            )
+            triggers = [(r["symbol"], r["exit_trigger"]) for r in rows]
+            results.append(
+                {
+                    "horizon_sessions": horizon,
+                    "status": "graded",
+                    "entry_date": entry_date,
+                    "target_date": target,
+                    "holding_days": holding_days,
+                    "preferred_return_pct": _pct(prop_ret),
+                    "unchanged_return_pct": _pct(unch_ret),
+                    "excess_vs_unchanged_pp": _pct(prop_ret - unch_ret),
+                    "cash_return_pct": "0.00",
+                    "excess_vs_cash_pp": _pct(prop_ret),
+                    "spy_return_pct": _pct(spy_ret),
+                    "excess_vs_spy_pp": _pct(prop_ret - spy_ret),
+                    "estimated_tax_usd": str(stcg_tax),
+                    "triggers": _trigger_checks(packet, triggers, closes[target]),
+                }
+            )
+
+    return {
+        "artifact": str(artifact_path),
+        "kind": kind,
+        "request_sha256": data["request_sha256"],
+        "price_time": data["price_time"],
+        "horizons": results,
+        "system_economics": _system_economics(run_dir),
+    }
+
+
+def _collect_artifacts(paths: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    for path in paths:
+        if path.is_file():
+            found.append(path)
+        elif path.is_dir():
+            found.extend(sorted(path.rglob("memo.json")))
+            found.extend(sorted(path.rglob("plan.json")))
+    return sorted(dict.fromkeys(found))
+
+
+def grade_directory(
+    paths: list[Path],
+    market: Row,
+    horizons: tuple[int, ...] = DEFAULT_HORIZONS,
+) -> Row:
+    artifacts = _collect_artifacts(paths)
+    items = [grade_decision(path, market, horizons) for path in artifacts]
+    graded = [h for item in items for h in item["horizons"] if h["status"] == "graded"]
+    pending = sum(
+        1 for item in items for h in item["horizons"] if h["status"] == "pending"
+    )
+    missing = sum(
+        1 for item in items for h in item["horizons"] if h["status"] == "missing_price"
+    )
+    runner_rows = [h for h in graded if "selection_alpha_pp" in h]
+    win_cash = (
+        str(
+            (
+                D(sum(1 for h in graded if D(h["excess_vs_cash_pp"]) > 0))
+                * 100
+                / D(len(graded))
+            ).quantize(D(".01"))
+        )
+        if graded
+        else None
+    )
+    win_spy = (
+        str(
+            (
+                D(sum(1 for h in graded if D(h["excess_vs_spy_pp"]) > 0))
+                * 100
+                / D(len(graded))
+            ).quantize(D(".01"))
+        )
+        if graded
+        else None
+    )
+    win_runner = (
+        str(
+            (
+                D(sum(1 for h in runner_rows if D(h["selection_alpha_pp"]) > 0))
+                * 100
+                / D(len(runner_rows))
+            ).quantize(D(".01"))
+        )
+        if runner_rows
+        else None
+    )
+    avg_excess_spy = (
+        str(
+            (
+                sum((D(h["excess_vs_spy_pp"]) for h in graded), D(0)) / D(len(graded))
+            ).quantize(D(".01"))
+        )
+        if graded
+        else None
+    )
+    total_tax = sum((D(h["estimated_tax_usd"]) for h in graded), D("0.00"))
+    econ = [
+        item["system_economics"]
+        for item in items
+        if item["system_economics"]["status"] == "recorded"
+    ]
+    return {
+        "summary": {
+            "artifacts_count": len(items),
+            "graded_horizons": len(graded),
+            "pending_horizons": pending,
+            "missing_price_horizons": missing,
+            "win_rate_vs_cash_pct": win_cash,
+            "win_rate_vs_spy_pct": win_spy,
+            "win_rate_vs_runner_up_pct": win_runner,
+            "avg_excess_vs_spy_pp": avg_excess_spy,
+            "total_estimated_tax_usd": str(total_tax.quantize(D(".01"))),
+            "low_sample_warning": len(graded) < 20,
+            "note": (
+                "Illustrative after-tax, fee-adjusted tracking. "
+                "Sample size under 20 graded observations cannot prove an edge."
+                if len(graded) < 20
+                else "Illustrative after-tax, fee-adjusted tracking."
+            ),
+        },
+        "system_economics_summary": {
+            "recorded_runs": len(econ),
+            "total_quota_5h_delta_pp": sum(
+                e.get("quota_5h_delta_pp", 0.0) for e in econ
+            ),
+            "total_quota_weekly_delta_pp": sum(
+                e.get("quota_weekly_delta_pp", 0.0) for e in econ
+            ),
+            "dollar_cost_usd": "unknown_included_subscription",
+        },
+        "decisions": items,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--artifacts", type=Path, nargs="+", required=True)
+    parser.add_argument("--market", type=Path, required=True)
+    parser.add_argument(
+        "--horizons", type=int, nargs="+", default=list(DEFAULT_HORIZONS)
+    )
+    args = parser.parse_args()
+    report = grade_directory(
+        args.artifacts,
+        json.loads(args.market.read_text()),
+        tuple(args.horizons),
+    )
+    print(json.dumps(report, indent=2))
