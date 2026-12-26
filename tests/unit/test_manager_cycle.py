@@ -1993,3 +1993,29 @@ def test_partial_sale_can_report_exact_marked_nav_when_unrealized_is_inexact(
         )
         is None
     )
+
+
+def test_pilot_lock_reuses_initial_verified_events_and_clears_after_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.ledger.sqlite import SQLiteLedger
+
+    packet = _packet()
+    mandate = _mandate()
+    book_dir = tmp_path / "observation"
+    book_dir.mkdir()
+    path = book_dir / "sol.sqlite"
+    manager, _ = PortfolioManager.open(path, packet, mandate)
+    calls = 0
+    real_verified = SQLiteLedger.verified_events
+
+    def counting(self: SQLiteLedger) -> tuple[object, ...]:
+        nonlocal calls
+        calls += 1
+        return real_verified(self)
+
+    monkeypatch.setattr(SQLiteLedger, "verified_events", counting)
+    manager.report(packet.sessions[0].closed_at)
+    assert calls == 1
+    assert manager._locked_events is None
+    assert manager._locked_replay is None

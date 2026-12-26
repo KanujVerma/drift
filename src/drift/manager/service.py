@@ -166,6 +166,7 @@ def _serialize_pilot_book[**P, R](
             from drift.prospective.locking import pilot_lock
 
             with pilot_lock(path.parent):
+                events = self._ledger.verified_events()
                 if method.__name__ in {
                     "propose",
                     "execute_pending",
@@ -180,7 +181,6 @@ def _serialize_pilot_book[**P, R](
                         live_write_allowed,
                     )
 
-                    events = self._ledger.verified_events()
                     _, mandate, *_ = load_inputs(events)
                     if WHOLE_PORTFOLIO_V1 in mandate.acknowledgements:
                         if method.__name__ != "propose":
@@ -192,7 +192,13 @@ def _serialize_pilot_book[**P, R](
                             raise ValueError(
                                 "live book writes require the whole prospective command"
                             )
-                return method(self, *args, **kwargs)
+                self._locked_events = events
+                self._locked_replay = None
+                try:
+                    return method(self, *args, **kwargs)
+                finally:
+                    self._locked_events = None
+                    self._locked_replay = None
         if path.name in {"terra.sqlite", "sol.sqlite"} and path.parent.name in {
             "observation",
             "readiness",
@@ -200,7 +206,9 @@ def _serialize_pilot_book[**P, R](
             from drift.prospective.locking import pilot_lock
 
             with pilot_lock(path.parent.parent):
-                packet, mandate, *_ = replay(self._ledger.verified_events())
+                events = self._ledger.verified_events()
+                replayed = replay(events)
+                packet, mandate, *_ = replayed
                 _require_window_binding(packet, mandate)
                 if (
                     path.parent.name == "observation"
@@ -218,7 +226,13 @@ def _serialize_pilot_book[**P, R](
                     raise ValueError(
                         "legacy observation book without a seal policy is read-only"
                     )
-                return method(self, *args, **kwargs)
+                self._locked_events = events
+                self._locked_replay = replayed
+                try:
+                    return method(self, *args, **kwargs)
+                finally:
+                    self._locked_events = None
+                    self._locked_replay = None
         return method(self, *args, **kwargs)
 
     return cast("Callable[Concatenate[PortfolioManager, P], R]", wrapped)
@@ -229,6 +243,41 @@ class PortfolioManager:
 
     def __init__(self, ledger: SQLiteLedger) -> None:
         self._ledger = ledger
+        self._locked_events: tuple[AuditEvent, ...] | None = None
+        self._locked_replay: (
+            tuple[
+                ResearchPacket,
+                SimulationMandate,
+                str,
+                str,
+                UUID,
+                PortfolioAccountingKernel,
+            ]
+            | None
+        ) = None
+
+    def _initial_events(self) -> tuple[AuditEvent, ...]:
+        events = self._locked_events
+        self._locked_events = None
+        if events is not None:
+            return events
+        return self._ledger.verified_events()
+
+    def _initial_replay(
+        self, events: tuple[AuditEvent, ...]
+    ) -> tuple[
+        ResearchPacket,
+        SimulationMandate,
+        str,
+        str,
+        UUID,
+        PortfolioAccountingKernel,
+    ]:
+        cached = self._locked_replay
+        self._locked_replay = None
+        if cached is not None:
+            return cached
+        return replay(events)
 
     @classmethod
     def open(
@@ -346,8 +395,10 @@ class PortfolioManager:
         whole_intent_hash: str | None = None,
     ) -> Json:
         """Validate one proposal and simulate it only when it is eligible."""
-        events = self._ledger.verified_events()
-        packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = replay(events)
+        events = self._initial_events()
+        packet, mandate, _packet_hash, _mandate_hash, book_id, kernel = (
+            self._initial_replay(events)
+        )
         packet = packet_through(events, until=proposal.as_of)
         requires_supervision = PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements
         if requires_supervision:
@@ -621,8 +672,8 @@ class PortfolioManager:
         A cited-price book is refused. Missing, stale, future, and
         pre-decision observations do not become fills.
         """
-        events = self._ledger.verified_events()
-        packet, mandate, _ph, _mh, book_id, kernel = replay(events)
+        events = self._initial_events()
+        packet, mandate, _ph, _mh, book_id, kernel = self._initial_replay(events)
         if PROSPECTIVE_SEAL_REQUIRED in mandate.acknowledgements:
             markers = [
                 event
@@ -811,18 +862,16 @@ class PortfolioManager:
                 and as_of >= deadlines[item.proposal_id]
                 and (selected[item.proposal_id] is None or split_after_decision)
             ):
-                results.append(
-                    _record_unfilled(
-                        self._ledger,
-                        book_id=book_id,
-                        as_of=as_of,
-                        item=item,
-                        reason=_WHOLE_EXPIRY,
-                        evidence_id=None,
-                        head=head,
-                    )
+                outcome, head = _record_unfilled_with_head(
+                    self._ledger,
+                    book_id=book_id,
+                    as_of=as_of,
+                    item=item,
+                    reason=_WHOLE_EXPIRY,
+                    evidence_id=None,
+                    head=head,
                 )
-                head = _head(self._ledger.verified_events())
+                results.append(outcome)
                 continue
             if not coverage_available:
                 continue
@@ -899,18 +948,16 @@ class PortfolioManager:
                 )
                 continue
             if refusal is not None:
-                results.append(
-                    _record_unfilled(
-                        self._ledger,
-                        book_id=book_id,
-                        as_of=as_of,
-                        item=item,
-                        reason=refusal,
-                        evidence_id=chosen.evidence_id,
-                        head=head,
-                    )
+                outcome, head = _record_unfilled_with_head(
+                    self._ledger,
+                    book_id=book_id,
+                    as_of=as_of,
+                    item=item,
+                    reason=refusal,
+                    evidence_id=chosen.evidence_id,
+                    head=head,
                 )
-                head = _head(self._ledger.verified_events())
+                results.append(outcome)
                 used.add(chosen.evidence_id)
                 continue
             if (
@@ -945,18 +992,16 @@ class PortfolioManager:
                 quantity_by_symbol=_quantities(kernel, packet),
             )
             if limit_reasons:
-                results.append(
-                    _record_unfilled(
-                        self._ledger,
-                        book_id=book_id,
-                        as_of=as_of,
-                        item=item,
-                        reason=limit_reasons[0],
-                        evidence_id=chosen.evidence_id,
-                        head=head,
-                    )
+                outcome, head = _record_unfilled_with_head(
+                    self._ledger,
+                    book_id=book_id,
+                    as_of=as_of,
+                    item=item,
+                    reason=limit_reasons[0],
+                    evidence_id=chosen.evidence_id,
+                    head=head,
                 )
-                head = _head(self._ledger.verified_events())
+                results.append(outcome)
                 used.add(chosen.evidence_id)
                 continue
             step_advances = advances if not advanced else []
@@ -1026,8 +1071,8 @@ class PortfolioManager:
     @_serialize_pilot_book
     def mark(self, as_of: datetime) -> Json:
         """Mark held names at cited close observations. Partial marks are refused."""
-        events = self._ledger.verified_events()
-        packet, mandate, _ph, _mh, book_id, kernel = replay(events)
+        events = self._initial_events()
+        packet, mandate, _ph, _mh, book_id, kernel = self._initial_replay(events)
         opening_packet = packet
         packet = packet_through(events, until=as_of)
         whole = WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
@@ -1218,7 +1263,7 @@ class PortfolioManager:
         include_exact_nav: bool = False,
     ) -> Json:
         """Point-in-time inputs, decisions, and outcomes for a later review."""
-        events = self._ledger.verified_events()
+        events = self._initial_events()
         packet, mandate, *_rest, kernel = replay(events, until=as_of)
         packet = packet_through(events, until=as_of)
         whole = WHOLE_PORTFOLIO_V1 in mandate.acknowledgements
@@ -1431,7 +1476,7 @@ class PortfolioManager:
     @_serialize_pilot_book
     def report(self, as_of: datetime) -> Json:
         """Performance, risk inputs, benchmark, and system costs, kept apart."""
-        return self._report_from_events(self._ledger.verified_events(), as_of)
+        return self._report_from_events(self._initial_events(), as_of)
 
     def _report_from_events(
         self, events: tuple[AuditEvent, ...], as_of: datetime
@@ -1548,8 +1593,8 @@ class PortfolioManager:
     @_serialize_pilot_book
     def reflect(self, request: ReflectionRequest) -> Json:
         """Record an evidence-based reflection. It does not trade or retune."""
-        events = self._ledger.verified_events()
-        packet, mandate, _ph, _mh, book_id, kernel = replay(events)
+        events = self._initial_events()
+        packet, mandate, _ph, _mh, book_id, kernel = self._initial_replay(events)
         packet = packet_through(events, until=request.as_of)
         if request.as_of < _kernel_time(events):
             return _note_result(
@@ -1632,8 +1677,8 @@ class PortfolioManager:
     @_serialize_pilot_book
     def feedback(self, note: FeedbackNote) -> Json:
         """Store supervising-user feedback without changing the book."""
-        events = self._ledger.verified_events()
-        packet, _mandate, _ph, _mh, book_id, kernel = replay(events)
+        events = self._initial_events()
+        packet, _mandate, _ph, _mh, book_id, kernel = self._initial_replay(events)
         if note.as_of < _kernel_time(events):
             return _note_result(
                 "rejected",
@@ -1675,8 +1720,8 @@ class PortfolioManager:
     @_serialize_pilot_book
     def ingest(self, batch: IngestBatch) -> Json:
         """Append inputs that stay invisible before their availability time."""
-        events = self._ledger.verified_events()
-        _opening, _mandate, _ph, _mh, book_id, kernel = replay(events)
+        events = self._initial_events()
+        _opening, _mandate, _ph, _mh, book_id, kernel = self._initial_replay(events)
         latest = max(event.timestamp for event in events)
         when = batch.available_at
         dedup = f"ingest:{identity_hash(batch)}"
@@ -2999,7 +3044,7 @@ def _execution_fill(
     }
 
 
-def _record_unfilled(
+def _record_unfilled_with_head(
     ledger: SQLiteLedger,
     *,
     book_id: UUID,
@@ -3008,9 +3053,8 @@ def _record_unfilled(
     reason: str,
     evidence_id: str | None,
     head: str,
-) -> Json:
-    """Close one pending trade without a fill. A later price is not tried."""
-    append_manager_event(
+) -> tuple[Json, str]:
+    appended = append_manager_event(
         ledger,
         book_id=book_id,
         event_type=FILL,
@@ -3025,11 +3069,37 @@ def _record_unfilled(
         },
         expected_previous_hash=head,
     )
-    return {
-        "proposal_id": item.proposal_id,
-        "reasons": [reason],
-        "status": "rejected",
-    }
+    return (
+        {
+            "proposal_id": item.proposal_id,
+            "reasons": [reason],
+            "status": "rejected",
+        },
+        appended.event_hash,
+    )
+
+
+def _record_unfilled(
+    ledger: SQLiteLedger,
+    *,
+    book_id: UUID,
+    as_of: datetime,
+    item: _PendingFill,
+    reason: str,
+    evidence_id: str | None,
+    head: str,
+) -> Json:
+    """Close one pending trade without a fill. A later price is not tried."""
+    result, _ = _record_unfilled_with_head(
+        ledger,
+        book_id=book_id,
+        as_of=as_of,
+        item=item,
+        reason=reason,
+        evidence_id=evidence_id,
+        head=head,
+    )
+    return result
 
 
 def _return_ratio(numerator: Decimal, denominator: Decimal) -> tuple[str, bool] | None:
