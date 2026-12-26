@@ -16,11 +16,11 @@ python -m drift.manager.scoreboard \
 ## Grading rules
 
 - **No extrapolation:** Horizons whose target session has not arrived yet report `"status": "pending"`. Missing symbols report `"missing_price"`.
-- **Realistic baselines:** Memos compare the preferred one-share idea against zero-yield cash, equal-dollar `SPY` (matching entry/exit fees), and the memo's `runner_up`. Portfolio plans compare the proposed portfolio (net of fees and estimated upfront STCG tax) against the unchanged book, cash, and `SPY`.
-- **Tax drag:** Positive realized gains apply an illustrative 35% short-term rate when held under 365 calendar days and 15% long-term at 365+ days.
-- **Triggers:** Price thresholds in `existing_theses` are checked strictly against observed closes; narrative triggers stay labeled `"requires_fundamental_check"`.
-- **Separate system economics:** Reads matching `research/plan-turn-*.json`, completion, and reply receipts to report model, duration, and subscription quota deltas, leaving dollar cost as `"unknown_included_subscription"`.
-- **Low-sample honesty:** Sets `low_sample_warning: true` whenever fewer than 20 horizon observations are graded.
+- **Realistic baselines:** Memos compare the preferred one-share idea against zero-yield cash, equal-dollar `SPY` (both liquidated with matching entry/exit fees and illustrative tax drag), and the memo's `runner_up`. Portfolio plans compare the proposed portfolio (mark-to-market, net of upfront trade fees and upfront realized STCG tax) against the unchanged book, cash, and mark-to-market `SPY` so holding `SPY` yields `0.00 pp` excess.
+- **Tax drag:** Positive realized gains on liquidated memo legs and the memo `SPY` baseline apply an illustrative 35% short-term rate when held under 365 calendar days and 15% long-term at 365+ days. Portfolio plans apply upfront 35% STCG tax on day-0 short-term gain sales.
+- **Triggers:** Price thresholds in `existing_theses` are checked strictly against observed closes (`missing_price` if absent); narrative triggers stay labeled `"requires_fundamental_check"`.
+- **Separate system economics:** Reads matching `research/plan-turn-*.json`, completion, and reply receipts to report model, duration, and Decimal subscription quota deltas (flagging resets if negative), leaving dollar cost as `"unknown_included_subscription"`.
+- **No pooling and low-sample honesty:** Summary stats are grouped by `(kind, horizon)` bucket (`by_kind_and_horizon`) so overlapping horizons and methodologies are never pooled, and `low_sample_warning: true` fires whenever unique decisions are below 20.
 
 ## December 26 proof runs
 

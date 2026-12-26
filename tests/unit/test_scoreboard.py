@@ -87,8 +87,8 @@ def test_grade_memo_realized_pending_and_economics(tmp_path: Path) -> None:
     assert h21["status"] == "pending"
     econ = graded["system_economics"]
     assert econ["duration_seconds"] == 120
-    assert econ["quota_5h_delta_pp"] == 2.0
-    assert econ["quota_weekly_delta_pp"] == 1.0
+    assert econ["quota_5h_delta_pp"] == "2.0"
+    assert econ["quota_weekly_delta_pp"] == "1.0"
 
 
 def test_grade_plan_and_directory_summary(tmp_path: Path) -> None:
@@ -123,3 +123,43 @@ def test_grade_plan_and_directory_summary(tmp_path: Path) -> None:
     assert h5["preferred_return_pct"] == "6.50"
     assert h5["unchanged_return_pct"] == "5.50"
     assert h5["excess_vs_unchanged_pp"] == "1.00"
+    assert h5["spy_return_pct"] == "5.00"
+    assert h5["excess_vs_spy_pp"] == "1.50"
+    bucket = report["summary"]["by_kind_and_horizon"]["plan:5"]
+    assert bucket["unique_decisions"] == 1
+    assert bucket["low_sample_warning"] is True
+
+
+def test_holding_spy_gives_zero_excess_and_rejects_bad_horizon(tmp_path: Path) -> None:
+    import pytest
+
+    from drift.manager.scoreboard import _target_date
+
+    plan_dir = tmp_path / "spy_hold"
+    plan_dir.mkdir()
+    (plan_dir / "plan.json").write_text(
+        json.dumps(
+            {
+                "request_sha256": "d" * 64,
+                "price_time": "2026-12-10T21:00:00+00:00",
+                "nav_before": "1000.00",
+                "cash_before": "0.00",
+                "cash_after": "0.00",
+                "total_estimated_stcg_tax_usd": "0.00",
+                "before_after": [
+                    {
+                        "symbol": "SPY",
+                        "current_shares": 10,
+                        "target_shares": 10,
+                        "exit_trigger": "None.",
+                    }
+                ],
+            }
+        )
+    )
+    h5 = grade_decision(plan_dir / "plan.json", _market(), (5,))["horizons"][0]
+    assert h5["preferred_return_pct"] == "5.00"
+    assert h5["spy_return_pct"] == "5.00"
+    assert h5["excess_vs_spy_pp"] == "0.00"
+    with pytest.raises(ValueError, match="positive integer"):
+        _target_date(_market()["closes"], "2026-12-10", 0)

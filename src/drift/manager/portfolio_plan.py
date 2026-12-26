@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StringConstraints
 
 from drift.domain.common import FrozenModel
-from drift.historical.learning import QuotaDeferred, _generate, _save
+from drift.historical.learning import QuotaDeferred, _generate, _require_local, _save
 from drift.manager.deliberate import (
     Argument,
     Debate,
@@ -28,6 +28,7 @@ from drift.manager.deliberate import (
 from drift.manager.issuer import investigate
 from drift.prospective import native_plan
 from drift.prospective.native_worker import require_unique_json
+from drift.prospective.window import _immutable_write
 from drift.research.universe import universe_by_symbol
 
 Row = dict[str, Any]
@@ -70,16 +71,25 @@ def _holding_tax_basis(
         h["symbol"]: h for h in (context.get("book") or {}).get("holdings", [])
     }
     buy_dates: dict[str, date] = {}
-    for dec in context.get("decisions") or []:
-        if (
-            dec.get("action") == "buy"
-            and dec.get("status") == "accepted"
-            and dec.get("sealed_at")
-        ):
-            sym = dec["symbol"]
-            dt = datetime.fromisoformat(dec["sealed_at"]).astimezone(UTC).date()
-            if sym not in buy_dates or dt < buy_dates[sym]:
-                buy_dates[sym] = dt
+    events = sorted(
+        (
+            datetime.fromisoformat(dec["sealed_at"]).astimezone(UTC),
+            dec,
+        )
+        for dec in (context.get("decisions") or [])
+        if dec.get("status") == "accepted"
+        and dec.get("sealed_at")
+        and dec.get("action") in {"buy", "add", "sell"}
+        and datetime.fromisoformat(dec["sealed_at"]).astimezone(UTC).date()
+        <= as_of_date
+    )
+    for stamp, dec in events:
+        sym = dec["symbol"]
+        dt = stamp.date()
+        if dec["action"] == "sell":
+            buy_dates.pop(sym, None)
+        elif sym not in buy_dates:
+            buy_dates[sym] = dt
 
     result: dict[str, Row] = {}
     for sym, shares in sorted(book["holdings"].items()):
@@ -89,19 +99,25 @@ def _holding_tax_basis(
         if sym in explicit:
             entry = explicit[sym]
             if entry.get("cost_basis_per_share") is not None:
-                cost_ps = D(str(entry["cost_basis_per_share"]))
+                parsed = D(str(entry["cost_basis_per_share"]))
+                if not parsed.is_finite() or parsed < 0:
+                    raise ValueError(f"Invalid cost_basis_per_share for {sym}")
+                cost_ps = parsed
             if entry.get("opened_at"):
                 opened_at = date.fromisoformat(entry["opened_at"][:10])
-        if cost_ps is None and sym in ctx_holdings:
-            ch = ctx_holdings[sym]
-            if (
-                ch.get("basis_status") == "known"
-                and ch.get("cost_basis") is not None
-                and ch.get("quantity") == shares
-            ):
-                cost_ps = (D(str(ch["cost_basis"])) / D(shares)).quantize(D(".0001"))
-        if opened_at is None and sym in buy_dates:
-            opened_at = buy_dates[sym]
+        else:
+            if sym in ctx_holdings:
+                ch = ctx_holdings[sym]
+                if (
+                    ch.get("basis_status") == "known"
+                    and ch.get("cost_basis") is not None
+                    and ch.get("quantity") == shares
+                ):
+                    cost_ps = (D(str(ch["cost_basis"])) / D(shares)).quantize(
+                        D(".0001")
+                    )
+            if sym in buy_dates:
+                opened_at = buy_dates[sym]
 
         holding_days = (as_of_date - opened_at).days if opened_at is not None else None
         if holding_days is None:
@@ -286,8 +302,17 @@ def reconcile_plan(data: Row, answer: str) -> Row:
         cur_shares = int(pos["current_shares"])
         cur_weight = D(pos["current_weight_pct"])
         target_weight = D(act.target_weight_pct)
-        cap = MAX_ETF_WEIGHT_PCT if kind == "etf" else MAX_STOCK_WEIGHT_PCT
-        if not target_weight.is_finite() or target_weight < 0 or target_weight > cap:
+        cap = D(
+            str(
+                pos.get(
+                    "max_weight_pct",
+                    MAX_ETF_WEIGHT_PCT if kind == "etf" else MAX_STOCK_WEIGHT_PCT,
+                )
+            )
+        )
+        if not target_weight.is_finite() or target_weight < 0:
+            raise ValueError(f"Weight out of range for {act.symbol}")
+        if act.action != "hold" and target_weight > cap:
             raise ValueError(f"Weight out of range for {act.symbol}")
         for key in act.sources:
             if key not in data["sources"] or "gap" in data["sources"][key]:
@@ -344,6 +369,7 @@ def reconcile_plan(data: Row, answer: str) -> Row:
                 "symbol": act.symbol,
                 "kind": kind,
                 "action": act.action,
+                "cap_pct": str(cap),
                 "price": str(price),
                 "current_shares": cur_shares,
                 "current_weight_pct": str(cur_weight),
@@ -388,15 +414,15 @@ def reconcile_plan(data: Row, answer: str) -> Row:
         fees = D(trades) * fee
         return cash + sells - buys - fees, fees, trades
 
+    min_cash_dollars = nav * min_cash_pct / D(100)
     cash_after, total_fees, trade_count = _cash_state(rows)
-    if cash_after < 0:
+    while cash_after < min_cash_dollars:
+        progressed = False
         for row in sorted(
             (r for r in rows if r["delta_shares"] > 0),
             key=lambda r: D(r["price"]),
             reverse=True,
         ):
-            if cash_after >= 0:
-                break
             min_allowed = 1 if row["action"] == "buy" else row["current_shares"] + 1
             if row["target_shares"] - 1 >= min_allowed:
                 row["target_shares"] -= 1
@@ -406,24 +432,30 @@ def reconcile_plan(data: Row, answer: str) -> Row:
                     (D(row["delta_shares"]) * D(row["price"])).quantize(D(".01"))
                 )
                 cash_after, total_fees, trade_count = _cash_state(rows)
+                progressed = True
+                if cash_after >= min_cash_dollars:
+                    break
+        if not progressed:
+            break
 
     if cash_after < 0:
         raise ValueError("Insufficient cash for proposed trades")
-
-    buy_prices = [D(r["price"]) for r in rows if r["delta_shares"] > 0]
-    rounding_tol = max(buy_prices, default=D(0)) + fee
-    min_cash_dollars = nav * min_cash_pct / D(100)
-    if cash_after < min_cash_dollars - rounding_tol:
+    if cash_after < min_cash_dollars:
         raise ValueError("Post-trade cash violates min_cash_pct")
 
     total_stcg = sum((D(r["estimated_stcg_tax_usd"]) for r in rows), D("0.00"))
     nav_after = nav - total_fees
     for row in rows:
-        row["actual_after_weight_pct"] = str(
-            (D(row["target_shares"]) * D(row["price"]) * 100 / nav_after).quantize(
-                D(".01")
+        actual_w = (
+            D(row["target_shares"]) * D(row["price"]) * 100 / nav_after
+        ).quantize(D(".01"))
+        row["actual_after_weight_pct"] = str(actual_w)
+        if row["action"] in {"buy", "add"} and actual_w > D(row["cap_pct"]):
+            raise ValueError(
+                f"Rounded weight {actual_w}% exceeds cap {row['cap_pct']}% "
+                f"for {row['symbol']}"
             )
-        )
+        row.pop("cap_pct", None)
 
     return {
         "before_after": rows,
@@ -444,6 +476,10 @@ def reconcile_plan(data: Row, answer: str) -> Row:
         },
         "decision": decision.model_dump(mode="json"),
     }
+
+
+def _cell(value: object) -> str:
+    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
 def render_markdown(plan: Row) -> str:
@@ -471,13 +507,16 @@ def render_markdown(plan: Row) -> str:
         "| --- | --- | --- | --- | ---: | ---: | --- |",
     ]
     for row in plan["before_after"]:
+        action_label = (
+            f"{row['action']} (clamped)" if row.get("clamped") else row["action"]
+        )
         lines.append(
-            f"| {row['symbol']} | {row['action']} | "
+            f"| {_cell(row['symbol'])} | {_cell(action_label)} | "
             f"{row['current_shares']} -> {row['target_shares']} | "
             f"{row['current_weight_pct']}% -> {row['target_weight_pct']}% -> "
             f"{row['actual_after_weight_pct']}% | "
             f"${row['trade_notional_usd']} | ${row['estimated_stcg_tax_usd']} | "
-            f"{row['tax_term'] or 'new'} |"
+            f"{_cell(row['tax_term'] or 'new')} |"
         )
     dec = plan["decision"]
     lines.extend(
@@ -500,9 +539,15 @@ def render_markdown(plan: Row) -> str:
         ]
     )
     for row in plan["before_after"]:
+        note = (
+            f" Tax justification: {_cell(row['tax_justification'])}"
+            if row.get("tax_justification")
+            else ""
+        )
         lines.append(
-            f"- **{row['symbol']} ({row['action']}):** Exit: {row['exit_trigger']} "
-            f"Next check: {row['next_check']}"
+            f"- **{_cell(row['symbol'])} ({_cell(row['action'])}):** "
+            f"Exit: {_cell(row['exit_trigger'])} "
+            f"Next check: {_cell(row['next_check'])}{note}"
         )
     return "\n".join(lines) + "\n"
 
@@ -511,10 +556,13 @@ def status(data: Row, directory: Path) -> Row:
     body = prompt(data)
     digest = hashlib.sha256(body).hexdigest()
     root = directory.resolve() / digest
-    day = datetime.fromisoformat(data["sources"]["BOOK"]["as_of"]).date()
+    day = (
+        datetime.fromisoformat(data["sources"]["BOOK"]["as_of"]).astimezone(UTC).date()
+    )
     info: Row = dict(request_sha256=digest, plan_present=(root / "plan.json").is_file())
     if not root.exists():
         return dict(info, status="unprepared")
+    _require_local(root / "request.txt")
     if (root / "request.txt").read_bytes() != body:
         raise ValueError("Request changed")
     claim = native_plan.load_claim(root / "research", day)
@@ -555,14 +603,15 @@ def run(data: Row, directory: Path, generate: bool = False) -> Row:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     _save(root / "packet.json", data)
     request = root / "request.txt"
-    if not request.exists():
-        with request.open("xb") as f:
-            f.write(body)
+    _require_local(request)
+    _immutable_write(request, body)
     if request.read_bytes() != body:
         raise ValueError("Request changed")
     if not generate:
         return {"request": str(request), "sha256": digest}
-    day = datetime.fromisoformat(data["sources"]["BOOK"]["as_of"]).date()
+    day = (
+        datetime.fromisoformat(data["sources"]["BOOK"]["as_of"]).astimezone(UTC).date()
+    )
     try:
         with _awake():
             answer = _generate(root / "research", day, digest, body)
@@ -587,8 +636,8 @@ def run(data: Row, directory: Path, generate: bool = False) -> Row:
     )
     _save(root / "plan.json", result)
     md_path = root / "plan.md"
-    if not md_path.exists():
-        md_path.write_text(render_markdown(result), encoding="utf-8")
+    _require_local(md_path)
+    _immutable_write(md_path, render_markdown(result).encode("utf-8"))
     return result
 
 
@@ -611,8 +660,13 @@ if __name__ == "__main__":
     inputs = json.loads(args.review.read_bytes())
     if args.suggest is not None:
         inputs = dict(inputs, suggestions=args.suggest)
-    if args.refresh and (
-        not args.receipts.exists() or not any(args.receipts.iterdir())
+    if (
+        args.refresh
+        and not args.status
+        and (
+            not args.receipts.exists()
+            or (args.receipts.is_dir() and not any(args.receipts.iterdir()))
+        )
     ):
         investigate(
             inputs["context"],

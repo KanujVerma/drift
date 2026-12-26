@@ -201,19 +201,103 @@ def test_hold_tolerance_and_clamping() -> None:
 
     data, answer = example()
     data["sources"]["BOOK"]["cash"] = "199.00"
+    data["sources"]["BOOK"]["nav"] = "1000.00"
     data["sources"]["BOOK"]["min_cash_pct"] = "0.00"
     answer["actions"][1] = dict(
         symbol="SPY",
         action="hold",
-        target_weight_pct="40.00",
+        target_weight_pct="50.00",
         reasoning="Hold SPY while buying ABC.",
         sources=["BOOK"],
         exit_trigger="Macro worsens sharply.",
         next_check="Next payroll report.",
     )
-    data["sources"]["BOOK"]["positions"]["SPY"]["current_weight_pct"] = "40.00"
     res = pp.reconcile_plan(data, json.dumps(answer))
     abc = next(r for r in res["before_after"] if r["symbol"] == "ABC")
     assert abc["target_shares"] == 1
     assert abc["clamped"] is True
     assert res["cash_after"] == "98.00"
+
+
+def test_rounded_cap_and_min_cash_floor_enforced() -> None:
+    data, answer = example()
+    data["sources"]["BOOK"]["cash"] = "1000.00"
+    data["sources"]["BOOK"]["nav"] = "1000.00"
+    data["sources"]["BOOK"]["min_cash_pct"] = "30.00"
+    data["sources"]["BOOK"]["holdings"] = {}
+    data["sources"]["BOOK"]["positions"]["ABC"]["price"] = "400.00"
+    data["sources"]["BOOK"]["positions"]["ABC"]["one_share_weight_pct"] = "40.00"
+    answer["actions"] = [
+        dict(
+            symbol="ABC",
+            action="buy",
+            target_weight_pct="25.00",
+            reasoning="Try buying one share that rounds past 25% cap.",
+            sources=["BOOK", "ABC.valuation"],
+            exit_trigger="Revenue slows sharply.",
+            next_check="Next quarterly report.",
+        )
+    ]
+    with pytest.raises(ValueError, match="Rounded weight"):
+        pp.reconcile_plan(data, json.dumps(answer))
+
+    data["sources"]["BOOK"]["positions"]["ABC"]["price"] = "240.00"
+    data["sources"]["BOOK"]["positions"]["ABC"]["one_share_weight_pct"] = "24.00"
+    data["sources"]["BOOK"]["cash"] = "500.00"
+    data["sources"]["BOOK"]["nav"] = "1000.00"
+    data["sources"]["BOOK"]["min_cash_pct"] = "30.00"
+    with pytest.raises(ValueError, match="min_cash_pct"):
+        pp.reconcile_plan(data, json.dumps(answer))
+
+
+def test_holding_tax_basis_resets_on_sell_and_ignores_future() -> None:
+    from datetime import date
+    from decimal import Decimal as D
+
+    inputs: Row = {
+        "context": {
+            "book": {
+                "holdings": [
+                    {
+                        "symbol": "XOM",
+                        "quantity": 6,
+                        "basis_status": "known",
+                        "cost_basis": "960.00",
+                    }
+                ]
+            },
+            "decisions": [
+                {
+                    "symbol": "XOM",
+                    "action": "buy",
+                    "status": "accepted",
+                    "sealed_at": "2024-01-01T15:00:00+00:00",
+                },
+                {
+                    "symbol": "XOM",
+                    "action": "sell",
+                    "status": "accepted",
+                    "sealed_at": "2026-11-01T15:00:00+00:00",
+                },
+                {
+                    "symbol": "XOM",
+                    "action": "buy",
+                    "status": "accepted",
+                    "sealed_at": "2026-12-10T15:00:00+00:00",
+                },
+                {
+                    "symbol": "XOM",
+                    "action": "buy",
+                    "status": "accepted",
+                    "sealed_at": "2027-01-05T15:00:00+00:00",
+                },
+            ],
+        }
+    }
+    basis = pp._holding_tax_basis(
+        inputs, {"holdings": {"XOM": 6}}, {"XOM": D("170")}, date(2026, 12, 24)
+    )["XOM"]
+    assert basis["opened_at"] == "2026-12-10"
+    assert basis["holding_days"] == 14
+    assert basis["tax_term"] == "short_term"
+    assert basis["unrealized_gain_per_share"] == "10.0000"

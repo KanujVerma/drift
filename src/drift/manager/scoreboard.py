@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -42,38 +42,57 @@ def _after_tax(cost: D, gross_exit: D, holding_days: int) -> tuple[D, D]:
     return gross_exit - tax, tax
 
 
-def _system_economics(run_dir: Path) -> Row:
+def _system_economics(run_dir: Path, entry_date: str) -> Row:
     research = run_dir / "research"
     if not research.is_dir():
         return {"status": "unavailable", "dollar_cost_usd": "unknown"}
-    turns = sorted(research.glob("plan-turn-*.json"))
-    comps = sorted(research.glob("plan-worker-completion-*.json"))
-    replies = sorted(research.glob("plan-reply-*.json"))
-    if not turns:
-        return {"status": "unavailable", "dollar_cost_usd": "unknown"}
-    claim = json.loads(turns[0].read_text())
+    turn_path = research / f"plan-turn-{entry_date}.json"
+    if not turn_path.is_file():
+        turns = sorted(research.glob("plan-turn-*.json"))
+        if len(turns) != 1:
+            return {"status": "unavailable", "dollar_cost_usd": "unknown"}
+        turn_path = turns[0]
+    suffix = turn_path.stem.removeprefix("plan-turn-")
+    comp_path = research / f"plan-worker-completion-{suffix}.json"
+    reply_path = research / f"plan-reply-{suffix}.json"
+
+    claim = json.loads(turn_path.read_text())
+    session_id = claim.get("session_id")
     before = (claim.get("usage_before") or {}).get("used_percent") or []
     out: Row = {
         "status": "recorded",
-        "model": "gpt-6.2-sol",
-        "effort": "xhigh",
+        "session_date": suffix,
         "claimed_at": claim.get("claimed_at"),
         "dollar_cost_usd": "unknown_included_subscription",
     }
-    if comps:
-        comp = json.loads(comps[0].read_text())
-        after = (comp.get("usage_after") or {}).get("used_percent") or []
-        if len(before) >= 1 and len(after) >= 1:
-            out["quota_5h_delta_pp"] = float(D(str(after[0])) - D(str(before[0])))
-        if len(before) >= 2 and len(after) >= 2:
-            out["quota_weekly_delta_pp"] = float(D(str(after[1])) - D(str(before[1])))
-    if replies:
-        rep = json.loads(replies[0].read_text())
-        out["trace_sha256"] = rep.get("trace_sha256")
-        if rep.get("started_at") and rep.get("completed_at"):
-            start = datetime.fromisoformat(rep["started_at"])
-            end = datetime.fromisoformat(rep["completed_at"])
-            out["duration_seconds"] = int((end - start).total_seconds())
+    if claim.get("worker"):
+        out["model"] = "gpt-6.2-sol"
+        out["effort"] = "xhigh"
+    if comp_path.is_file():
+        comp = json.loads(comp_path.read_text())
+        if session_id is None or comp.get("session_id") == session_id:
+            after = (comp.get("usage_after") or {}).get("used_percent") or []
+            if len(before) >= 1 and len(after) >= 1:
+                delta_5h = D(str(after[0])) - D(str(before[0]))
+                out["quota_5h_delta_pp"] = str(delta_5h)
+                if delta_5h < 0:
+                    out["quota_reset_detected"] = True
+            if len(before) >= 2 and len(after) >= 2:
+                delta_wk = D(str(after[1])) - D(str(before[1]))
+                out["quota_weekly_delta_pp"] = str(delta_wk)
+                if delta_wk < 0:
+                    out["quota_reset_detected"] = True
+    if reply_path.is_file():
+        rep = json.loads(reply_path.read_text())
+        rep_session = rep.get("session_id") or (rep.get("claim") or {}).get(
+            "session_id"
+        )
+        if session_id is None or rep_session == session_id:
+            out["trace_sha256"] = rep.get("trace_sha256")
+            if rep.get("started_at") and rep.get("completed_at"):
+                start = datetime.fromisoformat(rep["started_at"])
+                end = datetime.fromisoformat(rep["completed_at"])
+                out["duration_seconds"] = int((end - start).total_seconds())
     return out
 
 
@@ -82,6 +101,8 @@ def _target_date(
     entry_date: str,
     horizon: int,
 ) -> tuple[str | None, int | None]:
+    if horizon < 1:
+        raise ValueError("Horizon must be a positive integer")
     after = sorted(day for day in closes if day > entry_date)
     if len(after) < horizon:
         return None, None
@@ -129,22 +150,20 @@ def _trigger_checks(
     for sym, info in sorted(theses.items()):
         for cond in info.get("reassess_if") or []:
             kind = cond.get("kind", "narrative")
-            triggered: bool | None = None
-            if kind in {"price_below", "price_above"} and sym in target_closes:
-                px = D(str(target_closes[sym]))
-                thr = D(str(cond["threshold"]))
-                triggered = px < thr if kind == "price_below" else px > thr
+            status_label = "requires_fundamental_check"
+            if kind in {"price_below", "price_above"}:
+                if sym not in target_closes:
+                    status_label = "missing_price"
+                else:
+                    px = D(str(target_closes[sym]))
+                    thr = D(str(cond["threshold"]))
+                    triggered = px < thr if kind == "price_below" else px > thr
+                    status_label = "triggered" if triggered else "not_triggered"
             checks.append(
                 {
                     "symbol": sym,
                     "kind": kind,
-                    "status": (
-                        "requires_fundamental_check"
-                        if triggered is None
-                        else "triggered"
-                        if triggered
-                        else "not_triggered"
-                    ),
+                    "status": status_label,
                     "text": cond.get("text") or f"{kind} {cond.get('threshold')}",
                 }
             )
@@ -171,7 +190,9 @@ def grade_decision(
     packet = json.loads(packet_path.read_text()) if packet_path.is_file() else None
     closes: dict[str, dict[str, str]] = market["closes"]
     dividends: dict[str, dict[str, str]] = market.get("dividends") or {}
-    entry_date = data["price_time"][:10]
+    entry_date = (
+        datetime.fromisoformat(data["price_time"]).astimezone(UTC).date().isoformat()
+    )
     kind = "plan" if "before_after" in data else "memo"
     fee = D(str(((packet or {}).get("sources") or {}).get("BOOK", {}).get("fee", "1")))
     results: list[Row] = []
@@ -288,21 +309,17 @@ def grade_decision(
                 unch_val += D(int(r["current_shares"])) * (px_exit + div)
             prop_ret = ((prop_val / nav_before - 1) * 100).quantize(D(".01"))
             unch_ret = ((unch_val / nav_before - 1) * 100).quantize(D(".01"))
-            spy_ret, _ = _single_leg_return(
-                "SPY",
-                entry_date,
-                target,
-                holding_days,
-                closes,
-                dividends,
-                fee,
-                matched_notional=nav_before,
-            )
+            spy_entry = D(str(closes[entry_date]["SPY"]))
+            spy_exit = D(str(closes[target]["SPY"]))
+            spy_div = _dividends_between(dividends, "SPY", entry_date, target)
+            spy_val = (nav_before / spy_entry) * (spy_exit + spy_div)
+            spy_ret = ((spy_val / nav_before - 1) * 100).quantize(D(".01"))
             triggers = [(r["symbol"], r["exit_trigger"]) for r in rows]
             results.append(
                 {
                     "horizon_sessions": horizon,
                     "status": "graded",
+                    "basis": "mark_to_market_net_of_upfront_fees_and_stcg",
                     "entry_date": entry_date,
                     "target_date": target,
                     "holding_days": holding_days,
@@ -324,7 +341,7 @@ def grade_decision(
         "request_sha256": data["request_sha256"],
         "price_time": data["price_time"],
         "horizons": results,
-        "system_economics": _system_economics(run_dir),
+        "system_economics": _system_economics(run_dir, entry_date),
     }
 
 
@@ -332,49 +349,26 @@ def _collect_artifacts(paths: list[Path]) -> list[Path]:
     found: list[Path] = []
     for path in paths:
         if path.is_file():
-            found.append(path)
+            found.append(path.resolve())
         elif path.is_dir():
-            found.extend(sorted(path.rglob("memo.json")))
-            found.extend(sorted(path.rglob("plan.json")))
+            found.extend(p.resolve() for p in sorted(path.rglob("memo.json")))
+            found.extend(p.resolve() for p in sorted(path.rglob("plan.json")))
     return sorted(dict.fromkeys(found))
 
 
-def grade_directory(
-    paths: list[Path],
-    market: Row,
-    horizons: tuple[int, ...] = DEFAULT_HORIZONS,
-) -> Row:
-    artifacts = _collect_artifacts(paths)
-    items = [grade_decision(path, market, horizons) for path in artifacts]
-    graded = [h for item in items for h in item["horizons"] if h["status"] == "graded"]
-    pending = sum(
-        1 for item in items for h in item["horizons"] if h["status"] == "pending"
+def _bucket_summary(rows: list[Row], unique_artifacts: int) -> Row:
+    runner_rows = [h for h in rows if "selection_alpha_pp" in h]
+    win_cash = str(
+        (
+            D(sum(1 for h in rows if D(h["excess_vs_cash_pp"]) > 0))
+            * 100
+            / D(len(rows))
+        ).quantize(D(".01"))
     )
-    missing = sum(
-        1 for item in items for h in item["horizons"] if h["status"] == "missing_price"
-    )
-    runner_rows = [h for h in graded if "selection_alpha_pp" in h]
-    win_cash = (
-        str(
-            (
-                D(sum(1 for h in graded if D(h["excess_vs_cash_pp"]) > 0))
-                * 100
-                / D(len(graded))
-            ).quantize(D(".01"))
-        )
-        if graded
-        else None
-    )
-    win_spy = (
-        str(
-            (
-                D(sum(1 for h in graded if D(h["excess_vs_spy_pp"]) > 0))
-                * 100
-                / D(len(graded))
-            ).quantize(D(".01"))
-        )
-        if graded
-        else None
+    win_spy = str(
+        (
+            D(sum(1 for h in rows if D(h["excess_vs_spy_pp"]) > 0)) * 100 / D(len(rows))
+        ).quantize(D(".01"))
     )
     win_runner = (
         str(
@@ -387,48 +381,91 @@ def grade_directory(
         if runner_rows
         else None
     )
-    avg_excess_spy = (
-        str(
-            (
-                sum((D(h["excess_vs_spy_pp"]) for h in graded), D(0)) / D(len(graded))
-            ).quantize(D(".01"))
+    avg_excess_spy = str(
+        (sum((D(h["excess_vs_spy_pp"]) for h in rows), D(0)) / D(len(rows))).quantize(
+            D(".01")
         )
-        if graded
-        else None
     )
-    total_tax = sum((D(h["estimated_tax_usd"]) for h in graded), D("0.00"))
+    total_tax = sum((D(h["estimated_tax_usd"]) for h in rows), D("0.00"))
+    return {
+        "unique_decisions": unique_artifacts,
+        "graded_count": len(rows),
+        "win_rate_vs_cash_pct": win_cash,
+        "win_rate_vs_spy_pct": win_spy,
+        "win_rate_vs_runner_up_pct": win_runner,
+        "avg_excess_vs_spy_pp": avg_excess_spy,
+        "total_estimated_tax_usd": str(total_tax.quantize(D(".01"))),
+        "low_sample_warning": unique_artifacts < 20,
+    }
+
+
+def grade_directory(
+    paths: list[Path],
+    market: Row,
+    horizons: tuple[int, ...] = DEFAULT_HORIZONS,
+) -> Row:
+    artifacts = _collect_artifacts(paths)
+    items = [grade_decision(path, market, horizons) for path in artifacts]
+    grouped: dict[str, list[tuple[str, Row]]] = {}
+    pending = 0
+    missing = 0
+    graded_total = 0
+    for item in items:
+        for h in item["horizons"]:
+            if h["status"] == "graded":
+                graded_total += 1
+                key = f"{item['kind']}:{h['horizon_sessions']}"
+                grouped.setdefault(key, []).append((item["request_sha256"], h))
+            elif h["status"] == "pending":
+                pending += 1
+            elif h["status"] == "missing_price":
+                missing += 1
+
+    by_bucket = {
+        key: _bucket_summary(
+            [row for _, row in entries],
+            len({sha for sha, _ in entries}),
+        )
+        for key, entries in sorted(grouped.items())
+    }
     econ = [
         item["system_economics"]
         for item in items
         if item["system_economics"]["status"] == "recorded"
     ]
+    total_5h = sum(
+        (D(str(e["quota_5h_delta_pp"])) for e in econ if "quota_5h_delta_pp" in e),
+        D("0"),
+    )
+    total_wk = sum(
+        (
+            D(str(e["quota_weekly_delta_pp"]))
+            for e in econ
+            if "quota_weekly_delta_pp" in e
+        ),
+        D("0"),
+    )
     return {
         "summary": {
             "artifacts_count": len(items),
-            "graded_horizons": len(graded),
+            "graded_horizons": graded_total,
             "pending_horizons": pending,
             "missing_price_horizons": missing,
-            "win_rate_vs_cash_pct": win_cash,
-            "win_rate_vs_spy_pct": win_spy,
-            "win_rate_vs_runner_up_pct": win_runner,
-            "avg_excess_vs_spy_pp": avg_excess_spy,
-            "total_estimated_tax_usd": str(total_tax.quantize(D(".01"))),
-            "low_sample_warning": len(graded) < 20,
+            "by_kind_and_horizon": by_bucket,
+            "low_sample_warning": len(items) < 20,
             "note": (
-                "Illustrative after-tax, fee-adjusted tracking. "
-                "Sample size under 20 graded observations cannot prove an edge."
-                if len(graded) < 20
-                else "Illustrative after-tax, fee-adjusted tracking."
+                "Metrics are grouped by artifact kind and horizon so overlapping "
+                "horizons and methodologies are never pooled. Sample size under "
+                "20 unique decisions cannot prove an edge."
+                if len(items) < 20
+                else "Metrics are grouped by artifact kind and horizon."
             ),
         },
         "system_economics_summary": {
             "recorded_runs": len(econ),
-            "total_quota_5h_delta_pp": sum(
-                e.get("quota_5h_delta_pp", 0.0) for e in econ
-            ),
-            "total_quota_weekly_delta_pp": sum(
-                e.get("quota_weekly_delta_pp", 0.0) for e in econ
-            ),
+            "total_quota_5h_delta_pp": str(total_5h),
+            "total_quota_weekly_delta_pp": str(total_wk),
+            "quota_reset_detected": any(e.get("quota_reset_detected") for e in econ),
             "dollar_cost_usd": "unknown_included_subscription",
         },
         "decisions": items,

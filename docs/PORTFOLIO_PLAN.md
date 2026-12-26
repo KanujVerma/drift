@@ -16,6 +16,8 @@ python -m drift.manager.portfolio_plan \
   --generate
 ```
 
+- Passing an out-of-mandate ticker like `--suggest NVDA` emits an escalation gap without researching outside the mandate.
+
 - `--refresh` auto-collects SEC receipts if `--receipts` does not exist yet or is empty.
 - Omit `--generate` to prepare `packet.json` and `request.txt` offline without invoking a model.
 - Pass `--status` to inspect an existing claim without starting a new turn.
