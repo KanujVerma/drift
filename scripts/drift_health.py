@@ -69,6 +69,7 @@ def receipt(home: Path, session: str, day: date) -> str:
                     return "citation"
                 if (
                     "NYSE calendar" in output
+                    or "Alpaca calendar" in output
                     or "verified NYSE session" in output
                     or "unsupported calendar source" in output
                 ):

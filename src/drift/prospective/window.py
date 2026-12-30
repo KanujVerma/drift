@@ -255,7 +255,7 @@ class _CalendarHTML(HTMLParser):
     def _flush_list_item(self) -> None:
         text = " ".join("".join(self.list_items[-1]).split())
         self.list_items[-1].clear()
-        if text:
+        if text and text.strip("*"):
             self.paragraphs.append(text)
 
     def _record_hours_text(self, tag: str) -> None:
@@ -947,8 +947,10 @@ def verify_current_window(
     current: NYSECalendar | None = None
     try:
         today = received.astimezone(NY).date()
-        required_years = frozenset(
-            day.year for day in configured.all_dates if day >= today
+        required_years = (
+            None
+            if require_nyse_html
+            else frozenset(day.year for day in configured.all_dates if day >= today)
         )
         # Require current source evidence while preserving historical window replay.
         current = parse_nyse_calendar(
@@ -961,7 +963,8 @@ def verify_current_window(
                     day += timedelta(days=1)
                     continue
                 rolled_off = (
-                    day.year < current.years[0]
+                    not require_nyse_html
+                    and day.year < current.years[0]
                     and not any(
                         h >= today and h.year == day.year
                         for h in configured.calendar.holidays

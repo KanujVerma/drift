@@ -1210,6 +1210,10 @@ def test_alpaca_malformed_and_edge_cases_fail_closed_without_fallback(
     monkeypatch.setattr(
         window, "_fetch_nyse", lambda: (_nyse_2027_rollover_html(), later)
     )
+    with pytest.raises(ValueError, match="weekday"):
+        window.verify_current_window(tmp_path, require_nyse_html=True)
+
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), later))
     nyse_cal, _, _ = window.verify_current_window(tmp_path, require_nyse_html=True)
     assert nyse_cal.is_session(date(2026, 12, 30)) is True
     assert bound.dates[0] == date(2026, 12, 3)
@@ -1255,6 +1259,14 @@ def test_nyse_mixed_li_notice_and_rolled_off_year_holiday_fail_closed(
     )
     with pytest.raises(ValueError, match="closure notice"):
         window.parse_nyse_calendar(mixed, required_years=frozenset({2026, 2027}))
+
+    bare_sup = _nyse_2027_rollover_html().replace(
+        b"<li>Overnight resumes after Good Friday.</li>",
+        b"<li><sup>5</sup><p>Overnight resumes.</p></li>",
+    )
+    assert window.parse_nyse_calendar(
+        bare_sup, required_years=frozenset({2026, 2027})
+    ).is_session(date(2027, 1, 4))
 
     corrupted_future = _nyse_2027_rollover_html().replace(
         b"Monday, May 29", b"Monday, February 30"

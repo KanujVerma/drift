@@ -72,6 +72,11 @@ def sample(now: datetime = NOW, morning: str = "startup") -> dict[str, Any]:
             "Exchange calendar verification failed",
         ),
         (
+            "Alpaca calendar redirected outside its authorized origin",
+            "calendar",
+            "Exchange calendar verification failed",
+        ),
+        (
             "unsupported calendar source",
             "calendar",
             "Exchange calendar verification failed",
