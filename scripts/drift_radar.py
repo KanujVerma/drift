@@ -30,6 +30,8 @@ STATUS = {
     "deferred": "deferred",
     "startup": "planner instructions changed",
     "citation": "citation rejected",
+    "calendar": "calendar check failed",
+    "input_limit": "planner input too large",
     "unsealed": "no sealed decision",
     "unmarked": "closing value unverified",
     "late": "run overdue",
@@ -83,6 +85,8 @@ PROBLEMS = {
         "The planner’s instructions changed. No decision was recorded."
     ),
     "citation rejected": "Drift rejected a plan that cited the wrong holding.",
+    "calendar check failed": "Exchange calendar verification failed.",
+    "planner input too large": "Planner input exceeded Codex’s 1 MB limit.",
     "no sealed decision": "Drift finished without recording a decision.",
     "closing value unverified": "Drift couldn’t verify the closing value.",
     "dispatch missing": "The expected run hasn’t started.",

@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
 NYSE_URL = "https://www.nyse.com/trade/hours-calendars"
+ALPACA_CALENDAR_URL = "https://paper-api.alpaca.markets/v2/calendar"
 PILOT_VERSION = "0.6"
 _MONTHS = {
     name: index
@@ -78,7 +79,7 @@ _WEEKDAYS = (
 )
 _HOLIDAYS = frozenset(
     {
-        "New Year’s Day",
+        "New Year's Day",
         "Martin Luther King, Jr. Day",
         "Washington's Birthday",
         "Good Friday",
@@ -94,12 +95,22 @@ _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _HOURS_PARTIAL = ("data-partial", "/partial/trade/trading-hours")
 
 
+def _normalize_text(text: str) -> str:
+    return text.replace("\u2019", "'")
+
+
+class _CalendarSourceUnavailable(Exception):
+    """Raised when a calendar source cannot be reached or lacks credentials."""
+
+
 class _CalendarHTML(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.row: list[str] | None = None
         self.cell: list[str] | None = None
         self.paragraph: list[str] | None = None
+        self.list_item: list[str] | None = None
+        self.li_has_paragraph = False
         self.superscript: list[str] | None = None
         self.in_style = False
         self.rows: list[list[str]] = []
@@ -163,6 +174,11 @@ class _CalendarHTML(HTMLParser):
             self.cell = []
         if tag == "p":
             self.paragraph = []
+            if self.list_item is not None:
+                self.li_has_paragraph = True
+        elif tag == "li":
+            self.list_item = []
+            self.li_has_paragraph = False
 
     def handle_data(self, data: str) -> None:
         if self.after_nyse_button and data.strip():
@@ -176,6 +192,8 @@ class _CalendarHTML(HTMLParser):
             self.cell.append(data)
         if self.paragraph is not None:
             self.paragraph.append(data)
+        if self.list_item is not None:
+            self.list_item.append(data)
         if self.hours_tag is not None:
             self.hours_text.append(data)
 
@@ -190,7 +208,7 @@ class _CalendarHTML(HTMLParser):
             if re.fullmatch(r"[1-8]", label):
                 label = "*" * int(label)
             self.handle_data(label + " ")
-        if tag in {"th", "td", "p"} and self.superscript is not None:
+        if tag in {"th", "td", "p", "li"} and self.superscript is not None:
             raise ValueError("NYSE calendar contains an unclosed footnote")
         if tag in {"th", "td"} and self.cell is not None and self.row is not None:
             self.row.append(" ".join("".join(self.cell).split()))
@@ -203,6 +221,13 @@ class _CalendarHTML(HTMLParser):
         if tag == "p" and self.paragraph is not None:
             self.paragraphs.append(" ".join("".join(self.paragraph).split()))
             self.paragraph = None
+        elif tag == "li" and self.list_item is not None:
+            if not self.li_has_paragraph:
+                text = " ".join("".join(self.list_item).split())
+                if text:
+                    self.paragraphs.append(text)
+            self.list_item = None
+            self.li_has_paragraph = False
         if tag == self.hours_tag:
             self._record_hours_text(tag)
             self.hours_tag = None
@@ -326,7 +351,10 @@ def _early_close_dates(paragraphs: list[str], years: tuple[int, ...]) -> set[dat
 
 
 def parse_nyse_calendar(
-    body: bytes, *, require_core_hours: bool = False
+    body: bytes,
+    *,
+    require_core_hours: bool = False,
+    required_years: frozenset[int] | None = None,
 ) -> NYSECalendar:
     """Parse the official holiday table; refuse incomplete or unfamiliar layouts."""
     parser = _CalendarHTML()
@@ -342,7 +370,6 @@ def parse_nyse_calendar(
     if len(headers) != 1:
         raise ValueError("NYSE holiday table is missing or ambiguous")
     header = parser.rows[headers[0]]
-    numbered_footnotes = header[0] == "Holiday*"
     try:
         years = tuple(int(value) for value in header[1:])
     except ValueError as error:
@@ -353,44 +380,79 @@ def parse_nyse_calendar(
     for row in parser.rows[headers[0] + 1 :]:
         if not row:
             break
-        if row[0] not in _HOLIDAYS:
+        norm_name = _normalize_text(row[0])
+        if norm_name not in _HOLIDAYS:
             raise ValueError("NYSE holiday table contains an unrecognized row")
-        if row[0] in rows or len(row) != len(years) + 1:
+        if norm_name in rows or len(row) != len(years) + 1:
             raise ValueError("NYSE holiday rows are ambiguous")
-        rows[row[0]] = row[1:]
+        rows[norm_name] = row[1:]
     if set(rows) != _HOLIDAYS:
         raise ValueError("NYSE holiday table is incomplete")
+    valid_years: list[int] = []
     holidays: set[date] = set()
-    thanksgiving: dict[int, date] = {}
     expected_early: set[date] = set()
-    for name, values in rows.items():
-        for year, cell in zip(years, values, strict=True):
+    for index, year in enumerate(years):
+        year_holidays: set[date] = set()
+        year_expected_early: set[date] = set()
+        skip_year = False
+        for norm_name, values in rows.items():
+            cell = values[index]
             match = _DATE.match(cell)
             if match is None:
                 if (
-                    name == "New Year’s Day"
+                    norm_name == "New Year's Day"
                     and date(year, 1, 1).weekday() == 5
-                    and cell in {"—", "—*", "—**"}
+                    and cell in {"—", "—*", "—**", "--", "--*", "--**"}
                 ):
                     continue
                 raise ValueError("NYSE holiday date is missing")
-            marker = cell[match.end() :].removesuffix(f" ({name} observed)")
+            suffix = cell[match.end() :].strip()
+            norm_suffix = _normalize_text(suffix)
+            observed = f"({norm_name} observed)"
+            if norm_suffix.endswith(observed):
+                marker = suffix[: -len(observed)].strip()
+            else:
+                marker = suffix
             if marker.strip("*"):
                 raise ValueError("NYSE holiday date has an unrecognized suffix")
-            value = _published_date(match, year)
-            if value in holidays:
+            try:
+                value = _published_date(match, year)
+            except ValueError:
+                if required_years is not None and year not in required_years:
+                    skip_year = True
+                    break
+                raise
+            if value in year_holidays or value in holidays:
                 raise ValueError("NYSE holiday dates are duplicated")
-            holidays.add(value)
-            if name == "Thanksgiving Day":
-                thanksgiving[year] = value
-            # Note 8 in the redesigned table describes late and overnight trading.
-            late_trading_only = numbered_footnotes and marker == "********"
-            if name == "Christmas Day" and "****" in marker and not late_trading_only:
-                expected_early.add(value - timedelta(days=1))
-            if name == "Independence Day" and "**" in marker:
-                expected_early.add(value - timedelta(days=1))
-    early = _early_close_dates(parser.paragraphs, years)
-    expected_early.update(value + timedelta(days=1) for value in thanksgiving.values())
+            year_holidays.add(value)
+            if norm_name == "Thanksgiving Day":
+                year_expected_early.add(value + timedelta(days=1))
+            elif (
+                norm_name == "Christmas Day"
+                and marker
+                and value.day == 25
+                and (value - timedelta(days=1)).weekday() < 5
+            ):
+                year_expected_early.add(value - timedelta(days=1))
+            elif (
+                norm_name == "Independence Day"
+                and marker
+                and value.day == 4
+                and (value - timedelta(days=1)).weekday() < 5
+            ):
+                year_expected_early.add(value - timedelta(days=1))
+        if not skip_year:
+            valid_years.append(year)
+            holidays.update(year_holidays)
+            expected_early.update(year_expected_early)
+    if not valid_years:
+        raise ValueError("NYSE calendar years are incomplete")
+    valid_year_set = set(valid_years)
+    early = {
+        day
+        for day in _early_close_dates(parser.paragraphs, years)
+        if day.year in valid_year_set
+    }
     if not expected_early.issubset(early):
         raise ValueError("NYSE early-close dates are incomplete")
     if early & holidays or any(day.weekday() >= 5 for day in early):
@@ -398,7 +460,9 @@ def parse_nyse_calendar(
     if require_core_hours:
         _validate_nyse_core_hours(parser)
     return NYSECalendar(
-        years=years, holidays=tuple(sorted(holidays)), early_closes=tuple(sorted(early))
+        years=tuple(valid_years),
+        holidays=tuple(sorted(holidays)),
+        early_closes=tuple(sorted(early)),
     )
 
 
@@ -523,6 +587,83 @@ def _fetch_nyse() -> tuple[bytes, datetime]:
     if len(body) > 5_000_000:
         raise ValueError("NYSE calendar response is too large")
     return body, received_at
+
+
+def _fetch_alpaca_calendar(start: date, end: date) -> tuple[bytes, datetime]:
+    from drift.historical.sources import _dotenv, credential_names
+    from drift.prospective.collect import USER_AGENT
+
+    names = credential_names()
+    if names is None:
+        raise ValueError("Alpaca calendar credentials are unavailable")
+    env = dict(os.environ)
+    env.update(_dotenv(Path(".env")))
+    query = urllib.parse.urlencode({"start": start.isoformat(), "end": end.isoformat()})
+    request = urllib.request.Request(
+        f"{ALPACA_CALENDAR_URL}?{query}",
+        headers={
+            "APCA-API-KEY-ID": env[names[0]],
+            "APCA-API-SECRET-KEY": env[names[1]],
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        final_url = urllib.parse.urlsplit(response.geturl())
+        if (
+            final_url.scheme != "https"
+            or final_url.hostname != "paper-api.alpaca.markets"
+        ):
+            raise ValueError("Alpaca calendar redirected outside its authorized origin")
+        body = response.read(5_000_001)
+    received_at = _clock()
+    if len(body) > 5_000_000:
+        raise ValueError("Alpaca calendar response is too large")
+    return body, received_at
+
+
+def parse_alpaca_calendar(body: bytes, *, start: date, end: date) -> NYSECalendar:
+    """Parse Alpaca's structured trading calendar strictly."""
+    if start > end:
+        raise ValueError("Alpaca calendar range is invalid")
+    try:
+        payload = json.loads(body.decode("utf-8", errors="strict"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("Alpaca calendar response is not valid JSON") from error
+    if not isinstance(payload, list) or not payload:
+        raise ValueError("Alpaca calendar response is empty or invalid")
+    session_days: set[date] = set()
+    early_closes: set[date] = set()
+    for item in payload:
+        if not isinstance(item, dict):
+            raise ValueError("Alpaca calendar entry is invalid")
+        raw_date = item.get("date")
+        if not isinstance(raw_date, str):
+            raise ValueError("Alpaca calendar entry date is missing")
+        day = date.fromisoformat(raw_date)
+        if not start <= day <= end:
+            raise ValueError("Alpaca calendar entry is outside the requested range")
+        if day in session_days:
+            raise ValueError("Alpaca calendar response contains duplicate dates")
+        if item.get("open") != "09:30":
+            raise ValueError("Alpaca calendar open hours changed")
+        close_time = item.get("close")
+        if close_time == "13:00":
+            early_closes.add(day)
+        elif close_time != "16:00":
+            raise ValueError("Alpaca calendar close hours changed")
+        session_days.add(day)
+    holidays: list[date] = []
+    cursor = start
+    while cursor <= end:
+        if cursor.weekday() < 5 and cursor not in session_days:
+            holidays.append(cursor)
+        cursor += timedelta(days=1)
+    return NYSECalendar(
+        years=tuple(range(start.year, end.year + 1)),
+        holidays=tuple(holidays),
+        early_closes=tuple(sorted(early_closes)),
+    )
 
 
 def _immutable_write(path: Path, body: bytes) -> bool:
@@ -655,11 +796,90 @@ def configure_window(
         return recovered
 
 
+def _verify_alpaca_window(
+    state: Path, configured: ProspectiveWindow
+) -> tuple[NYSECalendar, str, datetime]:
+    start = configured.dates[0]
+    end = date(configured.all_dates[-1].year, 12, 31)
+    try:
+        source, received = _fetch_alpaca_calendar(start, end)
+    except (OSError, ValueError) as error:
+        observed = _clock().astimezone(UTC)
+        checks = state / "calendar-checks"
+        checks.mkdir(parents=True, exist_ok=True)
+        stamp = observed.strftime("%Y%m%dT%H%M%S.%fZ")
+        failure_record = {
+            "pilot_version": PILOT_VERSION,
+            "source_url": ALPACA_CALENDAR_URL,
+            "failure_observed_at": observed.isoformat(),
+            "window_binding": configured.binding,
+            "status": "unavailable",
+            "reason": type(error).__name__,
+        }
+        _immutable_write(
+            checks / f"{stamp}-alpaca-unavailable.json",
+            (json.dumps(failure_record, indent=2, sort_keys=True) + "\n").encode(),
+        )
+        raise _CalendarSourceUnavailable("Alpaca calendar unavailable") from error
+    if received.tzinfo is None or received > _clock():
+        raise ValueError("NYSE calendar receipt is invalid")
+    digest = hashlib.sha256(source).hexdigest()
+    _immutable_write(state / f"alpaca-calendar-{digest}.json", source)
+    reason: str | None = None
+    current: NYSECalendar | None = None
+    try:
+        current = parse_alpaca_calendar(source, start=start, end=end)
+        day = configured.dates[0]
+        while day <= configured.all_dates[-1]:
+            old_session = configured.calendar.is_session(day)
+            new_session = current.is_session(day)
+            if old_session != new_session or (
+                old_session
+                and (
+                    configured.calendar.open(day) != current.open(day)
+                    or configured.calendar.close(day) != current.close(day)
+                )
+            ):
+                reason = f"NYSE calendar changed for {day.isoformat()}"
+                break
+            day += timedelta(days=1)
+    except (UnicodeError, ValueError) as error:
+        reason = f"NYSE calendar could not be verified: {error}"
+    checks = state / "calendar-checks"
+    checks.mkdir(parents=True, exist_ok=True)
+    stamp = received.astimezone(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    record = {
+        "pilot_version": PILOT_VERSION,
+        "source_url": ALPACA_CALENDAR_URL,
+        "source_received_at": received.astimezone(UTC).isoformat(),
+        "source_sha256": digest,
+        "window_binding": configured.binding,
+        "status": "compatible" if reason is None else "refused",
+        "reason": reason,
+    }
+    _immutable_write(
+        checks / f"{stamp}-{digest}.json",
+        (json.dumps(record, indent=2, sort_keys=True) + "\n").encode(),
+    )
+    if reason is not None:
+        raise ValueError(reason)
+    assert current is not None
+    return current, digest, received
+
+
 def verify_current_window(state: Path) -> tuple[NYSECalendar, str, datetime]:
     """Recheck remaining sessions and retain the source response before use."""
     configured = active_window() or load_window(state)
     if configured is None:
         raise ValueError("prospective window is not configured")
+    mode = os.environ.get("DRIFT_CALENDAR_SOURCE", "nyse").strip().lower()
+    if mode not in {"nyse", "alpaca"}:
+        raise ValueError("unsupported calendar source")
+    if mode == "alpaca":
+        try:
+            return _verify_alpaca_window(state, configured)
+        except _CalendarSourceUnavailable:
+            pass
     try:
         source, received = _fetch_nyse()
     except (OSError, ValueError) as error:
@@ -685,15 +905,38 @@ def verify_current_window(state: Path) -> tuple[NYSECalendar, str, datetime]:
     digest = hashlib.sha256(source).hexdigest()
     _immutable_write(state / f"nyse-calendar-{digest}.html", source)
     reason: str | None = None
+    carried_years: set[int] = set()
+    current: NYSECalendar | None = None
     try:
-        # Require current source evidence while preserving historical window replay.
-        current = parse_nyse_calendar(source, require_core_hours=True)
         today = received.astimezone(NY).date()
+        required_years = frozenset(
+            day.year for day in configured.all_dates if day >= today
+        )
+        # Require current source evidence while preserving historical window replay.
+        current = parse_nyse_calendar(
+            source, require_core_hours=True, required_years=required_years
+        )
         day = configured.dates[0]
         while day <= configured.all_dates[-1]:
-            if day.year not in current.years and day < today:
-                day += timedelta(days=1)
-                continue
+            if day.year not in current.years:
+                if day < today:
+                    day += timedelta(days=1)
+                    continue
+                rolled_off = (
+                    day.year < current.years[0]
+                    and not any(
+                        h >= today and h.year == day.year
+                        for h in configured.calendar.holidays
+                    )
+                    and not any(
+                        e >= today and e.year == day.year
+                        for e in configured.calendar.early_closes
+                    )
+                )
+                if rolled_off:
+                    carried_years.add(day.year)
+                    day += timedelta(days=1)
+                    continue
             old_session = configured.calendar.is_session(day)
             new_session = current.is_session(day)
             if old_session != new_session or (
@@ -726,4 +969,29 @@ def verify_current_window(state: Path) -> tuple[NYSECalendar, str, datetime]:
     )
     if reason is not None:
         raise ValueError(reason)
+    assert current is not None
+    if carried_years:
+        current = NYSECalendar(
+            years=tuple(sorted(set(current.years) | carried_years)),
+            holidays=tuple(
+                sorted(
+                    set(current.holidays)
+                    | {
+                        h
+                        for h in configured.calendar.holidays
+                        if h.year in carried_years
+                    }
+                )
+            ),
+            early_closes=tuple(
+                sorted(
+                    set(current.early_closes)
+                    | {
+                        e
+                        for e in configured.calendar.early_closes
+                        if e.year in carried_years
+                    }
+                )
+            ),
+        )
     return current, digest, received

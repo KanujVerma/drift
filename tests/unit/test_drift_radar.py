@@ -37,15 +37,34 @@ def sample(now: datetime = NOW, morning: str = "startup") -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ("line", "code"),
+    ("line", "code", "needle"),
     [
-        ("native planner bootstrap instructions changed", "startup"),
-        ("action cites evidence outside its symbol in the saved review", "citation"),
-        ("private information", "failed"),
+        (
+            "native planner bootstrap instructions changed",
+            "startup",
+            "instructions changed",
+        ),
+        (
+            "action cites evidence outside its symbol in the saved review",
+            "citation",
+            "cited the wrong holding",
+        ),
+        (
+            "NYSE calendar could not be verified: unrecognized row",
+            "calendar",
+            "Exchange calendar verification failed",
+        ),
+        (
+            "planner input too large before claim: 1100000 > 1048576",
+            "input_limit",
+            "exceeded Codex’s 1 MB limit",
+        ),
+        ("turn/start: Codex RPC error -32602", "input_limit", "1 MB limit"),
+        ("private information", "failed", "The run failed."),
     ],
 )
 def test_completed_t3_turn_cannot_clear_refusal(
-    tmp_path: Path, line: str, code: str
+    tmp_path: Path, line: str, code: str, needle: str
 ) -> None:
     session = str(uuid4())
     folder = tmp_path / ".codex/sessions/2026/12/15"
@@ -65,7 +84,7 @@ def test_completed_t3_turn_cannot_clear_refusal(
         == code
     )
     _, msg = radar.update(sample(morning=result), {}, NOW)
-    assert msg.startswith("🔴") and line not in msg
+    assert msg.startswith("🔴") and line not in msg and needle in msg
     assert "Morning was successful" not in msg
 
 

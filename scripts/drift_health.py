@@ -67,6 +67,14 @@ def receipt(home: Path, session: str, day: date) -> str:
                     return "startup"
                 if "action cites evidence outside its symbol" in output:
                     return "citation"
+                if "NYSE calendar" in output:
+                    return "calendar"
+                if (
+                    "planner input too large" in output
+                    or "code -32602" in output
+                    or "Codex RPC error -32602" in output
+                ):
+                    return "input_limit"
                 return "failed"
             if "Timer verified. Drift operation failed" in output:
                 return "failed"
@@ -89,7 +97,14 @@ def outcome(
         return "late" if elapsed >= timedelta(minutes=limit) else "running"
     if run != "completed":
         return "failed"
-    if result in {"failed", "startup", "citation", "deferred"}:
+    if result in {
+        "failed",
+        "startup",
+        "citation",
+        "calendar",
+        "input_limit",
+        "deferred",
+    }:
         return result
     if not evidence:
         return "unsealed" if phase == "morning" else "unmarked"

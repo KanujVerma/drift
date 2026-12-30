@@ -913,3 +913,228 @@ def test_submission_refuses_changed_calendar_before_reading_proposals(
         _run(
             Namespace(command="submit", role="observation", state=tmp_path, proposal=[])
         )
+
+
+def _nyse_2027_rollover_html() -> bytes:
+    rows = [
+        ("New Year's Day", "Friday, January 1", "--**", "Monday, January 1"),
+        (
+            "Martin Luther King, Jr. Day",
+            "Monday, January 18",
+            "Monday, January 17",
+            "Monday, January 15",
+        ),
+        (
+            "Washington's Birthday",
+            "Monday, February 15",
+            "Monday, February 21",
+            "Monday, February 19",
+        ),
+        (
+            "Good Friday",
+            "Friday, March 26***",
+            "Friday, April 14***",
+            "Friday, March 30***",
+        ),
+        (
+            "Memorial Day",
+            "Monday, May 31",
+            "Monday, May 29",
+            "Monday, May 28",
+        ),
+        (
+            "Juneteenth National Independence Day",
+            "Friday, June 18**** (Juneteenth National Independence Day observed)",
+            "Monday, June 19**** (Juneteenth National Independence Day observed)",
+            "Tuesday, June 19 **** (Juneteenth National Independence Day observed)",
+        ),
+        (
+            "Independence Day",
+            "Monday, July 5(Independence Day observed)",
+            "Tuesday, July 5***** (Independence Day observed)",
+            "Wednesday, July 5***** (Independence Day observed)",
+        ),
+        (
+            "Labor Day",
+            "Monday, September 6",
+            "Monday, September 4",
+            "Monday, September 3",
+        ),
+        (
+            "Thanksgiving Day",
+            "Thursday, November 25******",
+            "Thursday, November 23******",
+            "Thursday, November 22******",
+        ),
+        (
+            "Christmas Day",
+            "Friday, December 24******* (Christmas Day observed)",
+            "Monday, December 25",
+            "Tuesday, December 25********",
+        ),
+    ]
+    table = (
+        "<table><tr><th><p>Holiday<sup>1</sup></p></th>"
+        "<th>2027</th><th>2028</th><th>2029</th></tr>"
+    )
+    table += "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows
+    )
+    table += "</table>"
+    footnotes = (
+        "<ol>"
+        "<li>NYSE Arca Equities operates an Overnight Trading Session.</li>"
+        "<li>Because the holiday falls on Saturday, January 1, 2028, "
+        "no New Year’s Day holiday is observed.</li>"
+        "<li>Overnight resumes after Good Friday.</li>"
+        "<li>Overnight resumes after Juneteenth.</li>"
+        "<li>Each market will close early at 1:00 p.m. "
+        "(1:15 p.m. for eligible options) on Monday, July 3, 2028, "
+        "and Tuesday, July 3, 2029.</li>"
+        "<li>Each market will close early at 1:00 p.m. "
+        "(1:15 p.m. for eligible options) on Friday, November 26, 2027, "
+        "November 24, 2028, and November 23, 2029, respectively "
+        "(the day after Thanksgiving).</li>"
+        "<li>Overnight resumes after Christmas.</li>"
+        "<li>Each market will close early at 1:00 p.m. "
+        "(1:15 p.m. for eligible options) on Monday, December 24, 2029.</li>"
+        "</ol>"
+    )
+    hours = _tabbed_nyse_html().partition(b"<div data-partial=")[2]
+    return (table + footnotes).encode() + b"<div data-partial=" + hours
+
+
+def test_nyse_parser_still_refuses_weekday_typos_without_required_years() -> None:
+    from drift.prospective.window import parse_nyse_calendar
+
+    with pytest.raises(ValueError, match="weekday"):
+        parse_nyse_calendar(_nyse_2027_rollover_html(), require_core_hours=True)
+
+
+def test_verify_current_window_handles_nyse_year_rollover_and_closure_notices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective import window
+
+    initial = datetime(2026, 12, 2, 22, tzinfo=UTC)
+    monkeypatch.delenv("DRIFT_CALENDAR_SOURCE", raising=False)
+    monkeypatch.setattr(window, "_clock", lambda: initial)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), initial))
+    bound = window.configure_window(tmp_path, requested_start=date(2026, 12, 3))
+    assert bound.dates[0] == date(2026, 12, 3)
+    assert bound.all_dates[-1] == date(2027, 1, 8)
+
+    later = datetime(2026, 12, 29, 21, 45, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: later)
+    monkeypatch.setattr(
+        window, "_fetch_nyse", lambda: (_nyse_2027_rollover_html(), later)
+    )
+    calendar, _digest, _received = window.verify_current_window(tmp_path)
+    assert calendar.is_session(date(2026, 12, 30)) is True
+    assert calendar.close(date(2026, 12, 30)) == datetime(2026, 12, 30, 21, tzinfo=UTC)
+    assert calendar.is_session(date(2027, 1, 1)) is False
+    assert calendar.is_session(date(2027, 1, 8)) is True
+
+    emergency = _nyse_2027_rollover_html() + (
+        b"<p>NYSE will be closed Wednesday, December 30, 2026.</p>"
+    )
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (emergency, later))
+    with pytest.raises(ValueError, match="closure notice"):
+        window.verify_current_window(tmp_path)
+
+
+def _alpaca_calendar_payload(
+    calendar: config.NYSECalendar,
+    start: date,
+    end: date,
+    *,
+    drop: frozenset[date] = frozenset(),
+    early_override: frozenset[date] = frozenset(),
+) -> bytes:
+    from datetime import timedelta
+
+    rows = []
+    day = start
+    while day <= end:
+        if calendar.is_session(day) and day not in drop:
+            close_text = (
+                "13:00"
+                if (day in calendar.early_closes or day in early_override)
+                else "16:00"
+            )
+            rows.append({"date": day.isoformat(), "open": "09:30", "close": close_text})
+        day += timedelta(days=1)
+    return json.dumps(rows).encode()
+
+
+def test_alpaca_calendar_primary_and_fail_closed_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective import window
+
+    initial = datetime(2026, 12, 2, 22, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: initial)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), initial))
+    bound = window.configure_window(tmp_path, requested_start=date(2026, 12, 3))
+
+    later = datetime(2026, 12, 29, 21, 45, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: later)
+    monkeypatch.setenv("DRIFT_CALENDAR_SOURCE", "alpaca")
+
+    def fail_nyse() -> tuple[bytes, datetime]:
+        raise AssertionError("NYSE fallback should not be called")
+
+    monkeypatch.setattr(window, "_fetch_nyse", fail_nyse)
+
+    valid_body = _alpaca_calendar_payload(
+        bound.calendar, date(2026, 12, 3), date(2027, 12, 31)
+    )
+    monkeypatch.setattr(
+        window, "_fetch_alpaca_calendar", lambda _start, _end: (valid_body, later)
+    )
+    calendar, digest, _received = window.verify_current_window(tmp_path)
+    assert (tmp_path / f"alpaca-calendar-{digest}.json").read_bytes() == valid_body
+    assert calendar.is_session(date(2026, 12, 30)) is True
+    assert calendar.is_session(date(2027, 1, 1)) is False
+    checks = sorted((tmp_path / "calendar-checks").glob(f"*-{digest}.json"))
+    assert len(checks) == 1
+    assert json.loads(checks[0].read_bytes())["status"] == "compatible"
+
+    dropped = _alpaca_calendar_payload(
+        bound.calendar,
+        date(2026, 12, 3),
+        date(2027, 12, 31),
+        drop=frozenset({date(2026, 12, 30)}),
+    )
+    monkeypatch.setattr(
+        window, "_fetch_alpaca_calendar", lambda _start, _end: (dropped, later)
+    )
+    with pytest.raises(ValueError, match="NYSE calendar changed for 2026-12-30"):
+        window.verify_current_window(tmp_path)
+
+    early = _alpaca_calendar_payload(
+        bound.calendar,
+        date(2026, 12, 3),
+        date(2027, 12, 31),
+        early_override=frozenset({date(2026, 12, 30)}),
+    )
+    monkeypatch.setattr(
+        window, "_fetch_alpaca_calendar", lambda _start, _end: (early, later)
+    )
+    with pytest.raises(ValueError, match="NYSE calendar changed for 2026-12-30"):
+        window.verify_current_window(tmp_path)
+
+    def unavailable(_start: date, _end: date) -> tuple[bytes, datetime]:
+        raise OSError("network down")
+
+    monkeypatch.setattr(window, "_fetch_alpaca_calendar", unavailable)
+    monkeypatch.setattr(
+        window, "_fetch_nyse", lambda: (_nyse_2027_rollover_html(), later)
+    )
+    fallback_cal, _, _ = window.verify_current_window(tmp_path)
+    assert fallback_cal.is_session(date(2026, 12, 30)) is True
+    unavailable_logs = list(
+        (tmp_path / "calendar-checks").glob("*-alpaca-unavailable.json")
+    )
+    assert len(unavailable_logs) == 1
+    assert json.loads(unavailable_logs[0].read_bytes())["status"] == "unavailable"
