@@ -663,7 +663,9 @@ def extend_live(
     remaining = WHOLE_SESSION_TARGET - len(counted)
     if remaining <= 0:
         raise ValueError("there is no remaining prospective session shortfall")
-    calendar, digest, received = verify_current_window(state / CALENDAR)
+    calendar, digest, received = verify_current_window(
+        state / CALENDAR, require_nyse_html=True
+    )
     activation = _clock()
     if not packet.sessions[-1].closed_at < received <= activation:
         raise ValueError("extension requires fresh NYSE evidence after the tail")
