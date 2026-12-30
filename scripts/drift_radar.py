@@ -180,6 +180,8 @@ def update(
         if new[0] == "Morning" and phases.get("morning") in {
             "startup",
             "citation",
+            "calendar",
+            "input_limit",
             "unsealed",
         }:
             title = "Morning decision missed"

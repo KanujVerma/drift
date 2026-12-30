@@ -16,7 +16,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from html.parser import HTMLParser
+from http.client import HTTPMessage
 from pathlib import Path
+from typing import IO
 from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
@@ -103,14 +105,30 @@ class _CalendarSourceUnavailable(Exception):
     """Raised when a calendar source cannot be reached or lacks credentials."""
 
 
+class _WeekdayMismatchError(ValueError):
+    """Raised when a published calendar cell has the wrong weekday."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ValueError("Alpaca calendar redirected outside its authorized origin")
+
+
 class _CalendarHTML(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.row: list[str] | None = None
         self.cell: list[str] | None = None
         self.paragraph: list[str] | None = None
-        self.list_item: list[str] | None = None
-        self.li_has_paragraph = False
+        self.list_items: list[list[str]] = []
         self.superscript: list[str] | None = None
         self.in_style = False
         self.rows: list[list[str]] = []
@@ -173,12 +191,13 @@ class _CalendarHTML(HTMLParser):
         elif self.row is not None and tag in {"th", "td"}:
             self.cell = []
         if tag == "p":
+            if self.list_items:
+                self._flush_list_item()
             self.paragraph = []
-            if self.list_item is not None:
-                self.li_has_paragraph = True
         elif tag == "li":
-            self.list_item = []
-            self.li_has_paragraph = False
+            if self.list_items:
+                self._flush_list_item()
+            self.list_items.append([])
 
     def handle_data(self, data: str) -> None:
         if self.after_nyse_button and data.strip():
@@ -192,8 +211,8 @@ class _CalendarHTML(HTMLParser):
             self.cell.append(data)
         if self.paragraph is not None:
             self.paragraph.append(data)
-        if self.list_item is not None:
-            self.list_item.append(data)
+        elif self.list_items:
+            self.list_items[-1].append(data)
         if self.hours_tag is not None:
             self.hours_text.append(data)
 
@@ -221,13 +240,9 @@ class _CalendarHTML(HTMLParser):
         if tag == "p" and self.paragraph is not None:
             self.paragraphs.append(" ".join("".join(self.paragraph).split()))
             self.paragraph = None
-        elif tag == "li" and self.list_item is not None:
-            if not self.li_has_paragraph:
-                text = " ".join("".join(self.list_item).split())
-                if text:
-                    self.paragraphs.append(text)
-            self.list_item = None
-            self.li_has_paragraph = False
+        elif tag == "li" and self.list_items:
+            self._flush_list_item()
+            self.list_items.pop()
         if tag == self.hours_tag:
             self._record_hours_text(tag)
             self.hours_tag = None
@@ -236,6 +251,12 @@ class _CalendarHTML(HTMLParser):
                 self.nyse_panel = None
                 self.hours_tag = None
             self.hours_depth -= 1
+
+    def _flush_list_item(self) -> None:
+        text = " ".join("".join(self.list_items[-1]).split())
+        self.list_items[-1].clear()
+        if text:
+            self.paragraphs.append(text)
 
     def _record_hours_text(self, tag: str) -> None:
         text = " ".join("".join(self.hours_text).split())
@@ -308,7 +329,7 @@ def _published_date(match: re.Match[str], year: int) -> date:
         raise ValueError("NYSE calendar has an unknown month")
     value = date(year, _MONTHS[month], int(day))
     if _WEEKDAYS[value.weekday()] != weekday:
-        raise ValueError("NYSE calendar weekday does not match the date")
+        raise _WeekdayMismatchError("NYSE calendar weekday does not match the date")
     return value
 
 
@@ -417,7 +438,7 @@ def parse_nyse_calendar(
                 raise ValueError("NYSE holiday date has an unrecognized suffix")
             try:
                 value = _published_date(match, year)
-            except ValueError:
+            except _WeekdayMismatchError:
                 if required_years is not None and year not in required_years:
                     skip_year = True
                     break
@@ -590,14 +611,24 @@ def _fetch_nyse() -> tuple[bytes, datetime]:
 
 
 def _fetch_alpaca_calendar(start: date, end: date) -> tuple[bytes, datetime]:
-    from drift.historical.sources import _dotenv, credential_names
+    from drift.historical.sources import _dotenv
     from drift.prospective.collect import USER_AGENT
 
-    names = credential_names()
-    if names is None:
-        raise ValueError("Alpaca calendar credentials are unavailable")
     env = dict(os.environ)
     env.update(_dotenv(Path(".env")))
+    names = next(
+        (
+            pair
+            for pair in (
+                ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY"),
+                ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY"),
+            )
+            if env.get(pair[0]) and env.get(pair[1])
+        ),
+        None,
+    )
+    if names is None:
+        raise _CalendarSourceUnavailable("Alpaca calendar credentials are unavailable")
     query = urllib.parse.urlencode({"start": start.isoformat(), "end": end.isoformat()})
     request = urllib.request.Request(
         f"{ALPACA_CALENDAR_URL}?{query}",
@@ -608,7 +639,8 @@ def _fetch_alpaca_calendar(start: date, end: date) -> tuple[bytes, datetime]:
             "User-Agent": USER_AGENT,
         },
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
+    opener = urllib.request.build_opener(_NoRedirect())
+    with opener.open(request, timeout=30) as response:
         final_url = urllib.parse.urlsplit(response.geturl())
         if (
             final_url.scheme != "https"
@@ -638,11 +670,15 @@ def parse_alpaca_calendar(body: bytes, *, start: date, end: date) -> NYSECalenda
         if not isinstance(item, dict):
             raise ValueError("Alpaca calendar entry is invalid")
         raw_date = item.get("date")
-        if not isinstance(raw_date, str):
-            raise ValueError("Alpaca calendar entry date is missing")
+        if not isinstance(raw_date, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}", raw_date
+        ):
+            raise ValueError("Alpaca calendar entry date is invalid")
         day = date.fromisoformat(raw_date)
         if not start <= day <= end:
             raise ValueError("Alpaca calendar entry is outside the requested range")
+        if day.weekday() >= 5:
+            raise ValueError("Alpaca calendar entry falls on a weekend")
         if day in session_days:
             raise ValueError("Alpaca calendar response contains duplicate dates")
         if item.get("open") != "09:30":
@@ -799,11 +835,11 @@ def configure_window(
 def _verify_alpaca_window(
     state: Path, configured: ProspectiveWindow
 ) -> tuple[NYSECalendar, str, datetime]:
-    start = configured.dates[0]
+    start = date(configured.dates[0].year, 1, 1)
     end = date(configured.all_dates[-1].year, 12, 31)
     try:
         source, received = _fetch_alpaca_calendar(start, end)
-    except (OSError, ValueError) as error:
+    except (OSError, _CalendarSourceUnavailable) as error:
         observed = _clock().astimezone(UTC)
         checks = state / "calendar-checks"
         checks.mkdir(parents=True, exist_ok=True)
@@ -867,7 +903,9 @@ def _verify_alpaca_window(
     return current, digest, received
 
 
-def verify_current_window(state: Path) -> tuple[NYSECalendar, str, datetime]:
+def verify_current_window(
+    state: Path, *, require_nyse_html: bool = False
+) -> tuple[NYSECalendar, str, datetime]:
     """Recheck remaining sessions and retain the source response before use."""
     configured = active_window() or load_window(state)
     if configured is None:
@@ -875,7 +913,7 @@ def verify_current_window(state: Path) -> tuple[NYSECalendar, str, datetime]:
     mode = os.environ.get("DRIFT_CALENDAR_SOURCE", "nyse").strip().lower()
     if mode not in {"nyse", "alpaca"}:
         raise ValueError("unsupported calendar source")
-    if mode == "alpaca":
+    if mode == "alpaca" and not require_nyse_html:
         try:
             return _verify_alpaca_window(state, configured)
         except _CalendarSourceUnavailable:

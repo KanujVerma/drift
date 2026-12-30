@@ -67,12 +67,17 @@ def receipt(home: Path, session: str, day: date) -> str:
                     return "startup"
                 if "action cites evidence outside its symbol" in output:
                     return "citation"
-                if "NYSE calendar" in output:
+                if (
+                    "NYSE calendar" in output
+                    or "verified NYSE session" in output
+                    or "unsupported calendar source" in output
+                ):
                     return "calendar"
                 if (
                     "planner input too large" in output
-                    or "code -32602" in output
-                    or "Codex RPC error -32602" in output
+                    or "input_too_large" in output
+                    or "turn/start: standalone Codex RPC failed (code -32602)" in output
+                    or "turn/start: Codex RPC error -32602" in output
                 ):
                     return "input_limit"
                 return "failed"

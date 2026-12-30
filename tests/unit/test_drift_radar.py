@@ -60,6 +60,22 @@ def sample(now: datetime = NOW, morning: str = "startup") -> dict[str, Any]:
             "exceeded Codex’s 1 MB limit",
         ),
         ("turn/start: Codex RPC error -32602", "input_limit", "1 MB limit"),
+        (
+            "turn/start: standalone Codex RPC failed (code -32602)",
+            "input_limit",
+            "1 MB limit",
+        ),
+        ("other/method: Codex RPC error -32602", "failed", "The run failed."),
+        (
+            "the verified NYSE session is absent from or differs from the book",
+            "calendar",
+            "Exchange calendar verification failed",
+        ),
+        (
+            "unsupported calendar source",
+            "calendar",
+            "Exchange calendar verification failed",
+        ),
         ("private information", "failed", "The run failed."),
     ],
 )

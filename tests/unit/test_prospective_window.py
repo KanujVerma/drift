@@ -1138,3 +1138,159 @@ def test_alpaca_calendar_primary_and_fail_closed_behavior(
     )
     assert len(unavailable_logs) == 1
     assert json.loads(unavailable_logs[0].read_bytes())["status"] == "unavailable"
+
+
+def test_alpaca_malformed_and_edge_cases_fail_closed_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective import window
+
+    initial = datetime(2026, 12, 2, 22, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: initial)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), initial))
+    bound = window.configure_window(tmp_path, requested_start=date(2026, 12, 3))
+    later = datetime(2026, 12, 29, 21, 45, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: later)
+    monkeypatch.setenv("DRIFT_CALENDAR_SOURCE", "alpaca")
+
+    def fail_nyse() -> tuple[bytes, datetime]:
+        raise AssertionError("NYSE fallback must not be called")
+
+    monkeypatch.setattr(window, "_fetch_nyse", fail_nyse)
+
+    for bad_body, match in (
+        (b"{not json", "not valid JSON"),
+        (b"[]", "empty or invalid"),
+        (
+            json.dumps(
+                [{"date": "2026-12-30", "open": "10:00", "close": "16:00"}]
+            ).encode(),
+            "open hours changed",
+        ),
+        (
+            json.dumps(
+                [{"date": "2026-12-26", "open": "09:30", "close": "16:00"}]
+            ).encode(),
+            "weekend",
+        ),
+        (
+            json.dumps(
+                [{"date": "20261230", "open": "09:30", "close": "16:00"}]
+            ).encode(),
+            "date is invalid",
+        ),
+        (
+            json.dumps(
+                [
+                    {"date": "2026-12-30", "open": "09:30", "close": "16:00"},
+                    {"date": "2026-12-30", "open": "09:30", "close": "16:00"},
+                ]
+            ).encode(),
+            "duplicate dates",
+        ),
+    ):
+        monkeypatch.setattr(
+            window, "_fetch_alpaca_calendar", lambda _s, _e, b=bad_body: (b, later)
+        )
+        with pytest.raises(ValueError, match=match):
+            window.verify_current_window(tmp_path)
+
+    def redirect_error(_s: date, _e: date) -> tuple[bytes, datetime]:
+        raise ValueError("Alpaca calendar redirected outside its authorized origin")
+
+    monkeypatch.setattr(window, "_fetch_alpaca_calendar", redirect_error)
+    with pytest.raises(ValueError, match="redirected outside"):
+        window.verify_current_window(tmp_path)
+
+    monkeypatch.setenv("DRIFT_CALENDAR_SOURCE", "bogus")
+    with pytest.raises(ValueError, match="unsupported calendar source"):
+        window.verify_current_window(tmp_path)
+
+    monkeypatch.setenv("DRIFT_CALENDAR_SOURCE", "alpaca")
+    monkeypatch.setattr(
+        window, "_fetch_nyse", lambda: (_nyse_2027_rollover_html(), later)
+    )
+    nyse_cal, _, _ = window.verify_current_window(tmp_path, require_nyse_html=True)
+    assert nyse_cal.is_session(date(2026, 12, 30)) is True
+    assert bound.dates[0] == date(2026, 12, 3)
+
+
+def test_alpaca_missing_credentials_falls_back_to_nyse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective import window
+
+    initial = datetime(2026, 12, 2, 22, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: initial)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), initial))
+    window.configure_window(tmp_path, requested_start=date(2026, 12, 3))
+
+    later = datetime(2026, 12, 29, 21, 45, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: later)
+    monkeypatch.setenv("DRIFT_CALENDAR_SOURCE", "alpaca")
+    monkeypatch.delenv("APCA_API_KEY_ID", raising=False)
+    monkeypatch.delenv("APCA_API_SECRET_KEY", raising=False)
+    monkeypatch.delenv("ALPACA_API_KEY_ID", raising=False)
+    monkeypatch.delenv("ALPACA_API_SECRET_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        window, "_fetch_nyse", lambda: (_nyse_2027_rollover_html(), later)
+    )
+    cred_fallback, _, _ = window.verify_current_window(tmp_path)
+    assert cred_fallback.is_session(date(2026, 12, 30)) is True
+    assert any(
+        json.loads(p.read_bytes())["reason"] == "_CalendarSourceUnavailable"
+        for p in (tmp_path / "calendar-checks").glob("*-alpaca-unavailable.json")
+    )
+
+
+def test_nyse_mixed_li_notice_and_rolled_off_year_holiday_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.prospective import window
+
+    mixed = _nyse_2027_rollover_html().replace(
+        b"<li>Overnight resumes after Good Friday.</li>",
+        b"<li>NYSE will be closed Wednesday, December 30, 2026.<p>Details</p></li>",
+    )
+    with pytest.raises(ValueError, match="closure notice"):
+        window.parse_nyse_calendar(mixed, required_years=frozenset({2026, 2027}))
+
+    corrupted_future = _nyse_2027_rollover_html().replace(
+        b"Monday, May 29", b"Monday, February 30"
+    )
+    with pytest.raises(ValueError, match="must be in range|out of range"):
+        window.parse_nyse_calendar(
+            corrupted_future, required_years=frozenset({2026, 2027})
+        )
+
+    initial = datetime(2026, 12, 2, 22, tzinfo=UTC)
+    monkeypatch.delenv("DRIFT_CALENDAR_SOURCE", raising=False)
+    monkeypatch.setattr(window, "_clock", lambda: initial)
+    monkeypatch.setattr(window, "_fetch_nyse", lambda: (_nyse_html(), initial))
+    window.configure_window(tmp_path, requested_start=date(2026, 12, 3))
+
+    before_christmas = datetime(2026, 12, 22, 16, tzinfo=UTC)
+    monkeypatch.setattr(window, "_clock", lambda: before_christmas)
+    monkeypatch.setattr(
+        window, "_fetch_nyse", lambda: (_nyse_2027_rollover_html(), before_christmas)
+    )
+    with pytest.raises(ValueError, match="does not cover"):
+        window.verify_current_window(tmp_path)
+
+
+def test_no_redirect_handler_blocks_cross_origin_redirects() -> None:
+    import urllib.request
+    from http.client import HTTPMessage
+    from io import BytesIO
+
+    from drift.prospective.window import _NoRedirect
+
+    req = urllib.request.Request(
+        "https://paper-api.alpaca.markets/v2/calendar",
+        headers={"APCA-API-KEY-ID": "k", "APCA-API-SECRET-KEY": "s"},
+    )
+    with pytest.raises(ValueError, match="redirected outside"):
+        _NoRedirect().redirect_request(
+            req, BytesIO(b""), 302, "Found", HTTPMessage(), "https://evil.example/"
+        )
