@@ -15,6 +15,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from drift.ledger.sqlite import SQLiteLedger
+from drift.manager._verified_cache import verified_events_cached
 from drift.manager.book import (
     FILL,
     MARK,
@@ -42,6 +43,30 @@ def due(calendar: NYSECalendar, day: date) -> dict[str, datetime]:
     return result
 
 
+def _extract_output_text(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            text = entry.get("text")
+            if not isinstance(text, str):
+                continue
+            parts.append(text)
+            stripped = text.strip()
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and isinstance(parsed.get("output"), str):
+                    parts.append(parsed["output"])
+        return "\n".join(parts)
+    return str(raw)
+
+
 def receipt(home: Path, session: str, day: date) -> str:
     try:
         session = str(UUID(session))
@@ -61,7 +86,7 @@ def receipt(home: Path, session: str, day: date) -> str:
                 or item.get("type") != "custom_tool_call_output"
             ):
                 continue
-            output = str(item.get("output"))
+            output = _extract_output_text(item.get("output"))
             if "Drift command reached. Operation failed." in output:
                 if "native planner bootstrap instructions changed" in output:
                     return "startup"
@@ -190,7 +215,7 @@ def snapshot(home: Path, now: datetime) -> dict[str, Any]:
     ):
         window = active_window()
         ledger = SQLiteLedger.open_existing(cfg.state / whole.BOOK)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         if (
             window is None
             or events[0].entity_id != cfg.book_id

@@ -923,3 +923,125 @@ def test_whole_context_invalidates_unadjusted_split_and_invalidated_execution(
     assert book["net_asset_value"] is None
     expected = "unadjusted split affects AAPL" if kind == "split" else "invalidated"
     assert expected in str(book["valuation_reason"])
+
+
+def test_whole_context_prunes_only_stale_nondurable_news(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from drift.ledger.sqlite import SQLiteLedger
+    from drift.manager.service import PortfolioManager
+    from drift.prospective import whole
+    from drift.prospective.whole import BOOK
+
+    state = open_book(tmp_path, capsys)
+    now = START + timedelta(days=20)
+    stale_at = now - timedelta(hours=400)
+    fresh_at = now - timedelta(hours=2)
+    stale_items = (
+        EvidenceItem.model_validate(
+            {
+                "evidence_id": "news:AAPL:stale",
+                "kind": "news",
+                "symbol": "AAPL",
+                "observed_at": stale_at,
+                "available_at": stale_at,
+                "limitations": ("headline",),
+                "summary": "Expired RSS headline",
+                "source_label": "yahoo-rss",
+            }
+        ),
+        EvidenceItem.model_validate(
+            {
+                "evidence_id": "sec:filing:0001-26-000001",
+                "kind": "news",
+                "symbol": "AAPL",
+                "observed_at": stale_at,
+                "available_at": stale_at,
+                "limitations": ("sec",),
+                "summary": "8-K filing",
+                "source_label": "sec-submissions",
+            }
+        ),
+        EvidenceItem.model_validate(
+            {
+                "evidence_id": "alpaca:split:AAPL:2026-12-02",
+                "kind": "news",
+                "symbol": "AAPL",
+                "observed_at": stale_at,
+                "available_at": stale_at,
+                "limitations": ("split",),
+                "summary": "Split notice",
+                "source_label": "alpaca-corporate-action",
+            }
+        ),
+        EvidenceItem.model_validate(
+            {
+                "evidence_id": "alpaca:trade-invalid:fake:canceled",
+                "kind": "news",
+                "symbol": "AAPL",
+                "observed_at": stale_at,
+                "available_at": stale_at,
+                "limitations": ("invalid",),
+                "summary": "Invalidation notice",
+                "source_label": "alpaca-trade-invalidation",
+            }
+        ),
+        EvidenceItem.model_validate(
+            {
+                "evidence_id": "sec:fact:AAPL:old",
+                "kind": "fundamental",
+                "symbol": "AAPL",
+                "observed_at": stale_at,
+                "available_at": stale_at,
+                "limitations": ("sec fact",),
+                "summary": "Revenues 100",
+                "source_label": "sec-companyfacts-pilot",
+            }
+        ),
+        EvidenceItem.model_validate(
+            {
+                "evidence_id": "fixture:AAPL:close:old",
+                "kind": "observation",
+                "symbol": "AAPL",
+                "observed_at": stale_at,
+                "available_at": stale_at,
+                "limitations": ("close",),
+                "summary": "Old close",
+                "source_label": "alpaca-bars-v2-iex-raw",
+                "price": "100",
+                "price_role": "close",
+            }
+        ),
+    )
+    fresh_items = (
+        EvidenceItem.model_validate(
+            {
+                "evidence_id": "news:AAPL:fresh",
+                "kind": "news",
+                "symbol": "AAPL",
+                "observed_at": fresh_at,
+                "available_at": fresh_at,
+                "limitations": ("headline",),
+                "summary": "Fresh RSS headline",
+                "source_label": "yahoo-rss",
+            }
+        ),
+    )
+    ingest(state, capsys, items=stale_items)
+    ingest(state, capsys, items=fresh_items)
+    ledger = SQLiteLedger.open_existing(state / BOOK)
+    events = ledger.verified_events()
+    ctx = whole._context(PortfolioManager(ledger), events, now)
+    assert ctx["omitted_stale_news_count"] == 1
+    assert isinstance(ctx["evidence"], list)
+    ids = {row["evidence_id"] for row in ctx["evidence"] if isinstance(row, dict)}
+    assert "news:AAPL:stale" not in ids
+    for kept in (
+        "news:AAPL:fresh",
+        "sec:filing:0001-26-000001",
+        "alpaca:split:AAPL:2026-12-02",
+        "alpaca:trade-invalid:fake:canceled",
+        "sec:fact:AAPL:old",
+        "fixture:AAPL:close:old",
+    ):
+        assert kept in ids

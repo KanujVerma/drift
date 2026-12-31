@@ -324,3 +324,40 @@ def test_holding_tax_basis_resets_on_sell_and_ignores_future() -> None:
     )
     assert multi["MSFT"]["opened_at"] == "2026-12-03"
     assert multi["XOM"]["opened_at"] == "2026-12-03"
+
+
+def test_clamps_rounded_buy_and_add_to_cap() -> None:
+    data, answer = example()
+    data["sources"]["BOOK"]["cash"] = "1000.00"
+    data["sources"]["BOOK"]["nav"] = "1000.00"
+    data["sources"]["BOOK"]["holdings"] = {}
+    data["sources"]["BOOK"]["positions"]["ABC"]["price"] = "85.00"
+    data["sources"]["BOOK"]["positions"]["ABC"]["one_share_weight_pct"] = "8.50"
+    answer["actions"] = [
+        dict(
+            symbol="ABC",
+            action="buy",
+            target_weight_pct="25.00",
+            reasoning="Buy ABC up to cap without rounding breach.",
+            sources=["BOOK", "ABC.valuation"],
+            exit_trigger="Revenue slows sharply.",
+            next_check="Next quarterly report.",
+        )
+    ]
+    res = pp.reconcile_plan(data, json.dumps(answer))
+    abc = res["before_after"][0]
+    assert abc["target_shares"] == 2
+    assert abc["clamped"] is True
+    assert Decimal(abc["actual_after_weight_pct"]) <= Decimal("25.00")
+
+    data["sources"]["BOOK"]["cash"] = "915.00"
+    data["sources"]["BOOK"]["holdings"] = {"ABC": 1}
+    data["sources"]["BOOK"]["positions"]["ABC"]["current_shares"] = 1
+    data["sources"]["BOOK"]["positions"]["ABC"]["current_weight_pct"] = "8.50"
+    answer["actions"][0]["action"] = "add"
+    res_add = pp.reconcile_plan(data, json.dumps(answer))
+    abc_add = res_add["before_after"][0]
+    assert abc_add["target_shares"] == 2
+    assert abc_add["delta_shares"] == 1
+    assert abc_add["clamped"] is True
+    assert Decimal(abc_add["actual_after_weight_pct"]) <= Decimal("25.00")

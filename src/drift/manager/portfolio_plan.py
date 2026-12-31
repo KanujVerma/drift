@@ -416,6 +416,26 @@ def reconcile_plan(data: Row, answer: str) -> Row:
 
     min_cash_dollars = nav * min_cash_pct / D(100)
     cash_after, total_fees, trade_count = _cash_state(rows)
+    nav_after = nav - total_fees
+    for row in rows:
+        if row["action"] not in {"buy", "add"}:
+            continue
+        cap = D(row["cap_pct"])
+        price = D(row["price"])
+        min_allowed = 1 if row["action"] == "buy" else row["current_shares"] + 1
+        while (
+            row["target_shares"] - 1 >= min_allowed
+            and (D(row["target_shares"]) * price * 100 / nav_after).quantize(D(".01"))
+            > cap
+        ):
+            row["target_shares"] -= 1
+            row["delta_shares"] -= 1
+            row["clamped"] = True
+            row["trade_notional_usd"] = str(
+                (D(row["delta_shares"]) * price).quantize(D(".01"))
+            )
+            cash_after, total_fees, trade_count = _cash_state(rows)
+            nav_after = nav - total_fees
     while cash_after < min_cash_dollars:
         progressed = False
         for row in sorted(

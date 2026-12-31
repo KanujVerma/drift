@@ -163,3 +163,80 @@ def test_holding_spy_gives_zero_excess_and_rejects_bad_horizon(tmp_path: Path) -
     assert h5["excess_vs_spy_pp"] == "0.00"
     with pytest.raises(ValueError, match="positive integer"):
         _target_date(_market()["closes"], "2026-12-10", 0)
+
+
+def test_intra_horizon_price_trigger_records_first_breach(tmp_path: Path) -> None:
+    run_dir = tmp_path / "breach_run"
+    run_dir.mkdir()
+    (run_dir / "memo.json").write_text(
+        json.dumps(
+            {
+                "request_sha256": "e" * 64,
+                "price_time": "2026-12-10T21:00:00+00:00",
+                "decision": {
+                    "preferred": "XOM",
+                    "runner_up": "AMZN",
+                    "cases": [{"symbol": "XOM", "reversal": "Check margins."}],
+                },
+            }
+        )
+    )
+    (run_dir / "packet.json").write_text(
+        json.dumps(
+            {
+                "sources": {
+                    "BOOK": {
+                        "fee": "1",
+                        "existing_theses": {
+                            "XOM": {
+                                "reassess_if": [
+                                    {"kind": "price_below", "threshold": "95.00"}
+                                ]
+                            }
+                        },
+                    }
+                }
+            }
+        )
+    )
+    market = {
+        "closes": {
+            "2026-12-10": {"SPY": "100.00", "XOM": "100.00", "AMZN": "100.00"},
+            "2026-12-11": {"SPY": "100.00", "XOM": "98.00", "AMZN": "100.00"},
+            "2026-12-14": {"SPY": "100.00", "XOM": "93.00", "AMZN": "100.00"},
+            "2026-12-15": {"SPY": "100.00", "XOM": "92.00", "AMZN": "100.00"},
+            "2026-12-16": {"SPY": "100.00", "XOM": "101.00", "AMZN": "100.00"},
+            "2026-12-17": {"SPY": "100.00", "XOM": "105.00", "AMZN": "100.00"},
+        },
+        "dividends": {},
+    }
+    h5 = grade_decision(run_dir / "memo.json", market, (5,))["horizons"][0]
+    trigger = h5["triggers"][0]
+    assert trigger["status"] == "triggered"
+    assert trigger["first_triggered_date"] == "2026-12-14"
+    assert trigger["triggered_price"] == "93.00"
+
+
+def test_trigger_checks_sorts_unsorted_window_closes() -> None:
+    from drift.manager.scoreboard import _trigger_checks
+
+    packet = {
+        "sources": {
+            "BOOK": {
+                "existing_theses": {
+                    "XOM": {
+                        "reassess_if": [{"kind": "price_above", "threshold": "105.00"}]
+                    }
+                }
+            }
+        }
+    }
+    unsorted = [
+        ("2026-12-15", {"XOM": "108.00"}),
+        ("2026-12-11", {"XOM": "104.00"}),
+        ("2026-12-14", {"XOM": "106.00"}),
+    ]
+    checks = _trigger_checks(packet, [], unsorted)
+    assert checks[0]["status"] == "triggered"
+    assert checks[0]["first_triggered_date"] == "2026-12-14"
+    assert checks[0]["triggered_price"] == "106.00"
