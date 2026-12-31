@@ -6,7 +6,7 @@ import argparse
 import json
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from uuid import UUID, uuid7
 
@@ -16,6 +16,7 @@ from drift.domain.common import FrozenModel, NonBlankStr, SHA256Hash
 from drift.domain.events import AuditEvent
 from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
+from drift.manager._verified_cache import verified_events_cached
 from drift.manager.book import (
     DECISION,
     PROSPECTIVE_EXPIRED,
@@ -33,6 +34,7 @@ from drift.manager.book import (
     session_for,
     thaw,
 )
+from drift.manager.evidence_validity import citation_clock
 from drift.manager.models import (
     CENT_BASIS_ALLOCATION,
     PROSPECTIVE_SEAL_REQUIRED,
@@ -213,7 +215,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, o
         _, opened = PortfolioManager.open(path, packet, rules)
         return {"mandate": WHOLE_PORTFOLIO_V1, "status": _object(opened)["status"]}
     ledger = SQLiteLedger(path, create_schema=False)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     packet, mandate, *_rest = replay(events)
     if mandate != rules:
         raise ValueError("ledger does not use the whole-portfolio mandate")
@@ -900,7 +902,7 @@ def _resume(
             now,
             {"approval_hash": approval.event_hash},
         )
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     recorded = _decisions_after_intent(events, intent, plan, complete=False)
     for index, leg in enumerate(_ordered(plan)):
         action = leg.proposal.model_copy(update={"as_of": intent.timestamp})
@@ -914,7 +916,7 @@ def _resume(
             )
         )
         if result["status"] != "accepted":
-            events = ledger.verified_events()
+            events = verified_events_cached(ledger)
             aborted = _append(
                 ledger,
                 events,
@@ -932,7 +934,7 @@ def _resume(
                 "abort_hash": aborted.event_hash,
                 "action": result,
             }
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     now = clock()
     day = _require_review_session(packet, now, review.timestamp)
     if WHOLE_LIVE in packet.limitations:
@@ -1155,6 +1157,39 @@ def _context(
     manager: PortfolioManager, events: tuple[AuditEvent, ...], now: datetime
 ) -> dict[str, Json]:
     context = _object(manager.context(now, include_exit_conditions=True))
+    max_age = timedelta(hours=_rules().max_evidence_age_hours)
+    durable_labels = {
+        "alpaca-corporate-action",
+        "alpaca-trade-invalidation",
+        "sec-companyfacts-dispute",
+    }
+    raw_evidence = context.get("evidence")
+    if isinstance(raw_evidence, list):
+        filtered_evidence: list[Json] = []
+        omitted_stale_news = 0
+        for item in raw_evidence:
+            ev_row = _object(item)
+            source_label = str(ev_row.get("source_label") or "")
+            obs_raw = ev_row.get("observed_at")
+            avail_raw = ev_row.get("available_at")
+            if (
+                ev_row.get("kind") == "news"
+                and not source_label.startswith("sec-")
+                and source_label not in durable_labels
+                and isinstance(obs_raw, str)
+                and isinstance(avail_raw, str)
+            ):
+                aged = citation_clock(
+                    datetime.fromisoformat(obs_raw),
+                    datetime.fromisoformat(avail_raw),
+                )
+                if now - aged > max_age:
+                    omitted_stale_news += 1
+                    continue
+            filtered_evidence.append(item)
+        context["evidence"] = filtered_evidence
+        if omitted_stale_news:
+            context["omitted_stale_news_count"] = omitted_stale_news
     plans = list(_sealed_plans(events, now))
     actions = _action_index(plans)
     decisions = context["decisions"]

@@ -19,6 +19,7 @@ from pydantic import Field, TypeAdapter, field_validator
 from drift.domain.common import FrozenModel, NonBlankStr, SHA256Hash, UTCDateTime
 from drift.domain.events import AuditEvent
 from drift.ledger.sqlite import SQLiteLedger
+from drift.manager._verified_cache import verified_events_cached
 from drift.manager.book import (
     FILL,
     MARK,
@@ -184,7 +185,7 @@ def live_scope(state: Path) -> Iterator[None]:
     effective = original
     path = state / WHOLE_PORTFOLIO_LEDGER
     if path.is_file():
-        events = SQLiteLedger.open_existing(path).verified_events()
+        events = verified_events_cached(SQLiteLedger.open_existing(path))
         effective = _effective_window(state, original, events)
     with window_scope(state / CALENDAR, effective=effective):
         token = _live_write.set(state.resolve())
@@ -477,7 +478,7 @@ def open_live(state: Path, rules: SimulationMandate) -> dict[str, object]:
     path = state / WHOLE_PORTFOLIO_LEDGER
     if path.is_file():
         manager = PortfolioManager.recover(path)
-        events = SQLiteLedger.open_existing(path).verified_events()
+        events = verified_events_cached(SQLiteLedger.open_existing(path))
         if thaw(events[0].payload).get("packet_hash") != identity_hash(packet):
             raise ValueError("the saved opening capture does not match the live book")
         return {

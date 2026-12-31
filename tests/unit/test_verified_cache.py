@@ -137,3 +137,91 @@ def test_verified_events_cache_evicts_prior_digest_for_same_path(
     verified_events_cached(ledger)
     matching = [existing for existing in _CACHE if existing[0] == path.resolve()]
     assert len(matching) == 1
+
+
+def test_replay_skips_thaw_for_non_effect_events_and_caches_ingests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drift.manager import book
+    from drift.manager.book import (
+        INGEST,
+        PROSPECTIVE_REVIEW,
+        append_manager_event,
+        packet_through,
+        replay,
+    )
+
+    clear_verified_events_cache()
+    clear_load_inputs_cache()
+    path = tmp_path / "book.sqlite"
+    PortfolioManager.open(path, _packet(), _mandate())
+    ledger = SQLiteLedger(path, create_schema=False)
+    evs = ledger.verified_events()
+    review_payload: dict[str, book.Json] = {
+        "review_marker": "skip-me",
+        "context": {"evidence": []},
+    }
+    ingest_payload: dict[str, book.Json] = {
+        "evidence": [
+            {
+                "evidence_id": "ev-cached-1",
+                "kind": "news",
+                "symbol": "ACME",
+                "observed_at": "2026-01-05T14:50:00+00:00",
+                "available_at": "2026-01-05T14:55:00+00:00",
+                "limitations": ["fixture"],
+                "summary": "Cached ingest row",
+                "source_label": "fixture",
+                "price": None,
+                "price_role": None,
+                "source_url": None,
+            }
+        ],
+        "benchmark": [],
+    }
+    rev_event = append_manager_event(
+        ledger,
+        book_id=evs[0].entity_id,
+        event_type=PROSPECTIVE_REVIEW,
+        dedup_key="test:rev:1",
+        timestamp=datetime(2026, 1, 5, 16, 0, tzinfo=UTC),
+        payload=review_payload,
+        expected_previous_hash=evs[-1].event_hash,
+    )
+    append_manager_event(
+        ledger,
+        book_id=evs[0].entity_id,
+        event_type=INGEST,
+        dedup_key="test:ing:1",
+        timestamp=datetime(2026, 1, 5, 16, 5, tzinfo=UTC),
+        payload=ingest_payload,
+        expected_previous_hash=rev_event.event_hash,
+    )
+    events = verified_events_cached(ledger)
+    loaded_rev, loaded_ing = events[1], events[2]
+    thawed_ids: list[int] = []
+    original_thaw = book.thaw
+
+    def spy_thaw(payload: object) -> dict[str, book.Json]:
+        thawed_ids.append(id(payload))
+        return original_thaw(payload)
+
+    monkeypatch.setattr(book, "thaw", spy_thaw)
+    replay(events)
+    assert id(loaded_rev.payload) not in thawed_ids
+    assert id(loaded_ing.payload) not in thawed_ids
+
+    thawed_ids.clear()
+    first_pkt = packet_through(events)
+    assert id(loaded_ing.payload) in thawed_ids
+    thawed_ids.clear()
+    second_pkt = packet_through(events)
+    assert id(loaded_ing.payload) not in thawed_ids
+    assert second_pkt == first_pkt
+
+    cloned_ing = loaded_ing.model_copy()
+    assert cloned_ing is not loaded_ing
+    thawed_ids.clear()
+    third_pkt = packet_through((events[0], loaded_rev, cloned_ing))
+    assert id(cloned_ing.payload) in thawed_ids
+    assert third_pkt == first_pkt

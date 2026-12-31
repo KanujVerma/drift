@@ -20,6 +20,7 @@ from drift.domain.events import AuditEvent
 from drift.errors import LedgerIntegrityError
 from drift.historical import learning
 from drift.ledger.sqlite import SQLiteLedger
+from drift.manager._verified_cache import verified_events_cached
 from drift.manager.book import (
     FILL,
     MARK,
@@ -160,7 +161,7 @@ def _morning(
     state: Path, clock: DecisionClock, day: date, origin: dict[str, str]
 ) -> dict[str, object]:
     inspected = _operation(state, clock, "inspect-stage")
-    events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
+    events = verified_events_cached(SQLiteLedger.open_existing(state / whole.BOOK))
     current_seal = next(
         (
             event
@@ -191,7 +192,9 @@ def _morning(
             _operation(state, clock, "settle")
         review = _operation(state, clock, "context")
         with whole_market.live_scope(state):
-            events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
+            events = verified_events_cached(
+                SQLiteLedger.open_existing(state / whole.BOOK)
+            )
             packet, *_ = replay(events)
         frozen = whole._frozen_review(events[-1], packet)
         receipt = cast(dict[str, str], review["receipt"])
@@ -327,7 +330,7 @@ def _morning_report(
     state: Path, day: date, as_of: datetime, seal_hash: str | None = None
 ) -> dict[str, object]:
     ledger = SQLiteLedger.open_existing(state / whole.BOOK)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     report = whole._object(PortfolioManager(ledger)._report_from_events(events, as_of))
     positions = sorted(
         cast(list[dict[str, Any]], report["positions"]),
@@ -694,7 +697,7 @@ def _learn_after_close(
         if now < calendar.close(day) + timedelta(minutes=60):
             raise ValueError("learning starts after the Friday reporting window")
         ledger = SQLiteLedger.open_existing(state / whole.BOOK)
-        events = ledger.verified_events()
+        events = verified_events_cached(ledger)
         if events[0].entity_id != deployment.book_id or not whole_market.is_live_open(
             events
         ):
@@ -706,7 +709,7 @@ def _learn_after_close(
         if (
             _closing_nav(report, day, events) is None
             or pending
-            or ledger.verified_events()[-1] != events[-1]
+            or verified_events_cached(ledger)[-1] != events[-1]
         ):
             return {
                 "status": "awaiting_complete_close",
@@ -736,7 +739,7 @@ def _close(
     settlement = _operation(state, clock, "settle")
     mark = _operation(state, clock, "mark")
     ledger = SQLiteLedger.open_existing(state / whole.BOOK)
-    events = ledger.verified_events()
+    events = verified_events_cached(ledger)
     seals = {
         event.timestamp.astimezone(NY).date(): event.event_hash
         for event in events
@@ -897,7 +900,7 @@ def run(
     ):
         return {"origin": origin, **_learn_after_close(deployment, state, now)}
     with pilot_lock(state), whole_market.live_scope(state):
-        events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
+        events = verified_events_cached(SQLiteLedger.open_existing(state / whole.BOOK))
         if events[0].entity_id != deployment.book_id or not whole_market.is_live_open(
             events
         ):

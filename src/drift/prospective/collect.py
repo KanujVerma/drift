@@ -916,20 +916,21 @@ def collect_live(
                 sleep(0.2)
             filings.extend(found)
             sources.append(f"sec-submissions:{symbol}")
-        company, error, _facts_received = _read_json(
-            f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", now
-        )
-        sleep(0.2)
-        if error is not None:
-            gaps.append(f"{symbol} companyfacts: {error}")
-        else:
-            found_facts, full_facts = _sec_facts_pair(symbol, company)
-            if not found_facts:
-                gaps.append(f"{symbol} companyfacts: no revenue or EPS rows")
-            facts.extend(found_facts)
-            dispute_facts.extend(full_facts)
-            sources.append(f"sec-companyfacts:{symbol}")
-        del company
+        if item.kind != "etf":
+            company, error, _facts_received = _read_json(
+                f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", now
+            )
+            sleep(0.2)
+            if error is not None:
+                gaps.append(f"{symbol} companyfacts: {error}")
+            else:
+                found_facts, full_facts = _sec_facts_pair(symbol, company)
+                if not found_facts:
+                    gaps.append(f"{symbol} companyfacts: no revenue or EPS rows")
+                facts.extend(found_facts)
+                dispute_facts.extend(full_facts)
+                sources.append(f"sec-companyfacts:{symbol}")
+            del company
         rss_url = (
             "https://feeds.finance.yahoo.com/rss/2.0/headline?s="
             f"{urllib.parse.quote(symbol)}&region=US&lang=en-US"

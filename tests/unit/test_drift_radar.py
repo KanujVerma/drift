@@ -304,3 +304,51 @@ def test_plan_does_not_imply_execution_or_today_valuation() -> None:
     data["decision"] = False
     _, msg = radar.update(data, {}, at)
     assert "Settlement finished" in msg and "Morning was successful" not in msg
+
+
+@pytest.mark.parametrize(
+    ("inner", "expected"),
+    [
+        (
+            "Drift command reached. Operation failed. "
+            "native planner bootstrap instructions changed",
+            "startup",
+        ),
+        (
+            "Drift command reached. Operation failed. "
+            "turn/start: Codex RPC error -32602",
+            "input_limit",
+        ),
+        (
+            "Drift command reached. Operation failed. "
+            "NYSE calendar could not be verified",
+            "calendar",
+        ),
+        (
+            "Closing NAV for 2026-12-30 is $9,918.53.\n"
+            "Timer verified. Drift operation succeeded (reported).",
+            "verified",
+        ),
+    ],
+)
+def test_receipt_parses_structured_and_chunked_tool_output(
+    tmp_path: Path, inner: str, expected: str
+) -> None:
+    session = str(uuid4())
+    folder = tmp_path / ".codex/sessions/2026/12/30"
+    folder.mkdir(parents=True)
+    raw = {
+        "type": "response_item",
+        "payload": {
+            "type": "custom_tool_call_output",
+            "output": [
+                {"type": "input_text", "text": "Script completed\nOutput:\n"},
+                {
+                    "type": "input_text",
+                    "text": json.dumps({"chunk_id": "abc", "output": inner}),
+                },
+            ],
+        },
+    }
+    (folder / f"rollout-chunk-{session}.jsonl").write_text(json.dumps(raw))
+    assert health.receipt(tmp_path, session, date(2026, 12, 30)) == expected

@@ -1650,3 +1650,36 @@ def test_store_suggestions_rejects_naive_item_received_at(tmp_path: Path) -> Non
     )
     with pytest.raises(ValueError, match="timezone-aware"):
         store_suggestions(tmp_path, (suggestion,), aware)
+
+
+def test_collect_live_skips_companyfacts_for_etfs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    when = datetime(2026, 11, 27, 18, 0, tzinfo=UTC)
+    requested_urls: list[str] = []
+
+    def record_json(url: str, pinned: datetime | None) -> tuple[object, str, datetime]:
+        requested_urls.append(url)
+        return None, "fixture gap", when
+
+    monkeypatch.setattr(
+        "drift.historical.sources.load_alpaca_bars",
+        lambda *_, **__: (None, (), (), "", frozenset()),
+    )
+    monkeypatch.setattr("drift.prospective.collect._read_json", record_json)
+    monkeypatch.setattr(
+        "drift.prospective.collect._read_bytes", lambda *_: (b"", "fixture gap", when)
+    )
+    monkeypatch.setattr("drift.prospective.collect.sleep", lambda _: None)
+    monkeypatch.setattr(
+        "drift.prospective.collect._benchmark",
+        lambda _: (None, "price_only_substitute", "fixture", None, when),
+    )
+    data = collect_live(when)
+    facts_urls = [url for url in requested_urls if "companyfacts" in url]
+    stocks = {item.cik for item in RESEARCH_UNIVERSE if item.kind == "stock"}
+    etfs = {item.cik for item in RESEARCH_UNIVERSE if item.kind == "etf"}
+    assert len(facts_urls) == len(stocks)
+    assert all(f"CIK{cik}.json" not in url for url in facts_urls for cik in etfs)
+    for etf in (item.symbol for item in RESEARCH_UNIVERSE if item.kind == "etf"):
+        assert not any(f"{etf} companyfacts:" in gap for gap in data.gaps)

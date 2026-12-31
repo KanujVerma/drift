@@ -141,32 +141,45 @@ def _single_leg_return(
 def _trigger_checks(
     packet: Row | None,
     triggers: list[tuple[str, str]],
-    target_closes: dict[str, str],
+    window_closes: list[tuple[str, dict[str, str]]],
 ) -> list[Row]:
     checks: list[Row] = []
     theses = ((packet or {}).get("sources") or {}).get("BOOK", {}).get(
         "existing_theses"
     ) or {}
+    ordered_closes = sorted(window_closes, key=lambda pair: pair[0])
+    target_closes = ordered_closes[-1][1] if ordered_closes else {}
     for sym, info in sorted(theses.items()):
         for cond in info.get("reassess_if") or []:
             kind = cond.get("kind", "narrative")
             status_label = "requires_fundamental_check"
+            first_triggered_date: str | None = None
+            triggered_price: str | None = None
             if kind in {"price_below", "price_above"}:
-                if sym not in target_closes:
-                    status_label = "missing_price"
+                thr = D(str(cond["threshold"]))
+                for day, day_closes in ordered_closes:
+                    if sym not in day_closes:
+                        continue
+                    px = D(str(day_closes[sym]))
+                    if (px < thr) if kind == "price_below" else (px > thr):
+                        status_label = "triggered"
+                        first_triggered_date = day
+                        triggered_price = str(px)
+                        break
                 else:
-                    px = D(str(target_closes[sym]))
-                    thr = D(str(cond["threshold"]))
-                    triggered = px < thr if kind == "price_below" else px > thr
-                    status_label = "triggered" if triggered else "not_triggered"
-            checks.append(
-                {
-                    "symbol": sym,
-                    "kind": kind,
-                    "status": status_label,
-                    "text": cond.get("text") or f"{kind} {cond.get('threshold')}",
-                }
-            )
+                    status_label = (
+                        "not_triggered" if sym in target_closes else "missing_price"
+                    )
+            entry: Row = {
+                "symbol": sym,
+                "kind": kind,
+                "status": status_label,
+                "text": cond.get("text") or f"{kind} {cond.get('threshold')}",
+            }
+            if first_triggered_date is not None and triggered_price is not None:
+                entry["first_triggered_date"] = first_triggered_date
+                entry["triggered_price"] = triggered_price
+            checks.append(entry)
     for sym, text in triggers:
         checks.append(
             {
@@ -222,6 +235,9 @@ def grade_decision(
             )
             continue
 
+        window_closes = [
+            (d, closes[d]) for d in sorted(closes) if entry_date < d <= target
+        ]
         if kind == "memo":
             preferred = data["decision"]["preferred"]
             runner_up = data["decision"]["runner_up"]
@@ -276,7 +292,7 @@ def grade_decision(
                     "runner_up_return_pct": _pct(run_ret),
                     "selection_alpha_pp": _pct(pref_ret - run_ret),
                     "estimated_tax_usd": str(pref_tax),
-                    "triggers": _trigger_checks(packet, triggers, closes[target]),
+                    "triggers": _trigger_checks(packet, triggers, window_closes),
                 }
             )
         else:
@@ -331,7 +347,7 @@ def grade_decision(
                     "spy_return_pct": _pct(spy_ret),
                     "excess_vs_spy_pp": _pct(prop_ret - spy_ret),
                     "estimated_tax_usd": str(stcg_tax),
-                    "triggers": _trigger_checks(packet, triggers, closes[target]),
+                    "triggers": _trigger_checks(packet, triggers, window_closes),
                 }
             )
 

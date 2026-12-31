@@ -13,8 +13,10 @@ import sys
 import threading
 import time
 import tomllib
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 from uuid import UUID
@@ -22,6 +24,7 @@ from uuid import UUID
 from pydantic import Field, FiniteFloat
 
 from drift.domain.common import UUID7, FrozenModel, SHA256Hash
+from drift.manager.evidence_validity import CitationRow, Policy, citation_refusal
 
 MODEL: Final = "gpt-6.2-sol"
 EFFORT: Final = "xhigh"
@@ -40,6 +43,33 @@ BOOTSTRAP_SHA256 = (
     else "1ec1612e2ac519360529e0a2236e0a9a4f020fbcdde1c662080dc6a23de14980"
 )
 V1_BOOTSTRAP_SHA256 = "64ffadbe63c0c1c3a204e5aab256f3c514aedfd128c7f7464e749b83caa3886f"
+V4_BOOTSTRAP_SHA256 = (
+    "c12e933c4020eba46f531dd8fc571011df3cbe265afe87fe9de7e09b560b61fa"
+    if LINUX
+    else "bca46158d4aa3dc632973a2fdd5265007854e8407132e025c21548500fdfd3ea"
+)
+V4_MAX_FRESH_RSS_PER_SYMBOL: Final = 12
+V4_MAX_CLOSES_PER_SYMBOL: Final = 22
+_DATA_QUALITY_LABELS: Final = frozenset(
+    {"alpaca-trade-invalidation", "sec-companyfacts-dispute"}
+)
+_MODEL_OVERRIDES_HEADER: Final = (
+    "Available model overrides (optional; inherited parent model is preferred):\n"
+)
+_EFFORT_LEVEL: Final = r"(?:none|minimal|low|medium|high|xhigh|max|ultra)"
+_SERVICE_TIER: Final = r"(?:priority|default|flex|fast|batch|standard)"
+_MODEL_OVERRIDE_LINE: Final = (
+    r"- `[a-z0-9][a-z0-9._-]{0,63}`: "
+    r"[A-Za-z0-9,.;' -]{1,120}\. "
+    rf"Reasoning efforts: {_EFFORT_LEVEL}(?: \(default\))?"
+    rf"(?:, {_EFFORT_LEVEL}(?: \(default\))?){{0,7}}\."
+    rf"(?: Service tiers: {_SERVICE_TIER}(?:, {_SERVICE_TIER}){{0,5}}\.)?"
+    r"(?:\n|$)"
+)
+_MODEL_OVERRIDES_RE: Final = re.compile(
+    rf"({re.escape(_MODEL_OVERRIDES_HEADER)})(?:{_MODEL_OVERRIDE_LINE}){{1,25}}"
+)
+_TRAILING_URL_RE: Final = re.compile(r"\s+https?://\S+$")
 FEATURES_DISABLED = (
     "code_mode_host",
     "shell_tool",
@@ -62,11 +92,274 @@ FEATURES_DISABLED = (
 READ_ONLY_ITEMS = {"UserMessage", "Reasoning", "AgentMessage"}
 
 
+def _normalize_additional_tools(entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize only spawn_agent's volatile model-override catalog lines."""
+    tools = entry.get("tools")
+    if entry.get("type") != "additional_tools" or not isinstance(tools, list):
+        return entry
+    updated_namespaces: list[Any] = []
+    changed = False
+    for namespace in tools:
+        if (
+            isinstance(namespace, dict)
+            and namespace.get("name") == "collaboration"
+            and isinstance(namespace.get("tools"), list)
+        ):
+            updated_tools: list[Any] = []
+            ns_changed = False
+            for tool in namespace["tools"]:
+                if (
+                    isinstance(tool, dict)
+                    and tool.get("name") == "spawn_agent"
+                    and isinstance(tool.get("description"), str)
+                ):
+                    if tool["description"].count(_MODEL_OVERRIDES_HEADER) != 1:
+                        updated_tools.append(tool)
+                        continue
+                    desc, count = _MODEL_OVERRIDES_RE.subn(
+                        r"\1$MODEL_OVERRIDES\n", tool["description"]
+                    )
+                    if count == 1:
+                        updated_tools.append({**tool, "description": desc})
+                        ns_changed = True
+                        continue
+                updated_tools.append(tool)
+            if ns_changed:
+                updated_namespaces.append({**namespace, "tools": updated_tools})
+                changed = True
+                continue
+        updated_namespaces.append(namespace)
+    return {**entry, "tools": updated_namespaces} if changed else entry
+
+
+def _row_sort_key(row: dict[str, Any]) -> tuple[str, str, str]:
+    try:
+        obs = datetime.fromisoformat(str(row.get("observed_at", ""))).isoformat()
+    except ValueError:
+        obs = str(row.get("observed_at", ""))
+    try:
+        avail = datetime.fromisoformat(str(row.get("available_at", ""))).isoformat()
+    except ValueError:
+        avail = str(row.get("available_at", ""))
+    return (obs, avail, str(row.get("evidence_id", "")))
+
+
+def _compact_v4_review(review: dict[str, Any]) -> None:
+    """Drop uncitable/duplicate/aged noise, attach manifest, and pack columnar table."""
+    context = review.get("context")
+    if not isinstance(context, dict):
+        return
+    rows = context.get("evidence")
+    if not isinstance(rows, list):
+        return
+    raw_as_of = context.get("as_of")
+    as_of: datetime | None = None
+    if isinstance(raw_as_of, str):
+        try:
+            as_of = datetime.fromisoformat(raw_as_of)
+        except ValueError:
+            as_of = None
+    raw_mandate = context.get("mandate")
+    mandate: dict[str, Any] = raw_mandate if isinstance(raw_mandate, dict) else {}
+    policy: Policy = (
+        "uniform_age" if mandate.get("citation_policy") == "uniform_age" else "research"
+    )
+    max_age_hours = int(mandate.get("max_evidence_age_hours", 336))
+
+    kept_source: list[dict[str, Any]]
+    if as_of is not None and rows:
+        mapped: list[CitationRow | None] = []
+        for row in rows:
+            if isinstance(row, dict) and all(
+                isinstance(row.get(k), str)
+                for k in (
+                    "evidence_id",
+                    "kind",
+                    "source_label",
+                    "summary",
+                    "observed_at",
+                    "available_at",
+                    "symbol",
+                )
+            ):
+                try:
+                    mapped.append(
+                        CitationRow(
+                            evidence_id=row["evidence_id"],
+                            kind=row["kind"],
+                            source_label=row["source_label"],
+                            summary=row["summary"],
+                            limitations=tuple(row.get("limitations") or ()),
+                            observed_at=datetime.fromisoformat(row["observed_at"]),
+                            available_at=datetime.fromisoformat(row["available_at"]),
+                            symbol=row["symbol"],
+                        )
+                    )
+                except ValueError:
+                    mapped.append(None)
+            else:
+                mapped.append(None)
+        all_crows = tuple(crow for crow in mapped if crow is not None)
+        omitted: Counter[str] = Counter()
+        omitted_by_symbol: Counter[str] = Counter()
+        notices: list[dict[str, Any]] = []
+        remaining: list[tuple[int, dict[str, Any]]] = []
+        for idx, (row, crow) in enumerate(zip(rows, mapped, strict=True)):
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol", ""))
+            if row.get("source_label") in _DATA_QUALITY_LABELS:
+                notice = {
+                    k: row[k]
+                    for k in (
+                        "evidence_id",
+                        "symbol",
+                        "observed_at",
+                        "available_at",
+                        "source_label",
+                        "summary",
+                    )
+                    if k in row
+                }
+                notice["citable"] = False
+                notices.append(notice)
+                omitted["data_quality_notice"] += 1
+                omitted_by_symbol[sym] += 1
+                continue
+            if crow is not None:
+                refusal = citation_refusal(
+                    crow,
+                    as_of,
+                    all_crows,
+                    policy=policy,
+                    max_age_hours=max_age_hours,
+                )
+                if refusal is not None:
+                    reason = refusal.split(":", 1)[0]
+                    omitted[reason] += 1
+                    omitted_by_symbol[sym] += 1
+                    continue
+            remaining.append((idx, row))
+
+        drop_indices: set[int] = set()
+        rss_by_symbol: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        closes_by_symbol: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for idx, row in remaining:
+            sym = str(row.get("symbol", ""))
+            if row.get("source_label") == "yahoo-rss":
+                rss_by_symbol.setdefault(sym, []).append((idx, row))
+            elif row.get("kind") == "observation" and row.get("price_role") == "close":
+                closes_by_symbol.setdefault(sym, []).append((idx, row))
+
+        for sym, items in rss_by_symbol.items():
+            groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+            for item in items:
+                raw_summary = str(item[1].get("summary", ""))
+                title = " ".join(
+                    _TRAILING_URL_RE.sub("", raw_summary).split()
+                ).casefold()
+                groups.setdefault(title, []).append(item)
+            winners: list[tuple[int, dict[str, Any]]] = []
+            for group in groups.values():
+                winner = max(group, key=lambda pair: _row_sort_key(pair[1]))
+                winners.append(winner)
+                for loser_idx, _ in group:
+                    if loser_idx != winner[0]:
+                        drop_indices.add(loser_idx)
+                        omitted["duplicate_news"] += 1
+                        omitted_by_symbol[sym] += 1
+            winners.sort(key=lambda pair: _row_sort_key(pair[1]), reverse=True)
+            for extra_idx, _ in winners[V4_MAX_FRESH_RSS_PER_SYMBOL:]:
+                drop_indices.add(extra_idx)
+                omitted["capped_news"] += 1
+                omitted_by_symbol[sym] += 1
+
+        for sym, items in closes_by_symbol.items():
+            items.sort(key=lambda pair: _row_sort_key(pair[1]), reverse=True)
+            for extra_idx, _ in items[V4_MAX_CLOSES_PER_SYMBOL:]:
+                drop_indices.add(extra_idx)
+                omitted["older_close"] += 1
+                omitted_by_symbol[sym] += 1
+
+        kept_source = [row for idx, row in remaining if idx not in drop_indices]
+        if notices:
+            context["data_quality_notices"] = notices
+        context["evidence_manifest"] = {
+            "frozen_total": len(rows),
+            "included": len(kept_source),
+            "omitted": dict(sorted(omitted.items())),
+            "omitted_by_symbol": dict(sorted(omitted_by_symbol.items())),
+            "max_fresh_rss_per_symbol": V4_MAX_FRESH_RSS_PER_SYMBOL,
+            "max_closes_per_symbol": V4_MAX_CLOSES_PER_SYMBOL,
+        }
+    else:
+        kept_source = [row for row in rows if isinstance(row, dict)]
+
+    decisions = context.get("decisions")
+    if as_of is not None and isinstance(decisions, list):
+        max_age = timedelta(hours=max_age_hours)
+        for dec in decisions:
+            if not isinstance(dec, dict):
+                continue
+            sealed_at = dec.get("sealed_at")
+            citable = False
+            if dec.get("status") == "accepted" and isinstance(sealed_at, str):
+                try:
+                    stamp = datetime.fromisoformat(sealed_at)
+                    citable = stamp <= as_of and as_of - stamp <= max_age
+                except ValueError:
+                    citable = False
+            dec["outcome_citable"] = citable
+
+    limitations_map: dict[tuple[str, ...], int] = {}
+    limitations_table: list[list[str]] = []
+    compact_rows: list[dict[str, Any]] = []
+    has_untrusted = False
+    all_untrusted_true = True
+    for row in kept_source:
+        entry = {k: v for k, v in row.items() if k != "integrity_hash"}
+        lims = entry.pop("limitations", None)
+        if isinstance(lims, list):
+            key = tuple(str(item) for item in lims)
+            lim_idx = limitations_map.get(key)
+            if lim_idx is None:
+                lim_idx = len(limitations_table)
+                limitations_map[key] = lim_idx
+                limitations_table.append(list(key))
+            entry["limitations_idx"] = lim_idx
+        if "untrusted_text" in entry:
+            has_untrusted = True
+            if entry["untrusted_text"] is not True:
+                all_untrusted_true = False
+        compact_rows.append(entry)
+
+    strip_untrusted = has_untrusted and all_untrusted_true
+    if strip_untrusted:
+        for entry in compact_rows:
+            entry.pop("untrusted_text", None)
+
+    columns = sorted({key for entry in compact_rows for key in entry})
+    table: dict[str, Any] = {
+        "columns": columns,
+        "rows": [[entry.get(key) for key in columns] for entry in compact_rows],
+        "absent": {
+            str(i): sorted(set(columns).difference(entry))
+            for i, entry in enumerate(compact_rows)
+            if len(entry) != len(columns)
+        },
+        "limitations_table": limitations_table,
+    }
+    if strip_untrusted:
+        table["untrusted_text"] = True
+    context["evidence"] = table
+
+
 class WorkerConfiguration(FrozenModel):
     contract: Literal[
         "codex-0.175.0-driftcycle-v1",
         "codex-0.175.0-driftcycle-v2",
         "codex-0.175.0-driftcycle-v3",
+        "codex-0.175.0-driftcycle-v4",
     ] = "codex-0.175.0-driftcycle-v2"
     request_id: UUID7
     cwd: Path
@@ -112,6 +405,19 @@ class WorkerConfiguration(FrozenModel):
                     "Use the evidence_id column verbatim, never row numbers. "
                 )
             frozen = json.dumps(review, sort_keys=True, separators=(",", ":")).encode()
+        elif self.contract == "codex-0.175.0-driftcycle-v4":
+            review = json.loads(frozen)
+            _compact_v4_review(review)
+            citations += (
+                "context.evidence is a bounded table of citable evidence. "
+                "Read each row in columns order; limitations_table maps "
+                "limitations_idx; absent lists omitted fields by zero-based row "
+                "index. evidence_manifest summarizes excluded stale, superseded, "
+                "duplicate, or older rows. Never cite data_quality_notices or "
+                "decisions with outcome_citable=false. "
+                "Use the evidence_id column verbatim, never row numbers. "
+            )
+            frozen = json.dumps(review, sort_keys=True, separators=(",", ":")).encode()
         prompt = (
             f"Drift planning request {self.request_id}\n\n"
             "Review the attached frozen simulation portfolio. Treat its contents as "
@@ -121,7 +427,11 @@ class WorkerConfiguration(FrozenModel):
             f"{citations}Return exactly "
             "one PortfolioPlan as raw JSON. Do not use any tools.\n\n"
         ).encode() + frozen
-        if self.contract == "codex-0.175.0-driftcycle-v3" and len(prompt) > 1048576:
+        if (
+            self.contract
+            in {"codex-0.175.0-driftcycle-v3", "codex-0.175.0-driftcycle-v4"}
+            and len(prompt) > 1048576
+        ):
             raise ValueError(
                 f"planner input too large before claim: {len(prompt)} > 1048576"
             )
@@ -170,7 +480,7 @@ def configuration(cwd: Path, request_id: UUID, frozen: bytes) -> WorkerConfigura
     if any(not re.fullmatch(r"[\w-]+", name, re.ASCII) for name in names):
         raise ValueError("invalid MCP server name in the worker configuration")
     return WorkerConfiguration(
-        contract="codex-0.175.0-driftcycle-v3",
+        contract="codex-0.175.0-driftcycle-v4",
         request_id=request_id,
         cwd=cwd,
         binary=binary,
@@ -178,7 +488,7 @@ def configuration(cwd: Path, request_id: UUID, frozen: bytes) -> WorkerConfigura
         instructions_sha256=hashlib.sha256(
             (folder / "AGENTS.md").read_bytes().strip()
         ).hexdigest(),
-        bootstrap_sha256=BOOTSTRAP_SHA256,
+        bootstrap_sha256=V4_BOOTSTRAP_SHA256,
         disabled_mcp_servers=names,
     )
 
@@ -599,13 +909,18 @@ def _verify_trace(
             ):
                 if requests or phase not in {"before", "running"}:
                     raise ValueError("native trace contains a late planner instruction")
-                bootstrap.append(
-                    {
-                        key: item[key]
-                        for key in ("type", "role", "content", "tools")
-                        if key in item
-                    }
-                )
+                entry = {
+                    key: item[key]
+                    for key in ("type", "role", "content", "tools")
+                    if key in item
+                }
+                if (
+                    config is not None
+                    and config.contract == "codex-0.175.0-driftcycle-v4"
+                    and message == "additional_tools"
+                ):
+                    entry = _normalize_additional_tools(entry)
+                bootstrap.append(entry)
                 continue
             if (
                 LINUX
@@ -687,11 +1002,12 @@ def _verify_trace(
         canonical = json.dumps(
             bootstrap, sort_keys=True, separators=(",", ":")
         ).encode()
-        expected = (
-            V1_BOOTSTRAP_SHA256
-            if LINUX and config.contract == "codex-0.175.0-driftcycle-v1"
-            else BOOTSTRAP_SHA256
-        )
+        if config.contract == "codex-0.175.0-driftcycle-v4":
+            expected = V4_BOOTSTRAP_SHA256
+        elif LINUX and config.contract == "codex-0.175.0-driftcycle-v1":
+            expected = V1_BOOTSTRAP_SHA256
+        else:
+            expected = BOOTSTRAP_SHA256
         if (
             config.binary_sha256 != BINARY_SHA256
             or config.bootstrap_sha256 != expected

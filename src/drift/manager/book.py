@@ -421,17 +421,23 @@ def apply_recorded_effect(
 
 
 _INPUTS_CACHE_MAX = 64
+_INGEST_CACHE_MAX = 256
 _INPUTS_LOCK = threading.Lock()
 _INPUTS_CACHE: OrderedDict[
     int,
     tuple[AuditEvent, tuple[ResearchPacket, SimulationMandate, str, str, UUID]],
 ] = OrderedDict()
+_INGEST_CACHE: OrderedDict[
+    int,
+    tuple[AuditEvent, tuple[tuple[EvidenceItem, ...], tuple[BenchmarkPoint, ...]]],
+] = OrderedDict()
 
 
 def clear_load_inputs_cache() -> None:
-    """Drop every cached opening-input parse result."""
+    """Drop every cached opening-input and ingest-event parse result."""
     with _INPUTS_LOCK:
         _INPUTS_CACHE.clear()
+        _INGEST_CACHE.clear()
 
 
 def _load_inputs_with_opening(
@@ -778,6 +784,18 @@ def _apply_recorded_inputs(
             later = event.timestamp > until if inclusive else event.timestamp >= until
             if later:
                 continue
+        cache_key = id(event)
+        with _INPUTS_LOCK:
+            cached = _INGEST_CACHE.get(cache_key)
+            if cached is not None and cached[0] is event:
+                _INGEST_CACHE.move_to_end(cache_key)
+                cached_entry = cached[1]
+            else:
+                cached_entry = None
+        if cached_entry is not None:
+            evidence.extend(cached_entry[0])
+            benchmark.extend(cached_entry[1])
+            continue
         payload = thaw(event.payload)
         raw_evidence = payload.get("evidence")
         raw_benchmark = payload.get("benchmark")
@@ -785,17 +803,24 @@ def _apply_recorded_inputs(
             message = "ingest payload is missing evidence or benchmark lists"
             raise LedgerIntegrityError(message)
         try:
-            evidence.extend(
+            event_evidence = tuple(
                 EvidenceItem.model_validate_json(json.dumps(item))
                 for item in raw_evidence
             )
-            benchmark.extend(
+            event_benchmark = tuple(
                 BenchmarkPoint.model_validate_json(json.dumps(item))
                 for item in raw_benchmark
             )
         except ValidationError as error:
             message = "stored ingest payload is not valid"
             raise LedgerIntegrityError(message) from error
+        with _INPUTS_LOCK:
+            _INGEST_CACHE[cache_key] = (event, (event_evidence, event_benchmark))
+            _INGEST_CACHE.move_to_end(cache_key)
+            while len(_INGEST_CACHE) > _INGEST_CACHE_MAX:
+                _INGEST_CACHE.popitem(last=False)
+        evidence.extend(event_evidence)
+        benchmark.extend(event_benchmark)
     if not evidence and not benchmark:
         return packet
     try:
@@ -825,7 +850,6 @@ def replay(
         if event.entity_id != book_id:
             message = "ledger event belongs to a different book"
             raise LedgerIntegrityError(message)
-        payload = thaw(event.payload)
         if event.event_type in {
             WHOLE_ABORT,
             WHOLE_MARKET,
@@ -842,13 +866,6 @@ def replay(
             continue
         if event.event_type == INGEST:
             continue
-        if event.event_type == DECISION and payload.get("status") != "accepted":
-            continue
-        if event.event_type == FILL and payload.get("status") != "filled":
-            continue
-        if event.event_type in (DECISION, MARK, FILL):
-            apply_recorded_effect(kernel, packet, payload)
-            continue
         if event.event_type in (
             REFLECTION,
             FEEDBACK,
@@ -863,6 +880,14 @@ def replay(
             PROSPECTIVE_SUPERVISOR_REVIEW,
             PROSPECTIVE_SUPERVISION_ENABLED,
         ):
+            continue
+        if event.event_type in (DECISION, MARK, FILL):
+            payload = thaw(event.payload)
+            if event.event_type == DECISION and payload.get("status") != "accepted":
+                continue
+            if event.event_type == FILL and payload.get("status") != "filled":
+                continue
+            apply_recorded_effect(kernel, packet, payload)
             continue
         message = f"unknown manager event {event.event_type}"
         raise LedgerIntegrityError(message)

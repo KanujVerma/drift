@@ -21,6 +21,7 @@ from pydantic import StrictBool, model_validator
 from drift.domain.common import FrozenModel, NonBlankStr, SHA256Hash
 from drift.errors import LedgerIntegrityError
 from drift.ledger.sqlite import SQLiteLedger
+from drift.manager._verified_cache import verified_events_cached
 from drift.manager.book import FILL, identity_hash, thaw
 from drift.manager.models import IngestBatch, ResearchPacket
 from drift.manager.service import ManagerError, _pending_executions
@@ -522,7 +523,7 @@ def _replay(directory: Path, case: Scenario, arm: str, answer: str) -> dict[str,
     now = case.valuation.available_at
     _whole(state, now, "mark")
     status = _whole(state, now, "status")["report"]
-    events = SQLiteLedger.open_existing(state / whole.BOOK).verified_events()
+    events = verified_events_cached(SQLiteLedger.open_existing(state / whole.BOOK))
     if _pending_executions(events, now)[0]:
         raise ValueError("historical replay still has unresolved executions")
     symbols = {str(row.security_id): row.symbol for row in case.opening.instruments}
@@ -740,7 +741,7 @@ def _rules(lesson: Lesson) -> dict[str, Any]:
         "model": native_worker.MODEL,
         "effort": native_worker.EFFORT,
         "worker_binary_sha256": native_worker.BINARY_SHA256,
-        "worker_bootstrap_sha256": native_worker.BOOTSTRAP_SHA256,
+        "worker_bootstrap_sha256": native_worker.V4_BOOTSTRAP_SHA256,
         "whole_mandate_sha256": identity_hash(whole._rules()),
         "no_tools_instruction": NO_TOOLS,
     }
